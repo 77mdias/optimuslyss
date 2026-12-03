@@ -1,0 +1,3 @@
+# Makes web/ its own pnpm root, so a parent workspace never captures it.
+packages:
+  - .

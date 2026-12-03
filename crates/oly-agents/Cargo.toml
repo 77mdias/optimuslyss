@@ -1,0 +1,12 @@
+[package]
+name = "oly-agents"
+description = "Native agent runtime, CLI adapters, MCP bridge, memory, context"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true

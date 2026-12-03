@@ -1,0 +1,12 @@
+[package]
+name = "oly-secrets"
+description = "Master key (OS keyring or file), envelope encryption, redactor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
