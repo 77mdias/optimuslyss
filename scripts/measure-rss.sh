@@ -49,6 +49,6 @@ trap 'kill "$pid" 2>/dev/null || true' EXIT
 
 for ((t = every; t <= idle; t += every)); do
   sleep "$every"
-  kill -0 "$pid" 2>/dev/null || { echo "app exited early" >&2; exit 1; }
+  kill -0 "$pid" 2>/dev/null || { wait "$pid" && st=0 || st=$?; echo "app exited early (status $st)" >&2; exit 1; }
   sample "$pid" "$t"
 done
