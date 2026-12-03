@@ -75,15 +75,18 @@ export async function runBench(rf: ReactFlowInstance) {
   const fitZoom = rf.getZoom();
 
   // (a) pan: drag the empty pane around a circle (2 s per lap, 250 px radius).
+  // The path is a closed circle, so the self-checks track the largest displacement, not the end point.
   const v0 = rf.getViewport();
+  let panMax = 0;
   mouse(pane, "mousedown", cx, cy, 1);
   const pan = await trace(config.scenarioMs, (t) => {
+    const v = rf.getViewport();
+    panMax = Math.max(panMax, Math.hypot(v.x - v0.x, v.y - v0.y));
     const a = (t / 2000) * 2 * Math.PI;
     mouse(window, "mousemove", cx + 250 * Math.sin(a), cy + 250 * (1 - Math.cos(a)), 1);
   });
-  const v1 = rf.getViewport();
   mouse(window, "mouseup", cx, cy, 0);
-  const panMoved = Math.hypot(v1.x - v0.x, v1.y - v0.y) > 1;
+  const panMoved = panMax > 100;
   await reset();
 
   // (b) zoom: wheel at the centre, bouncing between the fit zoom and 1.5x.
@@ -114,15 +117,17 @@ export async function runBench(rf: ReactFlowInstance) {
   const id = best.getAttribute("data-id") ?? "";
   const b = best.getBoundingClientRect();
   const [nx, ny] = [b.x + b.width / 2, b.y + b.height / 2];
-  const p0 = rf.getNode(id)?.position;
+  const p0 = rf.getNode(id)?.position ?? { x: 0, y: 0 };
+  let dragMax = 0;
   mouse(best, "mousedown", nx, ny, 1);
   const drag = await trace(config.scenarioMs, (t) => {
+    const p = rf.getNode(id)?.position ?? p0;
+    dragMax = Math.max(dragMax, Math.hypot(p.x - p0.x, p.y - p0.y));
     const a = (t / 2000) * 2 * Math.PI;
     mouse(window, "mousemove", nx + 200 * Math.sin(a), ny + 200 * (1 - Math.cos(a)), 1);
   });
-  const p1 = rf.getNode(id)?.position;
   mouse(window, "mouseup", nx, ny, 0);
-  const nodeMoved = !!p0 && !!p1 && Math.hypot(p1.x - p0.x, p1.y - p0.y) > 1;
+  const nodeMoved = dragMax > 100;
 
   return {
     label: config.label,
