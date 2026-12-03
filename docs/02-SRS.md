@@ -523,7 +523,7 @@ CREATE TABLE web_sessions (
   created_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, expires_at TEXT NOT NULL,
   ip TEXT, user_agent TEXT, totp_verified INTEGER NOT NULL
 );
-CREATE TABLE devices (                  -- desktops pareados (SRV-02)
+CREATE TABLE devices (                  -- dispositivos pareados (SRV-02): desktop no MVP, mobile no futuro
   id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,
   scopes TEXT NOT NULL,                -- ex.: ["rpc"], ["rpc","sync"]
   created_at TEXT NOT NULL, last_seen_at TEXT, revoked_at TEXT
@@ -537,6 +537,8 @@ CREATE TABLE sync_manifest (rel_path TEXT PRIMARY KEY, hash TEXT NOT NULL, base_
 ```
 
 O desktop pareado guarda o token do dispositivo como segredo (envelope, ADR-08) e nunca o entrega à webview.
+
+**Autenticação sim, conta central não (decisão do Jean, 2026-12-03).** Toda autenticação mora na instância do usuário: login da web (senha + TOTP) e dispositivos pareados. Um app mobile futuro entra como mais um dispositivo pareado, com o próprio token e escopos, revogável. O site do projeto não tem conta de usuário e não intermedeia conexões. Única exceção a reavaliar quando o mobile entrar no roadmap: notificação push (FCM/APNs exigem servidor com credenciais do projeto); alternativas sem servidor nosso são o Telegram e o ntfy/UnifiedPush na VPS do usuário.
 
 ---
 

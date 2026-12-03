@@ -43,7 +43,7 @@ flowchart LR
 | M5 | Montar workflows no canvas e pedir ao agente que monte por você | WF-01 a WF-04 | 11 |
 | M6 | Rodar agentes e workflows por horário, arquivo e webhook, com limite de gasto | ROT-01, ROT-02, ROT-03, ROT-05, CUS-03 | 4 |
 | M7 | Instalar na VPS, deixar 24/7 e falar com os agentes pelo Telegram | SRV-01, SRV-02, SRV-03, ROT-04 | 8 |
-| M8 | Primeira release pública (sem assinatura), documentação e política de assinatura | RNF 7.4 a 7.6 | 3 |
+| M8 | Primeira release pública (sem assinatura), site com downloads, documentação e política de assinatura | RNF 7.4 a 7.6 | 3 |
 | **Total** | | | **≈ 61** |
 
 ## M0. Fundação e spikes
@@ -141,6 +141,8 @@ Escopo: SRV-01 (`oly-server` com axum, imagem Docker sem CLIs, `compose.yaml` co
 **Objetivo:** primeira versão instalável e documentada, pronta para o pedido à SignPath.
 
 Escopo: build verificável pelo GitHub Actions a partir de tag (RNF-OSS-03), instalador NSIS, `.deb`, `.rpm` e AppImage com checksums e assinatura Sigstore, atualizador com chave Ed25519, política de privacidade no instalador e na primeira abertura, desinstalador que oferece apagar os dados, interface em pt-BR e en, acessibilidade das telas principais, guia de instalação desktop e VPS, página "Code signing policy" (RNF-OSS-05), revisão final de QA e de segurança.
+
+**Site do projeto (decisão do Jean, 2026-12-03):** site estático hospedado na VPS do Jean (ou na Cloudflare Pages), com o que o app faz, guias, política de privacidade e a página "Code signing policy". O botão de download aponta para as Releases do GitHub, sem espelhar os arquivos na VPS: os binários continuam saindo só do CI (RNF-OSS-03, exigência da SignPath), a banda não pesa na VPS e o site não registra quem baixa. O download nunca exige cadastro. O site não roda o app: o modo servidor (M7) é cada usuário na própria VPS.
 
 **Critério de saída:** release 0.1 publicada no GitHub, instalada do zero em Windows 11, Ubuntu 24.04 e numa VPS, com as metas de desempenho do SRS §12 medidas e publicadas nas notas da release.
 
