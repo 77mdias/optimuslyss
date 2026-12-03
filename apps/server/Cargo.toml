@@ -1,0 +1,12 @@
+[package]
+name = "oly-server"
+description = "Optimuslyss server host (axum)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true

@@ -1,0 +1,42 @@
+# cargo-deny: license, ban and advisory audit (RNF-OSS-08, SRS §13).
+# PolyForm, BUSL, SSPL, Commons Clause and unlicensed crates are rejected
+# because they are not in the allow list.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[licenses]
+version = 2
+confidence-threshold = 0.93
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "MIT-0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    # Allowed only for unmodified dependencies (SRS §13).
+    "MPL-2.0",
+    # Fonts only.
+    "OFL-1.1",
+]
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

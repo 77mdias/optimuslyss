@@ -4,3 +4,8 @@ target/
 dist/
 .env
 .env.*
+.claude-flow/
+.swarm/
+agentdb.rvf*
+ruvector.db
+*.tsbuildinfo
