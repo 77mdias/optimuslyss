@@ -20,10 +20,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # ADR-10: the workflow model also runs in the UI as wasm.
+      - run: cargo build -p oly-wf-model --target wasm32-unknown-unknown --locked
+
+  # S-05: bundled SQLite + sqlite-vec must build with MSVC.
+  rust-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p oly-store --locked
 
   # RNF-OSS-08: license, ban and advisory audit for Rust crates.
   cargo-deny:
