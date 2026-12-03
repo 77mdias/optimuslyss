@@ -1,0 +1,50 @@
+body {
+  font-family: system-ui, sans-serif;
+  background: #f6f7f9;
+}
+
+.step {
+  box-sizing: border-box;
+  width: 180px;
+  height: 72px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 12px;
+  background: #fff;
+  border: 1px solid #c9cfda;
+  border-radius: 8px;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.08);
+}
+
+.step--lod {
+  box-shadow: none;
+}
+
+.step__icon {
+  width: 28px;
+  height: 28px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 6px;
+  background: #e8ecf5;
+  font-size: 16px;
+}
+
+.step__text {
+  min-width: 0;
+}
+
+.step__title {
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.step__kind {
+  font-size: 11px;
+  color: #5b6475;
+}
