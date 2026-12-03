@@ -1,0 +1,80 @@
+# Spike S-02 / ADR-14: build the desktop installers and publish their sizes.
+# NSIS, .deb and .rpm must stay <= 30 MiB (SRS 12.2); the AppImage is only measured.
+name: Desktop build
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - apps/desktop/**
+      - web/**
+      - crates/oly-api/**
+      - .github/workflows/desktop-build.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bundle:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            bundles: nsis
+          # Oldest supported glibc/WebKitGTK we build on, for wider .deb/AppImage reach.
+          - os: ubuntu-22.04
+            bundles: deb,rpm,appimage
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: web/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev librsvg2-dev libayatana-appindicator3-dev patchelf
+      - run: pnpm install --frozen-lockfile
+        working-directory: web
+      - name: tauri build
+        working-directory: apps/desktop
+        run: node ../../web/node_modules/@tauri-apps/cli/tauri.js build --bundles ${{ matrix.bundles }}
+      - name: Sizes
+        shell: bash
+        run: |
+          limit=$((30 * 1024 * 1024))
+          fail=0
+          {
+            echo "### Installers (${{ matrix.os }})"
+            echo "| Artifact | Bytes | MiB |"
+            echo "|---|---:|---:|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          while IFS= read -r f; do
+            bytes=$(wc -c < "$f")
+            echo "| $(basename "$f") | $bytes | $(awk "BEGIN{printf \"%.2f\", $bytes/1048576}") |" >> "$GITHUB_STEP_SUMMARY"
+            case "$f" in
+              *.AppImage) ;;
+              *) if [ "$bytes" -gt "$limit" ]; then echo "::error::$f is over 30 MiB"; fail=1; fi ;;
+            esac
+          done < <(find target/release/bundle -type f \( -name '*-setup.exe' -o -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \))
+          exit $fail
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.os }}
+          path: |
+            target/release/bundle/nsis/*-setup.exe
+            target/release/bundle/deb/*.deb
+            target/release/bundle/rpm/*.rpm
+            target/release/bundle/appimage/*.AppImage
+          retention-days: 7
+          if-no-files-found: error
