@@ -8,6 +8,9 @@ importers:
 
   .:
     dependencies:
+      busl-fixture:
+        specifier: file:fixtures/busl-pkg
+        version: file:fixtures/busl-pkg
       react:
         specifier: ^19.3.1
         version: 19.3.1
@@ -468,6 +471,9 @@ packages:
     resolution: {integrity: sha512-CmVVIQ3RVc5HxYEc9X84GvxK/C8C1wH8TlKAiO7uTxF8PDwt7r8t9Qk3J9NkMOVzX5O/HbLv3yzxZg9HPrnI9w==}
     engines: {node: ^6 || ^7 || ^8 || ^9 || ^10 || ^11 || ^12 || >=13.7}
     hasBin: true
+
+  busl-fixture@file:fixtures/busl-pkg:
+    resolution: {directory: fixtures/busl-pkg, type: directory}
 
   cacheable@2.5.0:
     resolution: {integrity: sha512-60cyAOytib/OzBw1JNSoSV/boK1AtHryDIjvVBk7XbN4ugfkM3+Sry7fEjNgPMGgOjuaZPAp8ruZ0Cxafwyq9g==}
@@ -1450,6 +1456,8 @@ snapshots:
       electron-to-chromium: 1.5.497
       node-releases: 2.0.67
       update-browserslist-db: 1.4.0(browserslist@4.29.6)
+
+  busl-fixture@file:fixtures/busl-pkg: {}
 
   cacheable@2.5.0:
     dependencies:

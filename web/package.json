@@ -13,6 +13,7 @@
     "check-licenses": "node scripts/check-licenses.mjs"
   },
   "dependencies": {
+    "busl-fixture": "file:fixtures/busl-pkg",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
