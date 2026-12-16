@@ -14,6 +14,7 @@ mod envelope;
 mod error;
 mod key;
 mod password;
+mod redact;
 
 pub use envelope::{Envelope, EnvelopeError, Sealed, SecretAad, SecretValue, dedup_mac};
 pub use error::VaultError;
@@ -22,6 +23,9 @@ pub use key::{
     open_master_key,
 };
 pub use password::{MIN_PASSWORD_CHARS, PasswordGate, PasswordRecord};
+pub use redact::{
+    MIN_SECRET_LEN, REDACTED, RedactingWriter, Redactor, SecretTooShort, StreamRedactor,
+};
 
 /// Where the instance's 256-bit master key comes from. The host picks one at
 /// start; nothing else in the core knows which (M1 plan, section 1 b1).
