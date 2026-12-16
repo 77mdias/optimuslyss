@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
-use crate::ApiError;
+use crate::{ApiError, CallContext};
 
 /// Protocol version this build speaks (SRS §7.1).
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -21,7 +21,7 @@ pub struct Hello {
 }
 
 /// `app.hello`: handshake. Spike S-06 shape; instance and mode come with `oly-core`.
-pub async fn app_hello(params: HelloParams) -> Result<Hello, ApiError> {
+pub async fn app_hello(_ctx: &CallContext, params: HelloParams) -> Result<Hello, ApiError> {
     // Hosts accept the two previous versions too (SRS §7.1).
     if params.protocol_version > PROTOCOL_VERSION {
         return Err(ApiError::new("protocol_unsupported").with_param("supported", PROTOCOL_VERSION));

@@ -16,6 +16,13 @@ mod error;
 pub use app::*;
 pub use error::ApiError;
 
+/// Per-call context the host builds and passes to every command, never the UI
+/// (SRS §7.1). Empty for now: it will carry the transport, the session/principal,
+/// the instance, a cancellation token and the event sink for streaming (M1).
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct CallContext {}
+
 /// Static description of one catalog command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommandInfo {
@@ -29,6 +36,9 @@ pub struct CommandInfo {
     pub result: &'static str,
 }
 
+// shortcut: `$params`/`$result` must be plain type names (no `Vec<T>`, `()` or paths),
+// because the Tauri macro prefixes them with `::oly_api::` and the bindings generator
+// writes the name as the TS type; use a named struct until one needs otherwise.
 macro_rules! catalog {
     ($( $method:literal => $name:ident($params:ident) -> $result:ident; )*) => {
         /// Every command of the catalog, in declaration order.
@@ -41,6 +51,7 @@ macro_rules! catalog {
 
         /// JSON-RPC router: runs `method` with raw JSON `params`.
         pub async fn dispatch(
+            ctx: &CallContext,
             method: &str,
             params: serde_json::Value,
         ) -> Result<serde_json::Value, ApiError> {
@@ -48,7 +59,7 @@ macro_rules! catalog {
                 $($method => {
                     let params: $params =
                         serde_json::from_value(params).map_err(ApiError::invalid_params)?;
-                    let result = $name(params).await?;
+                    let result = $name(ctx, params).await?;
                     serde_json::to_value(result).map_err(|_| ApiError::internal())
                 })*
                 _ => Err(ApiError::unknown_method(method)),
@@ -72,7 +83,7 @@ macro_rules! catalog {
                     async fn $name(
                         params: ::oly_api::$params,
                     ) -> ::std::result::Result<::oly_api::$result, ::oly_api::ApiError> {
-                        ::oly_api::$name(params).await
+                        ::oly_api::$name(&::oly_api::CallContext::default(), params).await
                     }
                 )*
 
@@ -97,6 +108,7 @@ mod tests {
     #[tokio::test]
     async fn dispatch_runs_command() {
         let out = dispatch(
+            &CallContext::default(),
             "app.hello",
             json!({"protocol_version": 1, "client": "test"}),
         )
@@ -108,9 +120,11 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_rejects_unknown_method_and_bad_params() {
-        let err = dispatch("nope.nope", json!({})).await.unwrap_err();
+        let err = dispatch(&CallContext::default(), "nope.nope", json!({}))
+            .await
+            .unwrap_err();
         assert_eq!(err.code, "unknown_method");
-        let err = dispatch("app.hello", json!({"client": 3}))
+        let err = dispatch(&CallContext::default(), "app.hello", json!({"client": 3}))
             .await
             .unwrap_err();
         assert_eq!(err.code, "invalid_params");
@@ -119,6 +133,7 @@ mod tests {
     #[tokio::test]
     async fn hello_refuses_newer_protocol() {
         let err = dispatch(
+            &CallContext::default(),
             "app.hello",
             json!({"protocol_version": PROTOCOL_VERSION + 1, "client": "test"}),
         )
