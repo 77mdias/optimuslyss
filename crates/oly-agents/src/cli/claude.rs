@@ -93,10 +93,7 @@ pub fn parse_line(line: &str) -> Result<Vec<AgentEvent>> {
             let raw = if is_error {
                 required(&v, "/subtype", &kind, "subtype")?
             } else {
-                str_at(&v, "/stop_reason")
-                    .or(str_at(&v, "/subtype"))
-                    .unwrap_or_default()
-                    .to_owned()
+                required(&v, "/stop_reason", &kind, "stop_reason")?
             };
             let mut reason = StopReason::from_raw(&raw);
             if is_error {

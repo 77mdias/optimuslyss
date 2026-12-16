@@ -3,7 +3,9 @@
 //! Host flow: `initialize` -> `session/new` (or `session/load`) -> `session/prompt`,
 //! whose response carries `stopReason` (and `usage`, when the agent reports it).
 
-use super::{AgentEvent, Result, StopReason, Usage, rpc_error, rpc_kind, str_at, text_at, u64_at};
+use super::{
+    AgentEvent, Result, StopReason, Usage, required, rpc_error, rpc_kind, str_at, text_at, u64_at,
+};
 use serde_json::Value;
 
 /// Kinds: the method, `session/update:<sessionUpdate>` for updates, or "response".
@@ -79,7 +81,7 @@ pub fn parse_line(line: &str) -> Result<Vec<AgentEvent>> {
             out.push(AgentEvent::ReasoningDelta(text_at(u, "/content/text")))
         }
         "session/update:tool_call" => out.push(AgentEvent::ToolCall {
-            id: text_at(u, "/toolCallId"),
+            id: required(u, "/toolCallId", &kind, "toolCallId")?,
             name: str_at(u, "/title")
                 .or(str_at(u, "/name"))
                 .unwrap_or_default()
@@ -93,7 +95,7 @@ pub fn parse_line(line: &str) -> Result<Vec<AgentEvent>> {
         "session/update:tool_call_update" => {
             if let Some(status @ ("completed" | "failed")) = str_at(u, "/status") {
                 out.push(AgentEvent::ToolResult {
-                    id: text_at(u, "/toolCallId"),
+                    id: required(u, "/toolCallId", &kind, "toolCallId")?,
                     output: u["content"]
                         .as_array()
                         .into_iter()
