@@ -171,7 +171,10 @@ O Linux no degrau 0 ficou **abaixo do piso** (não "entre 45 e 58"), então apli
 - **Todas as plataformas:** degraus 1 e 2 ligados por padrão (nível de detalhe abaixo de 50% e `onlyRenderVisibleElements`).
 - **Linux:** também o degrau 3 (arestas em `<canvas>`). No Windows, arestas continuam em SVG do xyflow.
 - **Meta no Linux:** arrastar tela e arrastar nó batem a meta cheia; o **zoom fica acima do piso (≈ 56 fps) mas abaixo da
-  meta** (p95 ≈ 46 ms). Pelo critério do SRS (piso de 45 fps para lançar), o Linux pode lançar.
+  meta** (p95 ≈ 46 ms), medido numa tela de 180 Hz. **Lançar no Linux fica condicionado** a repetir a matriz do zoom
+  numa tela de 60 Hz com GPU integrada antes de fechar o M5: a 60 Hz um quadro de 18 ms perde o vsync e vira 33 ms, o
+  que pode levar o p50 do zoom para perto de 30 fps, abaixo do piso de 45 (§7). Se isso acontecer, o degrau 4 volta à mesa
+  só para o zoom.
 - **Não mudar de biblioteca nem partir para o degrau 4 agora.** O modelo do documento e o protocolo (§9) não mudam.
 
 ## 7. Limitações (o que este spike não prova)
@@ -180,7 +183,7 @@ O Linux no degrau 0 ficou **abaixo do piso** (não "entre 45 e 58"), então apli
   compositor (DirectComposition), outro driver de GPU e outro ritmo de quadros. Confirmar no Windows 11 da referência.
 - **Hardware mais forte que a referência.** CPU de 6 núcleos/12 threads e **GPU dedicada RX 5700 XT**; a referência tem
   4 núcleos/8 threads e **GPU integrada**. O `taskset -c 0-3` restringe a CPU, mas **não dá para simular a GPU integrada**.
-  Como o gargalo do WebKit parece ser rasterização/composição (restringir a CPU quase não mudou os números), a GPU
+  Como o gargalo do WebKit parece ser rasterização/composição (restringir a CPU pareceu mudar pouco, mas os degraus foram medidos em momentos de carga diferente, então isso não está provado), a GPU
   integrada é justamente o que pode piorar o resultado. O 4600G tem iGPU Vega, mas ela não está ativa nesta máquina.
 - **Tela de 180 Hz, referência de 60 Hz.** Aqui um quadro atrasado custa 5,6 ms a mais; numa tela de 60 Hz custa 16,7 ms.
   Quadros de 18–22 ms medidos aqui podem virar 33 ms a 60 Hz, o que pioraria o p95. Não alteramos a taxa da tela do usuário.
