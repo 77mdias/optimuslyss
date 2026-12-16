@@ -52,9 +52,9 @@ impl Store {
 }
 ```
 
-Repositórios como funções sobre `&Connection`/`&Transaction`, em `oly_store::repo::{instance, secrets, providers, agents, threads, messages, tasks, usage}`: `instance::id`, `secrets::{insert, get, delete, list_for_vendor}`, `providers::{insert, get, list, set_status, delete}` (apaga o segredo na mesma transação), `agents::ensure_default`, `threads::{create, list_page, rename, delete}`, `messages::{insert, page}`, `tasks::{insert, set_status, fail_running_at_start}`, `usage::{insert, summary}`. Só SQL com parâmetros; o `group_by` do resumo vem do enum `UsageGroup` mapeado para colunas fixas (S-22).
+Repositórios como funções sobre `&Connection`/`&Transaction`, em `oly_store::repo::{instance, secrets, providers, agents, threads, messages, tasks, usage}`: `instance::id`, `secrets::{insert, get, replace, delete, find_by_dedup_mac}`, `providers::{insert, get, list, set_status, delete}` (apaga o segredo na mesma transação), `agents::ensure_default`, `threads::{create, list_page, rename, delete}`, `messages::{insert, page}`, `tasks::{insert, set_status, fail_running_at_start}`, `usage::{insert, summary}`. Só SQL com parâmetros; o `group_by` do resumo vem do enum `UsageGroup` mapeado para colunas fixas (S-22).
 
-**Migration `0001_m1`**: o DDL do SRS §5 para `instance_meta`, `settings`, `secrets`, `providers`, `catalog_state`, `projects`, `agents`, `threads`, `messages`, `tasks`, `usage_events`, com três mudanças (decisões D7–D9): `threads.title TEXT` (renomear, L1); índice `usage_by_at ON usage_events(at)` no lugar de `usage_by_day` (dia local, L7); `usage_daily`, `messages_fts` e `fx_rates` não entram no M1. As demais tabelas entram nas migrations dos marcos que as usam.
+**Migration `0001_m1`**: o DDL do SRS §5 para `instance_meta`, `settings`, `secrets`, `providers`, `catalog_state`, `projects`, `agents`, `threads`, `messages`, `tasks`, `usage_events`, com quatro mudanças (decisões D7–D9, D12): `threads.title TEXT` (renomear, L1); `secrets.dedup_mac TEXT` (detecção de chave duplicada sem decifrar, D12); índice `usage_by_at ON usage_events(at)` no lugar de `usage_by_day` (dia local, L7); `usage_daily`, `messages_fts` e `fx_rates` não entram no M1. As demais tabelas entram nas migrations dos marcos que as usam.
 
 **Escritor e leitores** (ADR-04): uma thread dona da conexão de escrita recebe fechamentos por canal limitado e responde por oneshot; 2 a 4 leitores. PRAGMAs: `journal_mode=WAL`, `foreign_keys=ON`, `synchronous=NORMAL`, `busy_timeout=5000`.
 
@@ -75,7 +75,7 @@ Repositórios como funções sobre `&Connection`/`&Transaction`, em `oly_store::
 | `OsKeyring` | desktop | `keyring` com o armazenamento de plataforma fixado no `Cargo.toml` (Credential Manager, Secret Service), nunca o mock em memória (req. 1) |
 | `Password` | desktop Linux sem Secret Service | senha pedida a cada abertura, nunca guardada; chave por Argon2id `m=64 MiB, t=3, p=1` com sal por instância em `instance_meta` e verificador (AEAD de um valor fixo) para dizer "senha errada" sem tentar decifrar segredos (D-1, req. 3) |
 | `File(path)` | servidor/headless | `OLY_MASTER_KEY_FILE`, arquivo injetado em tempo de execução por um gerenciador de segredos (Docker secret em `/run/secrets`); recusa arquivo legível por outros usuários |
-| `Env` | servidor/headless, último recurso | `OLY_MASTER_KEY`, apagado do ambiente do processo logo depois de lido; os filhos já nascem com `env_clear` no sandbox |
+| `Env` | servidor/headless, último recurso | `OLY_MASTER_KEY`, lido e apagado (`remove_var`) no `main`, **antes** de subir o runtime `tokio`, enquanto o processo tem uma thread só (no Rust 2024 o `remove_var` é `unsafe` por isso; `allow` local com comentário `SAFETY`); os filhos já nascem com `env_clear` no sandbox |
 
 Exemplo de uso no servidor com o CriptEnv: `criptenv run -e <env> -p <id> -- oly-server` (padrão do Jean com Docker secrets). O código não depende do CriptEnv: qualquer gerenciador que entregue o arquivo ou a variável serve. No M1 só `OsKeyring` e `Password` precisam funcionar; `File` e `Env` ficam definidos no contrato e implementados no M7 se não couberem. Estado `Ready | Locked | KeyLost` (cofre trancado nunca gera chave nova; `NoEntry` com segredos gravados vira `key_lost`, req. 2); envelope XChaCha20-Poly1305 com chave por HKDF e AAD `v1 ‖ instance_id ‖ secret_id ‖ kind ‖ key_version ‖ bound_origin` (req. 4, 5); `secrecy`/`zeroize`, sem `Debug`/`Display`/`Serialize` nos tipos de segredo (req. 6); `Redactor` (Aho-Corasick sobre valores carregados + formas base64, URL e JSON + padrões conhecidos), com camada de `tracing`, *panic hook* e um redator com estado para os deltas (guarda o rabo de até `max_len − 1` caracteres até o próximo lote ou o fim do turno) (req. 8). **Teste canário** no CI: uma chave falsa passa por log, erro IPC, evento, banco e export e não aparece em nenhum (req. 10, critério de saída do M1). Sem chave de recuperação no M1 (D-5): perdeu a chave mestra, o provedor fica `key_lost` e o usuário cola a chave de novo; nada é apagado sem confirmação.
 
@@ -83,7 +83,11 @@ Exemplo de uso no servidor com o CriptEnv: `criptenv run -e <env> -p <id> -- oly
 
 **b3 `oly-providers`**: implementa `ModelProvider` (seção 4) para três formatos de fio, com `reqwest` + `rustls`, raízes do SO, TLS ≥ 1.2, `redirect::Policy::none()`, `without_url()` nos erros (req. 9, 11, 14); `BaseUrl` validada (só `https`, ou `http` em loopback e IPs privados com aviso, D-3, sem *userinfo*, *query* nem fragmento, link-local recusado; resolvedor contra *rebinding*, req. 12); descoberta local (seção 6). Testes contra um servidor HTTP local com respostas SSE gravadas e saneadas por fornecedor (`crates/oly-providers/tests/fixtures/<vendor>/`), cobrindo deltas, uso, cada `ProviderErrorKind`, timeout de primeiro byte e de ociosidade, retry só antes do primeiro byte, nenhum redirecionamento seguido.
 
-**b4 núcleo e hospedeiros**: `oly-core::Core::start(config)` abre o store, o cofre, o catálogo e o `EventHub`; o `CallContext` ganha `core: Arc<Core>` (o macro passa a pedir `tauri::State<Arc<Core>>` e o servidor guarda o `Core` no estado do axum; os bindings não mudam). Corpos dos comandos de `oly-api`; runtime do turno em `oly-agents::native` (histórico inteiro da conversa, só texto, sem compactação no M1); agente padrão criado no primeiro `start`; tarefas `running` na abertura viram `failed` com `interrupted`. Casca: confirmação nativa para comandos ★ (`provider.remove`) e `app.open_external` (plugin de diálogo e *opener* do Tauri; no servidor, `confirmation_unavailable` até o M7), CSP da SRS §11.2 + `base-uri 'none'; form-action 'none'` + `freezePrototype` com teste (req. 20), `umask(077)` e `PR_SET_DUMPABLE=0` no início do processo (req. 21, 25), passo de CI que falha se `oly-desktop` depender de `axum` (req. 22), validação de argumentos (chave 8–512 ASCII imprimíveis sem espaço, `label` ≤ 100, req. 19).
+**Regra de dependência (SRS §4):** hospedeiros → `oly-api` → `oly-core` → `oly-domain`. O núcleo nunca depende de `oly-api`: `ApiError`, `CoreEvent`, `EventData`, `EventSink` e `VaultStatus` moram em `oly-domain` (com `specta` onde a interface precisa) e o `oly-api` só os reexporta. A aresta `oly-api → oly-core` já está declarada no PR de contratos, então um `oly-core → oly-api` futuro é erro de ciclo do Cargo.
+
+**Cofre na interface (b1 + b4):** comandos `vault.status`, `vault.unlock {password}` e `vault.set_password {password}`, e o evento `vault.status`. Estados (`VaultState`): `unlocked`; `locked` (modo senha, espera `vault.unlock`); `needs_password` (desktop sem Secret Service e sem senha ainda: `vault.set_password` cria a chave; mínimo de 12 caracteres, senão `weak_password`); `keyring_unavailable` (cofre do SO não respondeu: tentar de novo, nunca gerar chave nova); `key_lost`. Senha errada: `wrong_password` com `params.retry_after_seconds`, espera que dobra a cada erro (1 s, 2 s, 4 s… teto 60 s), contada no núcleo. Com o cofre fora de `unlocked`, comandos que precisam de segredo devolvem `vault_locked`.
+
+**b4 núcleo e hospedeiros**: `oly-core::Core::start(config)` abre o store, o cofre, o catálogo e o `EventHub`; o `CallContext` ganha `core: Arc<Core>` (o macro passa a pedir `tauri::State<Arc<Core>>` e o servidor guarda o `Core` no estado do axum; os bindings não mudam). Corpos dos comandos de `oly-api`; runtime do turno em `oly-agents::native` (histórico inteiro da conversa, só texto, sem compactação no M1); agente padrão criado no primeiro `start`; tarefas `running` na abertura viram `failed` com `interrupted`. Casca: confirmação nativa para comandos ★ (`provider.remove`) e `app.open_external` (plugin de diálogo e *opener* do Tauri; no servidor, `confirmation_unavailable` até o M7); o `app.open_external` aceita só `http`/`https`, recusa *userinfo* e mostra na confirmação o host em punycode (contra domínios parecidos em Unicode); CSP da SRS §11.2 + `base-uri 'none'; form-action 'none'` + `freezePrototype` com teste (req. 20), `umask(077)` e `PR_SET_DUMPABLE=0` no início do processo (req. 21, 25), passo de CI que falha se `oly-desktop` depender de `axum` (req. 22), validação de argumentos (chave 8–512 ASCII imprimíveis sem espaço, `label` ≤ 100, req. 19).
 
 **Testes b4:** `chat.send` → `task.stream` em lotes → `task.updated(done)` → `usage.recorded` com custo, contra um `ModelProvider` falso; cancelamento no meio grava o parcial e o uso informado; trocar de modelo no meio mantém o histórico; local com custo 0; metered sem preço com custo `None`; os dois transportes entregam os mesmos eventos (Tauri com `MockRuntime`, WS com `tokio-tungstenite`).
 
@@ -94,13 +98,20 @@ Exemplo de uso no servidor com o CriptEnv: `criptenv run -e <env> -p <id> -- oly
 Telas do `docs/design/m1-primeiro-agente.md` (casca, primeira abertura, provedores, adicionar chave, locais, remover, conversa, custos, configurações mínimas) contra `web/src/api/bindings.ts`. Para não esperar o núcleo: um `MockTransport implements Transport` (em `web/src/api/mock.ts`, ligado por `VITE_MOCK_CORE=1` e usado nos testes) que responde aos comandos e emite `CoreEvent` com o mesmo formato, inclusive lotes de streaming a cada 16–33 ms.
 
 Regras do contrato para a interface:
-- chamar `appSubscribe` **uma vez** por abertura, com as famílias `task.stream`, `task.updated`, `usage.recorded`, `provider.status`; no WebSocket todo ouvinte recebe todo evento da conexão;
-- lacuna de `seq` num tópico: recarregar pelo comando correspondente (`chat.history`, `provider.list`, `usage.summary`);
+- chamar `appSubscribe` na abertura com as famílias `task.stream`, `task.updated`, `usage.recorded`, `provider.status`, `vault.status`; chamar de novo é seguro (a nova assinatura substitui a anterior da mesma janela ou conexão, então o StrictMode do React e a reconexão não duplicam deltas);
+- lacuna de `seq` num tópico: recarregar pelo comando correspondente (`provider.list`, `usage.summary`); **no meio de um turno** (`task.stream:<id>`), parar de aplicar deltas daquela tarefa, mostrar "recebendo…", esperar o `task.updated` dela e então recarregar `chat.history`;
 - deltas de cada tarefa num buffer fora do React; um `requestAnimationFrame` aplica o buffer, então no máximo uma renderização por quadro;
 - modelo da conversa nova = `last_model` da primeira conversa de `thread.list` (decisão do Atlas: modelo por conversa no M1);
 - custo sempre em USD no M1, com `prices_as_of` ao lado; `billing = local` mostra "Grátis (local)"; `metered` sem custo mostra "sem preço" e não soma zero;
 - Markdown sem HTML, `urlTransform` com lista de esquemas, imagens do modelo não carregadas, links só por `appOpenExternal` (req. 16);
 - tema e idioma ficam no `localStorage` da interface (sem `settings.*` no M1); fontes do sistema.
+
+**Tela que falta no design: cofre.** Mesma linguagem visual (tokens e componentes do design, cor de destaque azul-petróleo). Aparece no lugar da casca enquanto `vault.status` não for `unlocked`:
+- `needs_password`: título "Proteja suas chaves com uma senha", texto curto explicando que o sistema não tem chaveiro e que a senha será pedida a cada abertura e não pode ser recuperada (sem ela, as API keys são cadastradas de novo); dois campos (senha e confirmação, mínimo 12, medidor simples), botão "Criar senha"; `weak_password` embaixo do campo, `role="alert"`.
+- `locked`: "Digite a senha do Optimuslyss", um campo, botão "Destrancar"; `wrong_password` mostra "Senha errada. Tente de novo em {{seconds}} s." e desabilita o botão pelo tempo; link "Esqueci a senha" explica o recadastro das chaves (nada é apagado sem confirmação).
+- `keyring_unavailable`: "O cofre do sistema não respondeu", com a dica de desbloquear o GNOME Keyring/KWallet (Linux) ou conferir o Gerenciador de Credenciais (Windows) e botão "Tentar de novo" (`vault.status`).
+- `key_lost`: faixa na tela de Provedores, não bloqueante: "A chave mestra sumiu do cofre do sistema. As conversas e o histórico continuam; cole de novo a chave de cada provedor." Cada provedor `key_lost` tem "Colar a chave de novo", que abre o diálogo de adicionar com `provider_id` preenchido (vendor e URL travados).
+- Campos de senha com `autocomplete="new-password"`/`"current-password"`, foco inicial no campo, Enter envia; o valor sai do estado do React logo depois do envio.
 
 **Testes:** Vitest com o transporte simulado; E2E (Playwright) e acessibilidade da lista da seção 16 do design; o teste de bindings sem campo de segredo já está no PR de contratos; uma medição em modo dev do atraso delta → pintura (`performance.now()` contra `CoreEvent.at`) para a meta p95 ≤ 100 ms.
 
@@ -115,7 +126,7 @@ Regras do contrato para a interface:
 | `app.open_external` | `OpenExternalParams` → `Empty` | novo; confirmação nativa |
 | `catalog.status` | `Empty` → `CatalogStatus` | `catalog.refresh` fica fora (D4) |
 | `provider.list` | `Empty` → `ProviderList` | |
-| `provider.add_api_key` | `AddApiKeyParams` → `Provider` | testa com a lista de modelos; salva só se der certo |
+| `provider.add_api_key` | `AddApiKeyParams` → `Provider` | testa com a lista de modelos; salva só se der certo; com `provider_id`, recola a chave daquele provedor mantendo a origem (`key_lost`, rotação) |
 | `provider.detect_local` | `DetectLocalParams` → `ProviderList` | seção 6 |
 | `provider.test` | `ProviderRef` → `Provider` | novo (L6); também confirma um local `detected` |
 | `provider.remove` ★ | `ProviderRef` → `Empty` | apaga provedor e segredo; uso fica |
@@ -125,8 +136,9 @@ Regras do contrato para a interface:
 | `thread.list` / `thread.rename` / `thread.delete` | → `ThreadPage` / `Empty` / `Empty` | novos (L1); nome `thread.*`, não `chat.threads` |
 | `task.cancel` | `TaskRef` → `Empty` | |
 | `usage.summary` | `UsageSummaryParams` → `UsageSummary` | `utc_offset_minutes` (L7) |
+| `vault.status` / `vault.unlock` / `vault.set_password` | `Empty` / `VaultPasswordParams` → `VaultStatus` | novos (D-1) |
 
-Mudanças em relação ao SRS §7.2, todas aditivas: `provider.test`, `thread.*`, `app.open_external`. `app.unsubscribe` e o `since` do `app.subscribe` ficam para o M7 (reconexão do WebSocket).
+Mudanças em relação ao SRS §7.2, todas aditivas: `provider.test`, `thread.*`, `app.open_external`, `vault.*`. `app.unsubscribe` e o `since` do `app.subscribe` ficam para o M7 (reconexão do WebSocket).
 
 ## 3. Canal de eventos nos dois transportes
 
@@ -135,8 +147,10 @@ O S-06 só tinha pedido e resposta. O contrato agora tem um grupo `streams` no `
 - **Comando de stream:** `app.subscribe {topics}`. No Tauri o macro gera o comando com um segundo argumento `on_event: tauri::ipc::Channel<CoreEvent>` (`onEvent` no JS) e monta `CallContext::with_events(EventSink)` sobre ele. No WebSocket todo pedido recebe o `EventSink` da conexão, que vira notificação `{"jsonrpc":"2.0","method":"event","params":CoreEvent}` (SRS §7.5). O `Transport` do TS ganhou `stream()`: o Tauri cria um `Channel`, o WebSocket registra o ouvinte das notificações.
 - **Envelope:** `CoreEvent {topic, seq, at, data}`; `data` é um enum marcado por `kind` (`task_stream`, `task_updated`, `usage_recorded`, `provider_status`). Tópicos: `task.stream:<task_id>`, `task.updated`, `usage.recorded`, `provider.status`. A assinatura é por família (`task.stream` casa com `task.stream:*`), então a interface assina uma vez na abertura e não há corrida entre `chat.send` e a assinatura.
 - **`seq`:** por tópico, `u32`. Lacuna = eventos perdidos → recarregar pelo comando (SRS §7.3).
-- **Pressão:** `EventSink::send` nunca bloqueia. No WebSocket a fila é de 256 mensagens por conexão; cheia, o evento é descartado (vira lacuna de `seq`); conexão fechada devolve `false` e o hub tira o assinante. No Tauri o `Channel::send` falha quando a webview soltou o canal (recarga), com o mesmo efeito.
-- **Hub (b4):** `EventHub` no `oly-core` com a lista de assinantes (famílias + `EventSink`) e o contador de `seq` por tópico; publica para quem casa e remove quem devolve `false`.
+- **Pressão:** `EventSink::send` nunca bloqueia. No WebSocket a fila é de 256 mensagens por conexão; cheia, o evento é descartado (vira lacuna de `seq`); conexão fechada devolve `false` e o hub tira o assinante.
+- **Uma assinatura por janela ou conexão:** todo `EventSink` tem uma chave, `tauri:<rótulo da webview>` (o macro lê o rótulo do `Webview` do comando) ou `ws:<id da conexão>`. O hub guarda no máximo uma assinatura por chave; um `app.subscribe` novo com a mesma chave **substitui** a anterior. Assim o StrictMode do React, uma recarga da webview e uma reconexão não duplicam eventos.
+- **Assinante morto depois de recarregar a webview:** o `Channel::send` do Tauri não falha quando a página antiga some (ele só agenda um *eval* na webview), então o hub não pode contar com isso. Duas defesas: a página nova assina de novo com a mesma chave e substitui a velha; e o hospedeiro registra `Builder::on_page_load` e, em `PageLoadEvent::Started`, chama `hub.unsubscribe("tauri:<rótulo>")`, para não mandar deltas a uma página que nunca assinou de novo. No WebSocket a desconexão fecha a fila e o próximo `send` devolve `false`.
+- **Hub (b4):** `EventHub` no `oly-core` com um mapa `chave → (famílias, EventSink)` e o contador de `seq` por tópico; publica para quem casa e remove quem devolve `false`. **Testes:** assinar duas vezes com a mesma chave entrega cada evento uma vez, só ao segundo *sink*; chaves diferentes recebem cada uma; `unsubscribe(chave)` para a entrega; *sink* que devolve `false` some do mapa; no desktop, com `MockRuntime`, disparar o `on_page_load` da janela `main` remove `tauri:main`. O PR de contratos já testa que a chave do WebSocket é estável numa conexão e diferente entre conexões.
 - **Lotes (meta §12.2, p95 ≤ 100 ms, lote 16–33 ms):** um agrupador por tarefa no runtime. O primeiro delta de um lote abre uma janela de 16 ms; o lote sai no fim da janela, ou antes se passar de 8 KiB, e sempre antes do `task.updated` final. Deltas seguidos do mesmo `kind` se juntam. `at` do lote = hora em que chegou o primeiro delta dele, para medir delta → pintura. O redator com estado roda no lote antes do envio. Na interface, um quadro de animação aplica o que chegou.
 - **Cancelamento:** cancelar uma **chamada** é largar o *future*: o WebSocket aborta as tarefas da conexão ao desconectar (S-06) e todo comando tem tempo máximo (teste de chave: 15 s). O **turno** não fica preso à chamada: `chat.send` responde na hora e o turno roda numa tarefa própria com um `CancellationToken` (`tokio-util`); `task.cancel` dispara o token, o runtime larga o stream do provedor (o que fecha a conexão HTTP), grava o parcial e emite `task.updated(cancelled)` e `usage.recorded` com o último uso que o provedor informou. Recarregar a webview não cancela o turno. Por isso o `CallContext` não carrega token no M1 (D3).
 
@@ -220,7 +234,7 @@ Os nomes de campo são conferidos contra as fixtures gravadas no b3; o que diver
 | Fatia | Requisitos (`docs/seguranca/ameacas-m1.md` §3) |
 |---|---|
 | (a) dados | 21 (permissões do banco, WAL, SHM, backup), 22 (só parâmetros, `group_by` fechado), 23 |
-| (b1) secrets | 1, 2, 3, 4, 5, 6, 8, 10 |
+| (b1) secrets | 1, 2, 3 (com `vault.*`), 4, 5, 6, 8, 10 |
 | (b2) catalog | 18 |
 | (b3) providers | 9, 11, 12, 14, 15, 17 |
 | (b4) núcleo/casca | 7 (export: não há export no M1; o teste canário cobre o que existir), 13 (D2), 19, 20, 22, 24 (política de privacidade: só no que o M1 envia; sem cotação), 25 |
@@ -236,13 +250,13 @@ Os nomes de campo são conferidos contra as fixtures gravadas no b3; o que diver
 | D3 | `CallContext` sem token de cancelamento; turno cancelado por `task.cancel` | A chamada já é cancelável largando o *future*; o turno vive além da chamada |
 | D4 | Catálogo só embutido no M1; busca na rede no M2 | Precisa do interruptor, da política de privacidade e da custódia da chave privada |
 | D5 | Custo só em USD no M1; sem `fx_rates` | Decisão do Atlas: câmbio exigiria mais uma saída de rede |
-| D6 | Local na mesma conta de usuário (Linux) entra conectado sem confirmação; outro UID ou Windows pedem uma confirmação | Concilia o design ("nenhuma ação necessária") com a S-16; segurança vence onde não dá para verificar |
+| D6 | Local na mesma conta de usuário (Linux) entra conectado sem confirmação; outro UID ou Windows pedem uma confirmação. **Aceita pelo Atlas e pelo Jean** | Concilia o design ("nenhuma ação necessária") com a S-16; segurança vence onde não dá para verificar |
 | D7 | `threads.title` na migration do M1 | Renomear conversa (L1); a migration ainda não existe em lugar nenhum |
 | D8 | Dias do painel no fuso local da interface (`utc_offset_minutes`); índice por `at` em vez de `substr(at,1,10)` | O dia UTC corta às 21 h no Brasil; horário de verão não existe hoje no Brasil, o erro em outros fusos é de 1 h por ano |
 | D9 | Sem `usage_daily` no M1; o resumo consulta `usage_events` | Volume de um usuário por 13 meses cabe; a agregação volta com a retenção (M6) já com os cinco baldes |
 | D10 | OpenAI pela Chat Completions no M1 | Um formato para todos os compatíveis; raciocínio da OpenAI só como contagem |
 | D11 | Mapeamento de raciocínio por modelo no catálogo | As APIs mudam isso com frequência; atualizar sem release |
-| D12 | Duplicata de chave (L11): o núcleo decifra as chaves do mesmo vendor e URL e compara em tempo constante | Sem coluna nova de hash; poucos provedores por instância |
+| D12 | Duplicata de chave (L11): `secrets.dedup_mac` = HMAC-SHA256 da chave com uma subchave da chave mestra (HKDF, rótulo `dedup-v1`) e a origem; ao adicionar, compara o MAC, sem decifrar nada. Com `key_lost` a chave mestra é outra, os MACs antigos não batem e não há falso positivo; recolar com `provider_id` regrava o MAC | Não depende de abrir uma chave perdida; o MAC não revela a chave sem a chave mestra |
 | D13 | Totais em `u64` no Rust e `number` no TS (`specta(type = u32)`), exatos até 2^53 | O specta proíbe `u64`; nenhum total de uma instância chega perto |
 | D14 | `ContentFilter` encerra o turno como `failed` com `content_blocked` | O design trata como erro com ação "Trocar modelo" |
 | D15 | Tema e idioma no `localStorage` da interface; sem `settings.*` no M1 | Preferência de exibição; a moeda saiu (D5) |
@@ -251,11 +265,13 @@ Os nomes de campo são conferidos contra as fixtures gravadas no b3; o que diver
 
 Busca do catálogo na rede e `catalog.refresh` (M2); conversão de moeda e `fx_rates`; `app.unsubscribe` e `since` (M7); ferramentas do agente, permissões e `tool_call`/`tool_result` no stream (M2); estúdio de agentes e `agent.*` (M2); compactação de contexto (M2); anexos e referências da biblioteca no `chat.send` (M4); busca nas conversas (`messages_fts`); faixas de preço por tamanho de prompt; Responses API da OpenAI; CLIs por assinatura (M3); OAuth (pós-MVP); rotação da chave mestra pela interface (o formato já entra); modo servidor ligado (M7); orçamentos e alertas (M6).
 
-## 10. Decisões do Jean já aplicadas (2026-12-16) e pergunta aberta
+| D16 | Custo de um turno: soma exata de `tokens × preço` (preço em µUSD por milhão, `3_000_000` = US$ 3/Mtok) nos cinco baldes, dividida por 1.000.000 uma vez, arredondada para cima a partir de meio | Arredondar por balde somaria erro; uma regra só para todos |
+
+## 10. Decisões do Jean já aplicadas (2026-12-16)
 
 Aplicadas: D-1 (cofre do SO no desktop; senha a cada abertura sem Secret Service; servidor com a chave injetada por gerenciador de segredos), D-2 (trocar URL base pede a chave de novo), D-3 (`http` só em loopback e IPs privados, com aviso; internet sempre `https`), D-4 (chave privada do catálogo com o Jean, reserva gerada, CI só com a pública), D-5 (sem chave de recuperação no M1), cor de destaque azul-petróleo (design).
 
-Aberta: aceita a D6 (local da mesma conta de usuário entra sem confirmação no Linux; Windows sempre confirma uma vez)?
+D6 aceita. Nenhuma pergunta aberta para o M1.
 
 ## 11. Riscos
 
