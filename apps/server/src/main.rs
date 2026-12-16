@@ -1,6 +1,7 @@
 //! Optimuslyss server host. Spike S-06: JSON-RPC 2.0 over WebSocket on `/rpc`,
 //! answering the same `oly-api` catalog the desktop serves over Tauri IPC.
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -14,15 +15,15 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use oly_api::CallContext;
+use oly_api::{ApiError, CallContext};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::{sync::mpsc, task::JoinSet};
 
 const DEFAULT_ADDR: &str = "127.0.0.1:7878";
-/// Vite dev server (`pnpm dev`, `strictPort`).
+/// Vite dev server (`pnpm dev`, `strictPort`); allowed in debug builds only.
 const DEV_ORIGINS: [&str; 2] = ["http://localhost:5173", "http://127.0.0.1:5173"];
-/// Requests running at once per connection; the reply channel holds as many.
+/// Requests running or waiting to be written, per connection.
 const MAX_IN_FLIGHT: usize = 32;
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -64,26 +65,37 @@ async fn upgrade(
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    ws.max_message_size(1 << 20).on_upgrade(serve)
+    ws.max_message_size(1 << 20)
+        .on_upgrade(|socket| serve(socket, handle))
 }
 
 /// Each request runs in its own task, so a slow command does not hold the
-/// connection; replies (and later events) go out through one writer.
-async fn serve(mut socket: WebSocket) {
+/// connection; replies (and later events) go out through one writer. A task
+/// reserves its reply slot before it starts, so at most `MAX_IN_FLIGHT` run or
+/// wait to be written; past that the request gets `busy` at once. The socket is
+/// always read, so a disconnect is seen even when full, and leaving aborts the
+/// tasks still running (the `JoinSet` is dropped).
+async fn serve<F, Fut>(mut socket: WebSocket, handle: F)
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Value> + Send + 'static,
+{
     let (tx, mut rx) = mpsc::channel::<String>(MAX_IN_FLIGHT);
-    let slots = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
+    let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
             msg = socket.recv() => match msg {
-                Some(Ok(Message::Text(text))) => {
-                    let Ok(slot) = slots.clone().acquire_owned().await else { break };
-                    let tx = tx.clone();
-                    tokio::spawn(async move {
-                        let reply = handle(text.as_str()).await;
-                        drop(slot);
-                        let _ = tx.send(reply.to_string()).await;
-                    });
-                }
+                Some(Ok(Message::Text(text))) => match tx.clone().try_reserve_owned() {
+                    Ok(slot) => {
+                        let reply = handle(text.as_str().to_owned());
+                        tasks.spawn(async move { slot.send(reply.await.to_string()); });
+                    }
+                    Err(_) => {
+                        if socket.send(Message::text(busy(text.as_str()).to_string())).await.is_err() {
+                            break;
+                        }
+                    }
+                },
                 Some(Ok(_)) => {}
                 _ => break,
             },
@@ -92,8 +104,22 @@ async fn serve(mut socket: WebSocket) {
                     break;
                 }
             }
+            Some(_) = tasks.join_next() => {}
         }
     }
+}
+
+fn id_of(value: &Value) -> Option<Id> {
+    value
+        .get("id")
+        .and_then(|id| serde_json::from_value(id.clone()).ok())
+}
+
+fn busy(text: &str) -> Value {
+    let id = id_of(&serde_json::from_str(text).unwrap_or_default());
+    let mut e = ApiError::new("busy");
+    e.retryable = true;
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": e.code, "data": e}})
 }
 
 fn error(id: Option<&Id>, code: i64, message: &str) -> Value {
@@ -101,13 +127,11 @@ fn error(id: Option<&Id>, code: i64, message: &str) -> Value {
 }
 
 // shortcut: batches and client notifications get -32600; add them if a client needs them.
-async fn handle(text: &str) -> Value {
-    let Ok(value) = serde_json::from_str::<Value>(text) else {
+async fn handle(text: String) -> Value {
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
         return error(None, -32700, "parse error");
     };
-    let id = value
-        .get("id")
-        .and_then(|id| serde_json::from_value::<Id>(id.clone()).ok());
+    let id = id_of(&value);
     let req = match serde_json::from_value::<Request>(value) {
         Ok(req) if req.jsonrpc == "2.0" && matches!(req.params, Value::Null | Value::Object(_)) => {
             req
@@ -128,23 +152,22 @@ async fn handle(text: &str) -> Value {
     }
 }
 
-/// Loopback only, unless `allow_remote` (`OLY_SERVER_ALLOW_REMOTE=1`).
-fn bind_addr(addr: Option<&str>, allow_remote: bool) -> Result<SocketAddr, String> {
+/// Loopback only: no auth until sessions (SRV-01) land in M7.
+fn bind_addr(addr: Option<&str>) -> Result<SocketAddr, String> {
     let addr = addr.unwrap_or(DEFAULT_ADDR);
     let parsed: SocketAddr = addr
         .parse()
         .map_err(|_| format!("OLY_SERVER_ADDR must be ip:port, got {addr:?}"))?;
-    if !parsed.ip().is_loopback() && !allow_remote {
+    if !parsed.ip().is_loopback() {
         return Err(format!(
-            "refusing to listen on non-loopback {parsed}: the server has no auth yet (M7); \
-             set OLY_SERVER_ALLOW_REMOTE=1 to override"
+            "refusing to listen on non-loopback {parsed}: the server has no auth until M7"
         ));
     }
     Ok(parsed)
 }
 
-/// `OLY_SERVER_ALLOWED_ORIGINS` (comma-separated) or this server's own origin
-/// plus the Vite dev server.
+/// `OLY_SERVER_ALLOWED_ORIGINS` (comma-separated) or this server's own origin,
+/// plus the Vite dev server in debug builds.
 fn allowed_origins(addr: SocketAddr, env: Option<&str>) -> Origins {
     match env {
         Some(list) => list
@@ -154,11 +177,13 @@ fn allowed_origins(addr: SocketAddr, env: Option<&str>) -> Origins {
             .map(str::to_owned)
             .collect(),
         None => {
-            let mut o = vec![format!("http://{addr}")];
-            if addr.ip().is_loopback() {
-                o.push(format!("http://localhost:{}", addr.port()));
+            let mut o = vec![
+                format!("http://{addr}"),
+                format!("http://localhost:{}", addr.port()),
+            ];
+            if cfg!(debug_assertions) {
+                o.extend(DEV_ORIGINS.map(str::to_owned));
             }
-            o.extend(DEV_ORIGINS.map(str::to_owned));
             o.into()
         }
     }
@@ -166,17 +191,8 @@ fn allowed_origins(addr: SocketAddr, env: Option<&str>) -> Origins {
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
-    let allow_remote = std::env::var("OLY_SERVER_ALLOW_REMOTE").is_ok_and(|v| v == "1");
-    let addr = bind_addr(
-        std::env::var("OLY_SERVER_ADDR").ok().as_deref(),
-        allow_remote,
-    )
-    .map_err(std::io::Error::other)?;
-    if !addr.ip().is_loopback() {
-        eprintln!(
-            "warning: listening on {addr} without authentication (OLY_SERVER_ALLOW_REMOTE=1)"
-        );
-    }
+    let addr = bind_addr(std::env::var("OLY_SERVER_ADDR").ok().as_deref())
+        .map_err(std::io::Error::other)?;
     let origins = allowed_origins(
         addr,
         std::env::var("OLY_SERVER_ALLOWED_ORIGINS").ok().as_deref(),
@@ -193,6 +209,9 @@ async fn main() -> std::io::Result<()> {
 mod tests {
     use super::*;
     use futures_util::{SinkExt, StreamExt};
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::time::Duration;
+    use tokio::sync::Semaphore;
     use tokio_tungstenite::tungstenite::{
         Error as WsError, Message as WsMessage, client::IntoClientRequest,
     };
@@ -203,6 +222,69 @@ mod tests {
         let origins = allowed_origins(addr, None);
         tokio::spawn(async move { axum::serve(listener, router(origins)).await });
         addr
+    }
+
+    /// Server whose every command is `handle`, to test the connection loop.
+    async fn server_with<F, Fut>(handle: F) -> SocketAddr
+    where
+        F: Fn(String) -> Fut + Clone + Send + Sync + 'static,
+        Fut: Future<Output = Value> + Send + 'static,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/rpc",
+            get(move |ws: WebSocketUpgrade| {
+                let h = handle.clone();
+                async move { ws.on_upgrade(move |s| serve(s, h)) }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        addr
+    }
+
+    /// Slow command: counts starts, waits for `open`, counts drops (abort or end).
+    struct Gate {
+        started: AtomicUsize,
+        dropped: AtomicUsize,
+        open: Semaphore,
+    }
+
+    struct OnDrop(Arc<Gate>);
+    impl Drop for OnDrop {
+        fn drop(&mut self) {
+            self.0.dropped.fetch_add(1, SeqCst);
+        }
+    }
+
+    async fn slow_server() -> (Arc<Gate>, SocketAddr) {
+        let gate = Arc::new(Gate {
+            started: AtomicUsize::new(0),
+            dropped: AtomicUsize::new(0),
+            open: Semaphore::new(0),
+        });
+        let g = gate.clone();
+        let addr = server_with(move |text| {
+            let g = g.clone();
+            async move {
+                g.started.fetch_add(1, SeqCst);
+                let _guard = OnDrop(g.clone());
+                let _permit = g.open.acquire().await.unwrap();
+                json!({"jsonrpc": "2.0", "id": id_of(&serde_json::from_str(&text).unwrap()), "result": "ok"})
+            }
+        })
+        .await;
+        (gate, addr)
+    }
+
+    async fn until(what: &str, f: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !f() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
     }
 
     async fn connect(
@@ -297,13 +379,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn requests_past_the_limit_get_busy_and_saturation_recovers() {
+        let (gate, addr) = slow_server().await;
+        let mut ws = connect(addr, None).await.unwrap();
+        let extra = 8;
+        for id in 0..MAX_IN_FLIGHT + extra {
+            let req = json!({"jsonrpc": "2.0", "id": id, "method": "slow"});
+            ws.send(WsMessage::text(req.to_string())).await.unwrap();
+        }
+        let mut next = async || -> Value {
+            let msg = tokio::time::timeout(Duration::from_secs(5), ws.next()).await;
+            serde_json::from_str(msg.expect("reply").unwrap().unwrap().to_text().unwrap()).unwrap()
+        };
+        // The slots are taken when the request is read: the first 32 run, the rest get busy.
+        for id in MAX_IN_FLIGHT..MAX_IN_FLIGHT + extra {
+            let r = next().await;
+            assert_eq!(
+                (r["id"].as_u64(), &r["error"]["data"]["code"]),
+                (Some(id as u64), &json!("busy"))
+            );
+            assert_eq!(r["error"]["data"]["retryable"], true);
+        }
+        until("32 starts", || gate.started.load(SeqCst) == MAX_IN_FLIGHT).await;
+        gate.open.add_permits(MAX_IN_FLIGHT);
+        for _ in 0..MAX_IN_FLIGHT {
+            assert_eq!(next().await["result"], "ok");
+        }
+        assert_eq!(gate.started.load(SeqCst), MAX_IN_FLIGHT);
+    }
+
+    #[tokio::test]
+    async fn disconnect_aborts_running_commands() {
+        let (gate, addr) = slow_server().await;
+        let mut ws = connect(addr, None).await.unwrap();
+        for id in 0..3 {
+            let req = json!({"jsonrpc": "2.0", "id": id, "method": "slow"});
+            ws.send(WsMessage::text(req.to_string())).await.unwrap();
+        }
+        until("3 starts", || gate.started.load(SeqCst) == 3).await;
+        drop(ws);
+        until("3 aborts", || gate.dropped.load(SeqCst) == 3).await;
+        assert_eq!(gate.open.available_permits(), 0, "none finished on its own");
+    }
+
+    #[tokio::test]
     async fn foreign_origin_is_refused() {
         let addr = server().await;
-        match connect(addr, Some("https://evil.example")).await {
-            Err(WsError::Http(resp)) => assert_eq!(resp.status(), 403),
-            other => panic!("expected 403, got {:?}", other.map(|_| ())),
+        for origin in [
+            "https://evil.example".to_owned(),
+            "null".to_owned(),
+            format!("http://{addr}.evil.example"),
+            "http://localhost:51730".to_owned(),
+            format!("http://[::1]:{}", addr.port()),
+            format!("https://{addr}"),
+        ] {
+            match connect(addr, Some(&origin)).await {
+                Err(WsError::Http(resp)) => assert_eq!(resp.status(), 403, "{origin}"),
+                other => panic!("{origin}: expected 403, got {:?}", other.map(|_| ())),
+            }
         }
-        assert!(connect(addr, Some("null")).await.is_err());
     }
 
     #[tokio::test]
@@ -315,6 +449,7 @@ mod tests {
         connect(addr, Some(&format!("http://localhost:{}", addr.port())))
             .await
             .unwrap();
+        // Debug builds (tests) also allow the Vite dev server; release builds do not.
         connect(addr, Some("http://localhost:5173")).await.unwrap();
     }
 
@@ -329,12 +464,11 @@ mod tests {
     }
 
     #[test]
-    fn bind_is_loopback_unless_opted_in() {
-        assert_eq!(bind_addr(None, false).unwrap().to_string(), DEFAULT_ADDR);
-        assert!(bind_addr(Some("[::1]:9000"), false).is_ok());
-        assert!(bind_addr(Some("0.0.0.0:7878"), false).is_err());
-        assert!(bind_addr(Some("192.168.0.10:7878"), false).is_err());
-        assert!(bind_addr(Some("localhost:7878"), false).is_err());
-        assert!(bind_addr(Some("0.0.0.0:7878"), true).is_ok());
+    fn bind_is_loopback_only() {
+        assert_eq!(bind_addr(None).unwrap().to_string(), DEFAULT_ADDR);
+        assert!(bind_addr(Some("[::1]:9000")).is_ok());
+        assert!(bind_addr(Some("0.0.0.0:7878")).is_err());
+        assert!(bind_addr(Some("192.168.0.10:7878")).is_err());
+        assert!(bind_addr(Some("localhost:7878")).is_err());
     }
 }
