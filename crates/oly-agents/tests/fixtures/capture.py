@@ -9,7 +9,8 @@ Every message is written to OUT as one JSON line, already sanitized:
   ndjson : the CLI's stdout lines, as they came.
   jsonrpc: {"dir": "send" | "recv", "msg": {...}} in the order they happened.
 
-STEPS.json is a list of {"method", "params", "wait"?, "notify"?}. Strings in params may use
+STEPS.json (versioned in steps/) is a list of {"method", "params", "wait"?, "notify"?}.
+Strings in params may use ${OLY_*} environment variables (OLY_WORK, OLY_OUTSIDE) and
 ${name} taken from earlier results (sessionId, threadId). "wait" is the method of
 a notification to wait for after the response (e.g. "turn/completed").
 Server-to-client requests are answered by AUTO_REPLY below.
@@ -112,7 +113,8 @@ def run_jsonrpc(out_path, cmd, steps):
     inbox = queue.Queue()
     threading.Thread(target=lambda: [inbox.put(l) for l in p.stdout] and inbox.put(None), daemon=True).start()
     out = open(out_path, "w")
-    env = {}
+    # ${OLY_WORK}, ${OLY_OUTSIDE}... come from the environment; ids from earlier results.
+    env = {k: v for k, v in os.environ.items() if k.startswith("OLY_")}
     next_id = 0
 
     def send(msg):

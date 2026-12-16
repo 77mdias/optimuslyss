@@ -2338,6 +2338,10 @@ dependencies = [
 [[package]]
 name = "oly-agents"
 version = "0.0.0"
+dependencies = [
+ "oly-sandbox",
+ "serde_json",
+]
 
 [[package]]
 name = "oly-api"
@@ -2388,9 +2392,6 @@ version = "0.0.0"
 [[package]]
 name = "oly-providers"
 version = "0.0.0"
-dependencies = [
- "serde_json",
-]
 
 [[package]]
 name = "oly-sandbox"

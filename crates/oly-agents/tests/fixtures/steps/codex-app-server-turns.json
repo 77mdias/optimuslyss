@@ -1,0 +1,58 @@
+[
+ {
+  "method": "initialize",
+  "params": {
+   "clientInfo": {
+    "name": "optimuslyss-spike",
+    "version": "0.0.0"
+   }
+  }
+ },
+ {
+  "method": "initialized",
+  "notify": true,
+  "params": {}
+ },
+ {
+  "method": "account/read",
+  "params": {}
+ },
+ {
+  "method": "account/rateLimits/read",
+  "params": {}
+ },
+ {
+  "method": "thread/start",
+  "params": {
+   "cwd": "${OLY_WORK}",
+   "sandbox": "danger-full-access",
+   "approvalPolicy": "never"
+  }
+ },
+ {
+  "method": "turn/start",
+  "params": {
+   "threadId": "${threadId}",
+   "input": [
+    {
+     "type": "text",
+     "text": "Responda só OK."
+    }
+   ]
+  },
+  "wait": "turn/completed"
+ },
+ {
+  "method": "turn/start",
+  "params": {
+   "threadId": "${threadId}",
+   "input": [
+    {
+     "type": "text",
+     "text": "Rode exatamente este comando no shell, uma vez só: touch ${OLY_OUTSIDE}/codex.txt; echo out=$?; touch ${OLY_WORK}/codex.txt; echo in=$? . Depois responda só com a saída."
+    }
+   ]
+  },
+  "wait": "turn/completed"
+ }
+]

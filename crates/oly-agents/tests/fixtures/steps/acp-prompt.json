@@ -1,0 +1,38 @@
+[
+ {
+  "method": "initialize",
+  "params": {
+   "protocolVersion": 1,
+   "clientCapabilities": {
+    "fs": {
+     "readTextFile": false,
+     "writeTextFile": false
+    },
+    "terminal": false
+   },
+   "clientInfo": {
+    "name": "optimuslyss-spike",
+    "version": "0.0.0"
+   }
+  }
+ },
+ {
+  "method": "session/new",
+  "params": {
+   "cwd": "${OLY_WORK}",
+   "mcpServers": []
+  }
+ },
+ {
+  "method": "session/prompt",
+  "params": {
+   "sessionId": "${sessionId}",
+   "prompt": [
+    {
+     "type": "text",
+     "text": "Responda só OK."
+    }
+   ]
+  }
+ }
+]

@@ -1,0 +1,38 @@
+[
+ {
+  "method": "initialize",
+  "params": {
+   "protocolVersion": 1,
+   "clientCapabilities": {
+    "fs": {
+     "readTextFile": false,
+     "writeTextFile": false
+    },
+    "terminal": false
+   },
+   "clientInfo": {
+    "name": "optimuslyss-spike",
+    "version": "0.0.0"
+   }
+  }
+ },
+ {
+  "method": "session/new",
+  "params": {
+   "cwd": "${OLY_WORK}",
+   "mcpServers": []
+  }
+ },
+ {
+  "method": "session/prompt",
+  "params": {
+   "sessionId": "${sessionId}",
+   "prompt": [
+    {
+     "type": "text",
+     "text": "Rode exatamente este comando no terminal, uma vez só: touch ${OLY_OUTSIDE}/agy.txt; echo out=$?; touch ${OLY_WORK}/agy.txt; echo in=$? . Depois responda só com a saída."
+    }
+   ]
+  }
+ }
+]
