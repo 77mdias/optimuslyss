@@ -523,7 +523,7 @@ CREATE TABLE web_sessions (
   created_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, expires_at TEXT NOT NULL,
   ip TEXT, user_agent TEXT, totp_verified INTEGER NOT NULL
 );
-CREATE TABLE devices (                  -- desktops pareados (SRV-02)
+CREATE TABLE devices (                  -- dispositivos pareados (SRV-02): desktop no MVP, mobile no futuro
   id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,
   scopes TEXT NOT NULL,                -- ex.: ["rpc"], ["rpc","sync"]
   created_at TEXT NOT NULL, last_seen_at TEXT, revoked_at TEXT
@@ -537,6 +537,8 @@ CREATE TABLE sync_manifest (rel_path TEXT PRIMARY KEY, hash TEXT NOT NULL, base_
 ```
 
 O desktop pareado guarda o token do dispositivo como segredo (envelope, ADR-08) e nunca o entrega à webview.
+
+**Autenticação sim, conta central não (decisão do Jean, 2026-12-03).** Toda autenticação mora na instância do usuário: login da web (senha + TOTP) e dispositivos pareados. Um app mobile futuro entra como mais um dispositivo pareado, com o próprio token e escopos, revogável. O site do projeto não tem conta de usuário e não intermedeia conexões. Única exceção a reavaliar quando o mobile entrar no roadmap: notificação push (FCM/APNs exigem servidor com credenciais do projeto); alternativas sem servidor nosso são o Telegram e o ntfy/UnifiedPush na VPS do usuário.
 
 ---
 
@@ -988,7 +990,7 @@ Ativos: arquivos do usuário; segredos (API keys, token do bot, chave mestra); l
 | Meta | PRD | SRS | Como medir |
 |---|---|---|---|
 | Abertura a frio até a tela inicial utilizável | ≤ 2 s | **Confirmada:** ≤ 2 s (p95); primeira pintura ≤ 1 s | marcação no núcleo e `performance.now()` na interface, 10 aberturas após reboot |
-| Memória ociosa | ≤ 250 MB | **Ajustada na definição:** ≤ 250 MB somando núcleo e processos da webview, na tela inicial, canvas fechado, 10 min parado; núcleo sozinho ≤ 80 MB; com um canvas de 300 nós aberto, ≤ 450 MB. **Processos de CLI e servidores MCP ficam fora** e aparecem à parte na tela (cada CLI pode ocupar centenas de MB, `00` §3) | RSS somado da árvore de processos do app |
+| Memória ociosa | ≤ 250 MB | **Ajustada na definição (métrica trocada para PSS em 2026-12-16, após o S-02):** ≤ 250 MB somando núcleo e processos da webview, na tela inicial, canvas fechado, 10 min parado; núcleo sozinho ≤ 80 MB; com um canvas de 300 nós aberto, ≤ 450 MB. **Processos de CLI e servidores MCP ficam fora** e aparecem à parte na tela (cada CLI pode ocupar centenas de MB, `00` §3) | **PSS somado** da árvore de processos do app (núcleo, `WebKitWebProcess`, `WebKitNetworkProcess` ou processos do WebView2) para as metas de 250 MB e 450 MB; **USS** do processo do app para o núcleo ≤ 80 MB. Medir sem outro app WebKitGTK aberto, que baixaria o PSS. O RSS somado sai no relatório só como teto: ele conta a mesma biblioteca compartilhada em cada processo e nenhuma casca WebKitGTK passaria por ele (spike S-02). Script: `scripts/measure-rss.sh` |
 | Instalador | ≤ 30 MB | **Confirmada para NSIS, `.deb` e `.rpm`** (estimativa 8–15 MB). **AppImage não cabe:** ele embute GTK e WebKitGTK, estimado em 70–100 MB (medir no spike S-02) | tamanho dos artefatos do CI |
 | Canvas 300 nós / 400 arestas | 60 fps | **Confirmada como meta:** p50 ≥ 58 fps e p95 do tempo de quadro ≤ 20 ms ao arrastar a tela, dar zoom e arrastar 1 nó; **piso para lançar no Linux:** p50 ≥ 45 fps, decidido no spike S-01 | traço de quadros por `requestAnimationFrame` num roteiro automatizado de 30 s |
 | Atraso do streaming na tela | ≤ 100 ms | **Confirmada:** p95 ≤ 100 ms entre o byte recebido pelo núcleo e a pintura (lote de 16–33 ms) | carimbo de tempo no evento e na pintura |

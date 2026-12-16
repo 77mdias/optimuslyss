@@ -1,0 +1,16 @@
+[package]
+name = "s01-canvas"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# Throwaway spike: its own workspace, outside the repository's Cargo workspace.
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# custom-protocol = production build that embeds ../dist (no dev server, no Tauri CLI needed).
+tauri = { version = "2", features = ["custom-protocol"] }
