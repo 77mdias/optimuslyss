@@ -1,6 +1,23 @@
 //! Master key (OS keyring or file), envelope encryption, redactor (SRS ADR-08).
+//!
+//! What the core (b4) wires together, in `docs/arquitetura/m1-plano.md` §1:
+//! - [`open_master_key`] with [`OsKeyring`] (desktop) or [`PasswordGate`] /
+//!   [`PasswordRecord`] (desktop without an OS vault) gives the [`MasterKey`];
+//! - [`Envelope`] seals and opens each row of `secrets`, bound by [`SecretAad`];
+//! - [`dedup_mac`] fills `secrets.dedup_mac` (D12);
+//! - [`Redactor`] (plus [`StreamRedactor`] for deltas, [`Redactor::writer`] for
+//!   `tracing`, [`Redactor::install_panic_hook`]) hides every loaded secret.
 
 use std::path::PathBuf;
+
+mod envelope;
+mod key;
+
+pub use envelope::{Envelope, EnvelopeError, Sealed, SecretAad, SecretValue, dedup_mac};
+pub use key::{
+    KEYRING_SERVICE, KeyStore, KeyStoreError, MasterKey, OsKeyring, master_key_account,
+    open_master_key,
+};
 
 /// Where the instance's 256-bit master key comes from. The host picks one at
 /// start; nothing else in the core knows which (M1 plan, section 1 b1).
@@ -15,8 +32,34 @@ pub enum MasterKeySource {
     Password,
     /// Server/headless: a file injected at run time by a secrets manager,
     /// e.g. a Docker secret under `/run/secrets` (`OLY_MASTER_KEY_FILE`).
+    /// Not implemented in M1 (M7).
     File(PathBuf),
     /// Server/headless, last resort: `OLY_MASTER_KEY`, removed from the process
     /// environment right after it is read so no child inherits it.
+    /// Not implemented in M1 (M7).
     Env,
+}
+
+impl MasterKeySource {
+    /// `VaultStatus.source`.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::OsKeyring => "os_keyring",
+            Self::Password => "password",
+            Self::File(_) => "file",
+            Self::Env => "env",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use static_assertions::assert_not_impl_any;
+
+    use super::*;
+
+    // Req. 6: secret types never print or serialise (checked at compile time).
+    assert_not_impl_any!(MasterKey: std::fmt::Debug, std::fmt::Display, Clone);
+    assert_not_impl_any!(SecretValue: std::fmt::Debug, std::fmt::Display, Clone);
+    assert_not_impl_any!(Envelope: std::fmt::Debug, std::fmt::Display, Clone);
 }
