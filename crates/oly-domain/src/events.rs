@@ -1,13 +1,12 @@
-//! Events from the core to the interface (SRS §7.3), over a Tauri `Channel` on
-//! the desktop and JSON-RPC notifications (`method: "event"`) on the WebSocket.
+//! Events from the core to the interface (SRS §7.3). They live here, not in
+//! `oly-api`, because the core publishes them and never depends on `oly-api`
+//! (SRS §4). The hosts carry them over a Tauri `Channel` or WebSocket notifications.
 
 use std::sync::Arc;
 
-use oly_domain::{Billing, ModelRef, ProviderStatus, TokenUsage};
+use crate::{ApiError, Billing, ModelRef, ProviderStatus, TokenUsage};
 use serde::{Deserialize, Serialize};
 use specta::Type;
-
-use crate::ApiError;
 
 /// Envelope of every event: `{topic, seq, at, data}` (SRS §7.3).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
@@ -36,6 +35,32 @@ pub enum EventData {
     UsageRecorded(UsageRecord),
     /// Topic `provider.status`.
     ProviderStatus(ProviderStatusChange),
+    /// Topic `vault.status`: the master key became available, locked or lost.
+    VaultStatus(VaultStatus),
+}
+
+/// State of the instance's master key (SRS ADR-08, threat model M1 S-01).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum VaultState {
+    /// The key is loaded; secrets can be opened.
+    Unlocked,
+    /// Password mode: waiting for `vault.unlock`.
+    Locked,
+    /// No OS vault on this desktop and no password yet: `vault.set_password` creates the key.
+    NeedsPassword,
+    /// The OS vault did not answer (locked keyring, service down). Retry; never a new key.
+    KeyringUnavailable,
+    /// Secrets exist but their key is gone. Nothing is deleted; keys are pasted again.
+    KeyLost,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+pub struct VaultStatus {
+    pub state: VaultState,
+    /// `os_keyring`, `password`, `file` or `env`.
+    pub source: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
@@ -108,21 +133,38 @@ pub struct ProviderStatusChange {
 /// Where a subscription's events go; built by the host, never by the interface.
 /// `send` must not block: it returns `false` once the other end is gone, and the
 /// core then drops the subscription.
+///
+/// `key` names the subscriber: `tauri:<webview label>` or `ws:<connection id>`.
+/// The hub keeps one subscription per key, so subscribing again (React StrictMode,
+/// a webview reload, a reconnect) replaces the previous one instead of doubling events.
 #[derive(Clone)]
-pub struct EventSink(Arc<dyn Fn(CoreEvent) -> bool + Send + Sync>);
+pub struct EventSink {
+    key: Arc<str>,
+    send: Arc<dyn Fn(CoreEvent) -> bool + Send + Sync>,
+}
 
 impl EventSink {
-    pub fn new(f: impl Fn(CoreEvent) -> bool + Send + Sync + 'static) -> Self {
-        Self(Arc::new(f))
+    pub fn new(
+        key: impl Into<Arc<str>>,
+        f: impl Fn(CoreEvent) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            key: key.into(),
+            send: Arc::new(f),
+        }
+    }
+
+    pub fn key(&self) -> &str {
+        &self.key
     }
 
     pub fn send(&self, event: CoreEvent) -> bool {
-        (self.0)(event)
+        (self.send)(event)
     }
 }
 
 impl std::fmt::Debug for EventSink {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("EventSink")
+        f.debug_tuple("EventSink").field(&self.key).finish()
     }
 }

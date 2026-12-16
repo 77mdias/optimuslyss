@@ -33,21 +33,6 @@ impl ApiError {
     pub fn not_implemented() -> Self {
         Self::new("not_implemented")
     }
-
-    pub(crate) fn invalid_params(e: serde_json::Error) -> Self {
-        // Only the position: the serde message may echo user data.
-        Self::new("invalid_params")
-            .with_param("line", e.line())
-            .with_param("column", e.column())
-    }
-
-    pub(crate) fn unknown_method(method: &str) -> Self {
-        Self::new("unknown_method").with_param("method", method)
-    }
-
-    pub(crate) fn internal() -> Self {
-        Self::new("internal")
-    }
 }
 
 impl std::fmt::Display for ApiError {

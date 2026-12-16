@@ -9,20 +9,24 @@
 
 // Lets the exported macro use `::oly_api::...` paths here and in the hosts.
 extern crate self as oly_api;
+// Declares the edge api -> core now (SRS §4): a later core -> api dependency is a
+// Cargo cycle error. The command bodies use `oly_core::Core` from M1 slice b4.
+use oly_core as _;
 
 mod app;
 mod chat;
-mod error;
-mod events;
 mod provider;
 mod usage;
+mod vault;
 
+// The core owns these types (dependency rule, SRS §4); the API only re-exports them.
 pub use app::*;
 pub use chat::*;
-pub use error::ApiError;
-pub use events::*;
+pub use oly_domain::ApiError;
+pub use oly_domain::events::*;
 pub use provider::*;
 pub use usage::*;
+pub use vault::*;
 
 /// Per-call context the host builds and passes to every command, never the UI
 /// (SRS §7.1). The principal and instance join it with `oly-core`.
@@ -40,6 +44,13 @@ impl CallContext {
             events: Some(events),
         }
     }
+}
+
+fn invalid_params(e: serde_json::Error) -> ApiError {
+    // Only the position: the serde message may echo user data.
+    ApiError::new("invalid_params")
+        .with_param("line", e.line())
+        .with_param("column", e.column())
 }
 
 /// Static description of one catalog command.
@@ -93,17 +104,17 @@ macro_rules! catalog {
             match method {
                 $($method => {
                     let params: $params =
-                        serde_json::from_value(params).map_err(ApiError::invalid_params)?;
+                        serde_json::from_value(params).map_err(invalid_params)?;
                     let result = $name(ctx, params).await?;
-                    serde_json::to_value(result).map_err(|_| ApiError::internal())
+                    serde_json::to_value(result).map_err(|_| ApiError::new("internal"))
                 })*
                 $($smethod => {
                     let params: $sparams =
-                        serde_json::from_value(params).map_err(ApiError::invalid_params)?;
+                        serde_json::from_value(params).map_err(invalid_params)?;
                     let result = $sname(ctx, params).await?;
-                    serde_json::to_value(result).map_err(|_| ApiError::internal())
+                    serde_json::to_value(result).map_err(|_| ApiError::new("internal"))
                 })*
-                _ => Err(ApiError::unknown_method(method)),
+                _ => Err(ApiError::new("unknown_method").with_param("method", method)),
             }
         }
 
@@ -133,11 +144,14 @@ macro_rules! catalog {
                 )*
                 $(
                     #[::tauri::command]
-                    async fn $sname(
+                    async fn $sname<R: ::tauri::Runtime>(
+                        webview: ::tauri::Webview<R>,
                         params: ::oly_api::$sparams,
                         on_event: ::tauri::ipc::Channel<::oly_api::CoreEvent>,
                     ) -> ::std::result::Result<::oly_api::$sresult, ::oly_api::ApiError> {
-                        let sink = ::oly_api::EventSink::new(move |e| on_event.send(e).is_ok());
+                        // One subscription per webview: a reload subscribes again under the same key.
+                        let key = ::std::format!("tauri:{}", webview.label());
+                        let sink = ::oly_api::EventSink::new(key, move |e| on_event.send(e).is_ok());
                         ::oly_api::$sname(&::oly_api::CallContext::with_events(sink), params).await
                     }
                 )*
@@ -169,6 +183,9 @@ catalog! {
         "thread.delete" => thread_delete(ThreadRef) -> Empty;
         "task.cancel" => task_cancel(TaskRef) -> Empty;
         "usage.summary" => usage_summary(UsageSummaryParams) -> UsageSummary;
+        "vault.status" => vault_status(Empty) -> VaultStatus;
+        "vault.unlock" => vault_unlock(VaultPasswordParams) -> VaultStatus;
+        "vault.set_password" => vault_set_password(VaultPasswordParams) -> VaultStatus;
     }
     streams {
         "app.subscribe" => app_subscribe(SubscribeParams) -> Subscription;
