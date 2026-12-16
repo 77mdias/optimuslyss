@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 
 use crate::{StoreError, create_private_file, private_dir};
 
@@ -28,17 +28,21 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
     migrate_to(conn, LATEST)
 }
 
-/// Moves the schema to `target`, up or down.
+/// Moves the schema to `target`, up or down. Each step reads `user_version`
+/// inside an `IMMEDIATE` transaction, so a step never runs twice.
 pub(crate) fn migrate_to(conn: &mut Connection, target: usize) -> Result<(), StoreError> {
-    let mut v = version(conn)?;
-    if v > LATEST {
-        return Err(StoreError::SchemaTooNew {
-            found: v,
-            supported: LATEST,
-        });
-    }
-    while v != target {
-        let tx = conn.transaction()?;
+    loop {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let v = version(&tx)?;
+        if v > LATEST {
+            return Err(StoreError::SchemaTooNew {
+                found: v,
+                supported: LATEST,
+            });
+        }
+        if v == target {
+            return Ok(());
+        }
         let next = if v < target {
             tx.execute_batch(MIGRATIONS[v].0)?;
             v + 1
@@ -49,9 +53,7 @@ pub(crate) fn migrate_to(conn: &mut Connection, target: usize) -> Result<(), Sto
         // user_version lives in the database header, so it commits with the DDL.
         tx.pragma_update(None, "user_version", next as i64)?;
         tx.commit()?;
-        v = next;
     }
-    Ok(())
 }
 
 /// `VACUUM INTO <dir>/backups/oly-<UTC>-v<from>.db`, into a file created 0600
@@ -71,18 +73,40 @@ pub(crate) fn backup(conn: &Connection, dir: &Path, from: usize) -> Result<PathB
         let _ = fs::remove_file(&path);
         return Err(e.into());
     }
-    prune(&backups)?;
+    // The backup is done; failing to delete old ones must not block the app.
+    if let Err(e) = prune(&backups) {
+        tracing::warn!(error = %e, "could not delete old database backups");
+    }
     Ok(path)
 }
 
-/// Deletes all but the newest backups; the UTC stamp makes name order time order.
+/// `oly-<YYYYMMDDTHHMMSS.sssZ>-v<n>.db`, the names [`backup`] makes.
+pub(crate) fn is_backup_name(name: &str) -> bool {
+    let Some((stamp, v)) = name
+        .strip_prefix("oly-")
+        .and_then(|n| n.strip_suffix(".db"))
+        .and_then(|n| n.split_once("-v"))
+    else {
+        return false;
+    };
+    let b = stamp.as_bytes();
+    b.len() == 20
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 => *c == b'T',
+            15 => *c == b'.',
+            19 => *c == b'Z',
+            _ => c.is_ascii_digit(),
+        })
+        && !v.is_empty()
+        && v.bytes().all(|c| c.is_ascii_digit())
+}
+
+/// Deletes all but the newest backups; the fixed-width UTC stamp makes name order
+/// time order. Files the store did not name are left alone.
 fn prune(backups: &Path) -> std::io::Result<()> {
     let mut names: Vec<_> = fs::read_dir(backups)?
         .filter_map(|e| e.ok().map(|e| e.file_name()))
-        .filter(|n| {
-            n.to_str()
-                .is_some_and(|n| n.starts_with("oly-") && n.ends_with(".db"))
-        })
+        .filter(|n| n.to_str().is_some_and(is_backup_name))
         .collect();
     names.sort();
     let extra = names.len().saturating_sub(KEEP_BACKUPS);

@@ -65,6 +65,9 @@ pub fn set_status(
 
 /// At startup no turn is alive: `queued` and `running` tasks become `failed`
 /// with `interrupted`. Returns how many.
+///
+/// Call it right after [`crate::Store::open`] and **before** the core accepts any
+/// command: it also fails `queued`, so a turn queued by this run would be lost.
 pub fn fail_running_at_start(conn: &Connection) -> rusqlite::Result<usize> {
     conn.execute(
         concat!(

@@ -86,6 +86,8 @@ pub fn page(
 ) -> rusqlite::Result<Page<MessageRow>> {
     let limit = super::page_limit(Some(limit));
     // Cursor = rowid of the oldest message of the previous page (insertion order).
+    // Not stable across `VACUUM` (it may renumber rowids): cursors are short-lived
+    // and the store never vacuums the live database.
     let before = match cursor {
         None => i64::MAX,
         Some(c) => c.parse::<i64>().map_err(|_| bad_cursor())?,
