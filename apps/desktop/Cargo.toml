@@ -3,8 +3,7 @@ name = "oly-desktop"
 description = "Optimuslyss desktop host (Tauri v2)"
 version.workspace = true
 edition.workspace = true
-# Tauri 2.13 needs a newer toolchain than the core crates.
-rust-version = "1.92"
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
