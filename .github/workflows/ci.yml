@@ -20,12 +20,13 @@ jobs:
       # kernel >= 7.1) is only checked locally until runners have such a kernel.
       OLY_REQUIRE_LANDLOCK: partial
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (no release tags; toolchain via input)
         with:
+          toolchain: stable
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # System libraries the Tauri host (apps/desktop) links against.
       - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev librsvg2-dev
       - run: cargo fmt --all --check
@@ -45,27 +46,33 @@ jobs:
   msrv:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.93
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (no release tags; toolchain via input)
+        with:
+          toolchain: "1.93"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo check --workspace --exclude oly-desktop --locked
 
   # S-05: bundled SQLite + sqlite-vec must build with MSVC.
   rust-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (no release tags; toolchain via input)
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test -p oly-store --locked
 
   # ADR-03: the committed TS bindings must match the oly-api catalog.
   bindings:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (no release tags; toolchain via input)
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo run -p oly-api --example export_bindings --locked
       - name: Fail if bindings changed
         run: git diff --exit-code -- web/src/api/bindings.ts || { echo "::error::Run 'cargo run -p oly-api --example export_bindings' and commit web/src/api/bindings.ts"; exit 1; }
@@ -74,8 +81,8 @@ jobs:
   cargo-deny:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check licenses bans advisories sources
 
@@ -85,11 +92,11 @@ jobs:
       run:
         working-directory: web
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
         with:
           package_json_file: web/package.json
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
           cache: pnpm
@@ -106,17 +113,26 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
       - name: Check Signed-off-by
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_USER: ${{ github.event.pull_request.user.login }}
         run: |
+          # Dependabot cannot sign off. Its commits are exempt only in PRs that
+          # Dependabot itself opened (PR_USER comes from GitHub, not from git
+          # metadata), so a forged author name in any other PR is still checked.
+          bot='dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>'
           fail=0
           for sha in $(git rev-list --no-merges "$BASE..$HEAD"); do
             author="$(git show -s --format='%an <%ae>' "$sha")"
+            if [ "$PR_USER" = 'dependabot[bot]' ] && [ "$author" = "$bot" ]; then
+              echo "$sha: Dependabot commit in a Dependabot PR, DCO not required"
+              continue
+            fi
             if ! git show -s --format=%B "$sha" | grep -qF "Signed-off-by: $author"; then
               echo "::error::$sha has no 'Signed-off-by: $author' (use git commit -s)"
               fail=1

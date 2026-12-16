@@ -1,0 +1,38 @@
+# Weekly grouped updates. spikes/ is frozen and deliberately not listed.
+# Dependabot commits carry no Signed-off-by; the dco job in ci.yml exempts them
+# only in PRs opened by Dependabot.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore(ci)
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore(deps)
+    groups:
+      cargo:
+        patterns: ["*"]
+
+  # pnpm lockfiles are handled by the npm ecosystem.
+  - package-ecosystem: npm
+    directory: /web
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore(deps)
+    groups:
+      web:
+        patterns: ["*"]
