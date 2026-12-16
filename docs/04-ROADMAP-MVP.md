@@ -222,7 +222,9 @@ Fora do roadmap: WhatsApp (SRV-04, bloqueado por política), app mobile, qualque
 
 Sem telemetria (PRD 4.2): as medições vêm do uso do Jean, de testes automatizados e de pesquisa voluntária.
 
-## Decisões pendentes do Jean que afetam o plano
+## Decisões do Jean que afetam o plano
+
+Em 2026-12-16 o Jean aceitou as recomendações das quatro primeiras (SRS Q8–Q11): Claude isolado das configurações do usuário; `agy` sem `/dev/pts`, rotulado parcial; Codex com `CODEX_HOME` próprio do app (condicionado à medição no M3); buscas amplas pelos mais novos. Segue aberta só a do identificador do app.
 
 | Decisão | Prazo | Opções (recomendação do relatório) | Efeito no plano |
 |---|---|---|---|
