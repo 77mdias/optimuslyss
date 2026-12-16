@@ -5,7 +5,9 @@
 # RSS counts shared libraries in every process (upper bound); USS counts only the
 # pages private to each process (lower bound: what is freed when the app quits);
 # PSS splits shared pages among the processes that map them, so it also drops
-# when another WebKitGTK app is running.
+# when another WebKitGTK app is running. Pages in swap are in none of these, so
+# SwapPss (swap split like PSS) gets its own column: read PSS + SwapPss under
+# memory pressure.
 #
 # Set APP_LOG=<file> to keep the app's stdout/stderr.
 # Usage: scripts/measure-rss.sh <app-binary> [idle-seconds=600] [sample-every=60]
@@ -24,23 +26,29 @@ descendants() {
   done
 }
 
-kib() { awk -v k="$2" '$1 == k":" {print $2}' "$1" 2>/dev/null || true; }
+# Value in KiB of field $1 in text $2 (0 if absent).
+kib() { awk -v k="$1" '$1 == k":" {v = $2} END {print v + 0}' <<<"$2"; }
 
 sample() {
-  local root=$1 t=$2 rss=0 pss=0 uss=0 p r s u
+  local root=$1 t=$2 rss=0 pss=0 uss=0 swp=0 p st sm r s u w
   printf '%s\n' "--- t=${t}s"
-  printf '%-8s %-28s %10s %10s %10s\n' PID NAME RSS_KiB PSS_KiB USS_KiB
+  printf '%-8s %-28s %10s %10s %10s %12s\n' PID NAME RSS_KiB PSS_KiB USS_KiB SwapPss_KiB
   for p in "$root" $(descendants "$root"); do
-    r=$(kib "/proc/$p/status" VmRSS)
-    s=$(kib "/proc/$p/smaps_rollup" Pss)
-    [ -z "$r" ] && continue
-    u=$(( $(kib "/proc/$p/smaps_rollup" Private_Clean) + $(kib "/proc/$p/smaps_rollup" Private_Dirty) ))
-    printf '%-8s %-28s %10s %10s %10s\n' "$p" "$(cat "/proc/$p/comm")" "$r" "${s:-0}" "$u"
+    # The process may exit between listing and reading: skip it.
+    st=$(cat "/proc/$p/status" 2>/dev/null) || continue
+    sm=$(cat "/proc/$p/smaps_rollup" 2>/dev/null) || continue
+    r=$(kib VmRSS "$st")
+    s=$(kib Pss "$sm")
+    u=$(($(kib Private_Clean "$sm") + $(kib Private_Dirty "$sm")))
+    w=$(kib SwapPss "$sm")
+    printf '%-8s %-28s %10s %10s %10s %12s\n' "$p" "$(awk '$1 == "Name:" {print $2}' <<<"$st")" "$r" "$s" "$u" "$w"
     rss=$((rss + r))
-    pss=$((pss + ${s:-0}))
+    pss=$((pss + s))
     uss=$((uss + u))
+    swp=$((swp + w))
   done
-  printf 'TOTAL MiB: tree RSS %s | tree PSS %s | tree USS %s\n' "$((rss / 1024))" "$((pss / 1024))" "$((uss / 1024))"
+  printf 'TOTAL MiB: tree RSS %s | tree PSS %s | tree USS %s | tree SwapPss %s\n' \
+    "$((rss / 1024))" "$((pss / 1024))" "$((uss / 1024))" "$((swp / 1024))"
 }
 
 "$bin" >"${APP_LOG:-/dev/null}" 2>&1 &
