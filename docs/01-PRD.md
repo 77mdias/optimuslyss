@@ -378,7 +378,7 @@ macOS; app mobile (o celular entra pelo Telegram e pelo navegador); SSO/SAML; qu
 1. **Licença: Apache-2.0.**
 2. **Negócio: nenhum.** O app é totalmente gratuito, sem plano pago, sem margem e sem serviço hospedado pelo projeto. A VPS é sempre do próprio usuário.
 3. **CLIs do MVP:** Claude Code, Codex, OpenCode e Antigravity (AGY); demais pelo adaptador ACP genérico.
-4. **Repositório:** https://github.com/77mdias/optimuslyss (público, criado em 2026-12-03, vazio). MFA ativo na conta do GitHub, confirmado pelo Jean em 2026-12-03 (RNF-OSS-04; na SignPath, ativar ao criar a conta lá).
+4. **Repositório:** https://github.com/optimuslyss/optimuslyss (público, criado em 2026-12-03 em `77mdias` e transferido para a organização `optimuslyss` em 2026-12-16; a org exige autenticação em dois fatores). MFA ativo na conta do GitHub, confirmado pelo Jean em 2026-12-03 (RNF-OSS-04; na SignPath, ativar ao criar a conta lá).
 5. **Canais:** só Telegram. WhatsApp **bloqueado por política** (SRV-04), confirmado pelo Jean em 2026-12-03.
 6. **Termos dos provedores** (parecer de 2026-12-03, `05-PARECER-POLITICAS.md`, sem revisão de advogado): aplicados em HUB-03, HUB-05, HUB-06, CUS-03, ROT-04, SRV-01, SRV-03 e 7.6.
 7. **Mobile:** sem app por enquanto.
