@@ -3,11 +3,11 @@
 | Campo | Valor |
 |---|---|
 | Status | Proposto (revisão do Jean) |
-| Data | 2026-12-03 |
+| Data | 2026-12-03; estimativas revisadas em 2026-12-16 (fim do M0) |
 | Dono | GPM |
-| Base | `01-PRD.md` v0.4 (escopo e RICE), `02-SRS.md` (arquitetura, spikes §15), `03-MAPA-DE-FLUXO.md`, `05-PARECER-POLITICAS.md` |
+| Base | `01-PRD.md` v0.4 (escopo e RICE), `02-SRS.md` (arquitetura, spikes §15), `03-MAPA-DE-FLUXO.md`, `05-PARECER-POLITICAS.md`, relatórios em `docs/spikes/` |
 
-Esforços em **pessoa-semanas**, estimados pelo GPM a partir do RICE do PRD e dos spikes do SRS. Não são datas: o ritmo depende de quantos agentes trabalham ao mesmo tempo (no máximo 4) e das revisões do Jean. A primeira estimativa a confirmar sai no fim do M0.
+Esforços em **pessoa-semanas**, estimados pelo GPM a partir do RICE do PRD e revisados com os números dos spikes do M0 (ver "Revisão das estimativas"). Não são datas: o ritmo depende de quantos agentes trabalham ao mesmo tempo (no máximo 4) e das revisões do Jean.
 
 ## Princípios do plano
 
@@ -33,20 +33,52 @@ flowchart LR
   M8 --> SP["Pedido à<br/>SignPath"]
 ```
 
-| Marco | Entrega para o usuário | Histórias do PRD | Esforço (pessoa-semanas) |
-|---|---|---|---|
-| M0 | Repositório pronto para contribuição; decisões técnicas medidas | — (RNF-OSS, spikes S-01 a S-06) | 3 |
-| M1 | Conversar com um agente por API key ou Ollama, vendo tokens e custo | HUB-01, HUB-02, HUB-05, CUS-01, CUS-02 | 6 |
-| M2 | Criar agentes com identidade, instruções, memória, pastas permitidas e MCP | EST-01 a EST-05 | 7 |
-| M3 | Usar Claude Code, Codex, OpenCode e AGY; montar equipe; ver agentes trabalhando por projeto | HUB-03, HUB-06, PRJ-01 a PRJ-04 | 12 |
-| M4 | Guardar design systems, prompts e scripts e combinar partes num projeto | BIB-01, BIB-02, BIB-03, BIB-04, BIB-06, BIB-07 | 7 |
-| M5 | Montar workflows no canvas e pedir ao agente que monte por você | WF-01 a WF-04 | 11 |
-| M6 | Rodar agentes e workflows por horário, arquivo e webhook, com limite de gasto | ROT-01, ROT-02, ROT-03, ROT-05, CUS-03 | 4 |
-| M7 | Instalar na VPS, deixar 24/7 e falar com os agentes pelo Telegram | SRV-01, SRV-02, SRV-03, ROT-04 | 8 |
-| M8 | Primeira release pública (sem assinatura), site com downloads, documentação e política de assinatura | RNF 7.4 a 7.6 | 3 |
-| **Total** | | | **≈ 61** |
+| Marco | Entrega para o usuário | Histórias do PRD | Esforço inicial | Revisado no M0 |
+|---|---|---|---|---|
+| M0 | Repositório pronto para contribuição; decisões técnicas medidas | — (RNF-OSS, spikes S-01 a S-06) | 3 | 3 (concluído) |
+| M1 | Conversar com um agente por API key ou Ollama, vendo tokens e custo | HUB-01, HUB-02, HUB-05, CUS-01, CUS-02 | 6 | 5 |
+| M2 | Criar agentes com identidade, instruções, memória, pastas permitidas e MCP | EST-01 a EST-05 | 7 | 6 |
+| M3 | Usar Claude Code, Codex, OpenCode e AGY; montar equipe; ver agentes trabalhando por projeto | HUB-03, HUB-06, PRJ-01 a PRJ-04 | 12 | 11 |
+| M4 | Guardar design systems, prompts e scripts e combinar partes num projeto | BIB-01, BIB-02, BIB-03, BIB-04, BIB-06, BIB-07 | 7 | 7 |
+| M5 | Montar workflows no canvas e pedir ao agente que monte por você | WF-01 a WF-04 | 11 | 13 |
+| M6 | Rodar agentes e workflows por horário, arquivo e webhook, com limite de gasto | ROT-01, ROT-02, ROT-03, ROT-05, CUS-03 | 4 | 4 |
+| M7 | Instalar na VPS, deixar 24/7 e falar com os agentes pelo Telegram | SRV-01, SRV-02, SRV-03, ROT-04 | 8 | 7 |
+| M8 | Primeira release pública (sem assinatura), site com downloads, documentação e política de assinatura | RNF 7.4 a 7.6 | 3 | 4 |
+| **Total** | | | **≈ 61** | **≈ 60** (até ≈ 64 com as contingências) |
+
+Esforços em pessoa-semanas. O M0 fica com os 3 estimados: o esforço real não foi medido em pessoa-semanas (2 semanas de calendário, com agentes em paralelo).
+
+## Revisão das estimativas (fim do M0, 2026-12-16)
+
+O total quase não muda, mas o esforço troca de lugar: os spikes já entregaram código de produção (casca, catálogo de comandos, sandbox, parsers dos CLIs, `oly-store`), o que encolhe M1, M2, M3 e M7; o recuo do canvas e a medição no Windows crescem M5 e M8.
+
+| Marco | Antes → depois | Por quê |
+|---|---|---|
+| M1 | 6 → 5 | Encolhe: catálogo de comandos, dois transportes, bindings e casca Tauri prontos (S-06, S-02); `oly-store` abre o banco em WAL com FTS5 e `sqlite-vec` (S-05). Falta o canal de eventos para o streaming. |
+| M2 | 7 → 6 | Encolhe: `oly-sandbox::landlock` pronto e testado, com níveis `Full`/`Partial`, lacunas e contêiner (S-03). O Job Object do Windows continua inteiro. |
+| M3 | 12 → 11 | Encolhe: parsers e testes de contrato dos 4 CLIs em `oly-agents::cli` (S-04) e o nível do Codex já ligado ao Landlock (S-03). Cresce: comparar o esquema do `codex app-server` por versão, caminhos de estado por versão no catálogo, gravar o turno do OpenCode, isolar as configurações de cada CLI. |
+| M4 | 7 → 7 | Sem mudança: o recuo do FTS (`prefix='3 4'` + guarda) é pequeno, mas entram indexação em lotes em segundo plano e, se a referência pedir, o vetor `int8` com recall medido. |
+| M5 | 11 → 13 | Cresce: degraus 1 e 2 em todas as plataformas e arestas em `<canvas>` só no Linux, com seleção e destaque das arestas feitos à mão (o destaque do lote do agente no WF-02 depende disso); dois caminhos de aresta para testar; nova medição do zoom. Contingência: +2 a 3 se o zoom a 60 Hz exigir o degrau 4 (renderizador próprio só para o zoom). |
+| M6 | 4 → 4 | Sem mudança: nenhum spike tocou rotinas ou orçamentos. |
+| M7 | 8 → 7 | Encolhe: servidor axum com WebSocket JSON-RPC, checagem de `Origin` e limite por conexão prontos (S-06); Landlock em Docker e Podman verificado (S-03). |
+| M8 | 3 → 4 | Cresce: medir memória e canvas no Windows real (WebView2), decidir o AppImage e fixar versões e hashes do `linuxdeploy` (S-02), definir o identificador do app. |
+
+Contingências fora do total: degrau 4 do canvas (+2 a 3, M5) e devpts privado para o `agy` (+0,5, M3, se o Jean escolher).
 
 ## M0. Fundação e spikes
+
+**Status: concluído em 2026-12-16.**
+
+| Spike | Decisão | Efeito no plano |
+|---|---|---|
+| [S-01 canvas](spikes/S-01-canvas.md) | Seguir com `@xyflow/react` e aplicar o recuo: nível de detalhe e `onlyRenderVisibleElements` em todas as plataformas, arestas em `<canvas>` só no Linux | M5 cresce; lançar no Linux depende de medir o zoom a 60 Hz com GPU integrada antes de fechar o M5 |
+| [S-02 casca](spikes/S-02-casca.md) | Seguir: NSIS 1,9 MiB, deb/rpm 3,1 MiB, AppImage 78–108 MiB; memória medida por PSS passa de forma provisória, com folga de ~40–100 MiB | Medir a memória de novo no fim do M1 e do M2; Windows real no M8 |
+| [S-03 Landlock](spikes/S-03-landlock.md) | Seguir: os 4 CLIs rodam sob Landlock; nível completo exige kernel ≥ 7.1 (abaixo, "isolamento parcial"); Codex, OpenCode e `agy` ficam "parcial" por lacunas próprias | M2 encolhe (sandbox do Linux pronto); M3 herda três decisões do Jean |
+| [S-04 contratos dos CLIs](spikes/S-04-contratos-cli.md) | Seguir com os 4 CLIs; parsers e testes por versão em `oly-agents::cli`; login e cota pelo próprio CLI | M3 encolhe; `codex app-server` experimental e turno do OpenCode sem gravação viram risco e critério do M3 |
+| [S-05 SQLite](spikes/S-05-sqlite.md) | Seguir com SQLite + FTS5 + `sqlite-vec`, com recuo no FTS (`prefix='3 4'` + guarda de amplitude); MSRV 1.93 | M4 sem mudança; vetor medido na máquina de referência antes do M3 |
+| [S-06 bindings](spikes/S-06-bindings.md) | Seguir com o ADR-03: catálogo único, dois transportes, mesmo tipo, checagem de `Origin` | M1 e M7 encolhem (base pronta) |
+
+Windows real ainda não medido (memória da casca e canvas no WebView2): fica para o M8, no dual boot do Jean.
 
 **Objetivo:** repositório público com as regras de conformidade ativas e as perguntas técnicas de maior risco respondidas com medição.
 
@@ -66,7 +98,7 @@ Escopo:
 - Os seis spikes têm relatório com número medido, e cada risco tem decisão (seguir, aplicar o recuo, mudar).
 - O GPM revisa as estimativas deste roadmap com os números dos spikes.
 
-**Riscos:** S-01 abaixo de 45 fps no Linux → o M5 cresce (renderizador próprio). S-03 com CLI incompatível com Landlock → esse CLI entra com "isolamento parcial" também no Linux, rotulado.
+**Riscos (como terminaram):** o S-01 ficou abaixo de 45 fps no Linux sem recuo; com os degraus 1 a 3 passou do piso sem renderizador próprio, e o M5 cresce menos que o previsto. No S-03 nenhum CLI foi incompatível, mas Codex, OpenCode e `agy` entram com "isolamento parcial", rotulado.
 
 ## M1. Primeiro agente (API e modelos locais)
 
@@ -74,7 +106,7 @@ Escopo:
 
 Escopo: `oly-store` (escritor único, migrations, backup antes de migrar), `oly-secrets` (chave mestra no cofre do SO, envelope, redator), `oly-catalog` (catálogo assinado com modelos, preços e termos), `oly-providers` (Anthropic, OpenAI-compatível, Gemini, Ollama, LM Studio), runtime nativo do agente com streaming, casca Tauri com o catálogo de comandos (ADR-03), telas de provedores e de conversa, registro de uso e painel simples de custo.
 
-**Critério de saída (demo):** colar uma API key, ver o teste passar e a lista de modelos; conversar com streaming; trocar de modelo no meio da conversa; o painel mostra tokens e custo por dia e por modelo, com a data da tabela de preços; o Ollama local aparece sozinho com custo zero; nenhum segredo aparece em log, export ou erro (teste automatizado do redator).
+**Critério de saída (demo):** colar uma API key, ver o teste passar e a lista de modelos; conversar com streaming; trocar de modelo no meio da conversa; o painel mostra tokens e custo por dia e por modelo, com a data da tabela de preços; o Ollama local aparece sozinho com custo zero; nenhum segredo aparece em log, export ou erro (teste automatizado do redator); memória ociosa medida de novo com `scripts/measure-rss.sh` em ambiente limpo (PSS da árvore ≤ 250 MB, USS do núcleo ≤ 80 MB, somando o `SwapPss`), resultado registrado no S-02.
 
 ## M2. Estúdio de agentes e permissões
 
@@ -82,7 +114,11 @@ Escopo: `oly-store` (escritor único, migrations, backup antes de migrar), `oly-
 
 Escopo: EST-01 a EST-05; `oly-policy` (permissões de ler, escrever e executar, aprovações), `oly-sandbox` (Landlock no Linux, Job Object no Windows), memória essencial + pesquisável (FTS5), compactação com freios, auditoria local, ponte MCP em loopback e cadastro de servidores MCP (stdio e HTTP) com segredos cifrados.
 
-**Critério de saída (demo):** criar um agente com ícone e instruções em `AGENTS.md`; ele lembra uma memória essencial em outra conversa e não vê a memória de outro agente; ao pedir para ler fora da pasta liberada, a ação é negada e registrada na auditoria; uma ação destrutiva pede confirmação; um servidor MCP local liga, aparece com status e log, e o agente usa uma ferramenta dele.
+**Critério de saída (demo):** criar um agente com ícone e instruções em `AGENTS.md`; ele lembra uma memória essencial em outra conversa e não vê a memória de outro agente; ao pedir para ler fora da pasta liberada, a ação é negada e registrada na auditoria; uma ação destrutiva pede confirmação; um servidor MCP local liga, aparece com status e log, e o agente usa uma ferramenta dele; em kernel abaixo do 7.1 a tela mostra "isolamento parcial".
+
+**Medições de saída:** memória ociosa de novo, como no M1 (se passar da meta, parar e decidir antes do M3); busca vetorial (`s05_bench`) na máquina de referência (i5-10210U ou Ryzen 5 3500U, SSD SATA) antes de abrir o M3 e o M4: p95 acima de 200 ms → o M4 usa `int8[768]` (S-05).
+
+**Riscos:** kernel < 7.1 (comum em distros LTS e VPS) → o sandbox fica em `Partial` e a fuga por socket UNIX com caminho continua aberta (S-03). Rotular sempre; não bloquear.
 
 ## M3. CLIs, equipes e estúdio de projetos
 
@@ -94,9 +130,12 @@ Escopo:
 - HUB-06 equipe com coordenador, delegação e consolidação.
 - PRJ-01 a PRJ-04: projetos com pasta, agentes e referências; estados dos agentes em tempo real; linha do tempo; caixa única de aprovações.
 
-**Critério de saída (demo):** um projeto com uma equipe de 3 agentes em 3 provedores diferentes (ex.: arquiteto no Claude Code, programador no Codex, revisor por API key) recebe um pedido, divide em tarefas visíveis, cada passo mostra agente, modelo, tokens e custo, e o resultado volta consolidado; o terceiro pedido simultâneo na mesma assinatura espera na fila; o app recusa ler o arquivo de credenciais de um CLI (teste automatizado).
+**Critério de saída (demo):** um projeto com uma equipe de 3 agentes em 3 provedores diferentes (ex.: arquiteto no Claude Code, programador no Codex, revisor por API key) recebe um pedido, divide em tarefas visíveis, cada passo mostra agente, modelo, tokens e custo, e o resultado volta consolidado; o terceiro pedido simultâneo na mesma assinatura espera na fila; o app recusa ler o arquivo de credenciais de um CLI (teste automatizado); turno do OpenCode gravado com provedor logado (uso, ferramenta e permissão) e a fuga do OpenCode verificada, ou o OpenCode sai do M3 rotulado como "não verificado" (S-03, S-04); Codex, OpenCode e `agy` aparecem como "isolamento parcial".
 
-**Riscos:** contratos dos CLIs mudam sem aviso → testes de contrato por versão (S-04) e lista de versões bloqueadas no catálogo.
+**Riscos:**
+- Contratos dos CLIs mudam sem aviso → testes de contrato por versão (S-04) e lista de versões bloqueadas no catálogo.
+- **`codex app-server` é experimental** → comparar o esquema gerado (`generate-json-schema`) a cada versão nova no catálogo e bloquear a que quebrar o contrato; o Codex pode ficar sem versão liberada por um tempo.
+- **Kernel < 7.1** → os CLIs rodam em `Partial` até no Claude; a tela de termos e o estado do agente mostram o motivo.
 
 ## M4. Biblioteca de referências
 
@@ -114,7 +153,7 @@ Escopo: BIB-01 (pastas, tipos, metadados, pré-visualização de cores, tipograf
 
 Escopo: `oly-wf-model` (documento, operações, validação, layout, nativo + WASM), WF-01 (tipos de nó do MVP, conexões tipadas, desfazer, auto-organizar), WF-02 (protocolo do SRS §9: lote validado, layout pelo núcleo, destaque, desfazer o lote, conflito com a edição do usuário), WF-03 (execução com entrada, saída, tokens e custo por nó; rodar a partir de um nó; "explicar e corrigir este erro"), WF-04 (arquivo `*.oflow.json` versionado).
 
-**Critério de saída (demo):** pedir "quando aparecer um PDF nesta pasta, resuma e salve o resumo na pasta X"; o agente cria e conecta os nós em tempo real, destacados; o usuário desfaz o lote com um clique e pede de novo; uma edição inválida do agente volta como erro e ele corrige; a execução do agente só acontece depois de aprovação (D8); canvas de 300 nós dentro da meta do S-01.
+**Critério de saída (demo):** pedir "quando aparecer um PDF nesta pasta, resuma e salve o resumo na pasta X"; o agente cria e conecta os nós em tempo real, destacados; o usuário desfaz o lote com um clique e pede de novo; uma edição inválida do agente volta como erro e ele corrige; a execução do agente só acontece depois de aprovação (D8); canvas de 300 nós dentro da meta do S-01, com o recuo do S-01 ligado; **antes de fechar o M5**, a matriz do zoom (`spikes/s01-canvas/run.sh`) repetida no Ubuntu 24.04 com GPU integrada e tela de 60 Hz, com p50 ≥ 45 fps. Abaixo disso, o Linux não lança com o canvas até o degrau 4 do zoom.
 
 **Riscos:** o maior esforço do MVP. Se atrasar, entregar WF-01/03/04 primeiro e o WF-02 logo em seguida, sem tirar o WF-02 do MVP (é o diferencial).
 
@@ -134,6 +173,8 @@ Escopo: SRV-01 (`oly-server` com axum, imagem Docker sem CLIs, `compose.yaml` co
 
 **Critério de saída (demo):** subir numa VPS limpa seguindo só o guia, com `docker compose up`; entrar com senha e TOTP; desligar o computador do Jean e ver uma rotina rodar; pedir uma tarefa pelo Telegram, aprovar uma ação pelo botão e receber o resultado; uma conta do Telegram fora da lista é recusada e registrada; teste de segurança da QA sem achado alto aberto.
 
+**Riscos:** VPS com kernel < 7.1 → sandbox `Partial` no contêiner (o nível depende do kernel do host, S-03); o guia de instalação diz como ver o nível e o painel o mostra.
+
 **Por que não antes:** o modo servidor expõe agentes que rodam comandos na internet; ele entra quando permissões, sandbox e portão de políticas (M2, M3) já estão testados.
 
 ## M8. Release 0.1 pública
@@ -144,7 +185,7 @@ Escopo: build verificável pelo GitHub Actions a partir de tag (RNF-OSS-03), ins
 
 **Site do projeto (decisão do Jean, 2026-12-03):** site estático hospedado na VPS do Jean (ou na Cloudflare Pages), com o que o app faz, guias, política de privacidade e a página "Code signing policy". O botão de download aponta para as Releases do GitHub, sem espelhar os arquivos na VPS: os binários continuam saindo só do CI (RNF-OSS-03, exigência da SignPath), a banda não pesa na VPS e o site não registra quem baixa. O download nunca exige cadastro. O site não roda o app: o modo servidor (M7) é cada usuário na própria VPS.
 
-**Critério de saída:** release 0.1 publicada no GitHub, instalada do zero em Windows 11, Ubuntu 24.04 e numa VPS, com as metas de desempenho do SRS §12 medidas e publicadas nas notas da release.
+**Critério de saída:** release 0.1 publicada no GitHub, instalada do zero em Windows 11, Ubuntu 24.04 e numa VPS, com as metas de desempenho do SRS §12 medidas e publicadas nas notas da release; no Windows 11 real (dual boot do Jean), memória ociosa da casca com WebView2 e matriz do canvas do S-01 medidas, o que fecha as medições por proxy do M0.
 
 **Depois do M8:** pedido à SignPath Foundation (RNF-OSS-07: o projeto já publicado e mantido); a partir da aprovação, o instalador do Windows sai assinado.
 
@@ -180,3 +221,13 @@ Fora do roadmap: WhatsApp (SRV-04, bloqueado por política), app mobile, qualque
 | M8 | Metas do SRS §12; issues abertas por usuários externos nas 4 primeiras semanas |
 
 Sem telemetria (PRD 4.2): as medições vêm do uso do Jean, de testes automatizados e de pesquisa voluntária.
+
+## Decisões pendentes do Jean que afetam o plano
+
+| Decisão | Prazo | Opções (recomendação do relatório) | Efeito no plano |
+|---|---|---|---|
+| Claude isolado das configurações do usuário (S-03, risco 1) | antes do M3 | (a) `--setting-sources project,local`, perdendo hooks, plugins e permissões do usuário no app; (b) `--settings` com `env` que zere a URL da API; (c) aceitar e avisar. Recomendado: (a) + (b) | Muda a regra 2 da §8.3 do SRS; esforço já no M3 |
+| Terminal do `agy`: parcial ou devpts privado (S-03, risco 2) | antes do M3 | (a) sem `/dev/pts`, shell do `agy` desligado; (b) com `/dev/pts`, rotulado; (c) devpts privado em namespace próprio, 1 a 2 dias | (c) soma +0,5 ao M3 e tira a lacuna `SharedTerminals` |
+| Codex: `CODEX_HOME` próprio ou hash da configuração (S-03, risco 3) | estudar no M3 | `CODEX_HOME` do app (a configuração do usuário fica de fora e a raiz gravável deixa de ser a dele) ou hash de `config.toml` e `hooks.json` antes e depois, que pede exceção à regra 1(b) da §8.3 | Pode tirar a lacuna `WritableConfigRoot`; cabe no M3 revisado |
+| Ordem "mais novos primeiro" nas buscas amplas (S-05, risco 4) | antes do M4 | Aceitar `rowid DESC` quando a consulta casa com ≥ 10% dos pedaços, com aviso para refinar; ou só pedir uma busca mais específica | Nenhum esforço a mais; muda o comportamento da BIB-03 |
+| Identificador do app, hoje `io.github.optimuslyss.desktop` em `apps/desktop/tauri.conf.json` | antes do M8 (não muda depois da release: pastas de dados e atualizador dependem dele) | A org `optimuslyss` não existe no GitHub e o repositório está em `77mdias`. Criar a org e manter o id, ou trocar por um id do dono real | Nenhum esforço se decidido antes da release; depois, vira migração de dados |
