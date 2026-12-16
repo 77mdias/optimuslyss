@@ -25,19 +25,20 @@ class FakeSocket extends EventTarget {
     this.sent.push(data);
     const req = JSON.parse(data);
     const body = this.reply(req);
-    if (body) {
-      const msg = JSON.stringify({ jsonrpc: "2.0", id: req.id, ...body });
-      queueMicrotask(() => this.dispatchEvent(new MessageEvent("message", { data: msg })));
-    }
+    if (body) this.receive(JSON.stringify({ jsonrpc: "2.0", id: req.id, ...body }));
+  }
+  receive(data: string) {
+    queueMicrotask(() => this.dispatchEvent(new MessageEvent("message", { data })));
   }
   close() {
     this.dispatchEvent(new Event("close"));
   }
 }
 
-function ws(reply: ConstructorParameters<typeof FakeSocket>[0]) {
+function ws(reply: ConstructorParameters<typeof FakeSocket>[0], timeoutMs?: number) {
   const socket = new FakeSocket(reply);
-  return { socket, transport: new WsTransport("ws://test/rpc", () => socket as unknown as WebSocket) };
+  const transport = new WsTransport("ws://test/rpc", { socket: () => socket as unknown as WebSocket, timeoutMs });
+  return { socket, transport };
 }
 
 describe("api client", () => {
@@ -67,5 +68,26 @@ describe("api client", () => {
     await new Promise((r) => setTimeout(r));
     socket.close();
     await expect(call).rejects.toMatchObject({ code: "transport_closed", retryable: true });
+    await expect(commands(transport).appHello(params)).rejects.toMatchObject({ code: "transport_closed" });
+  });
+
+  it("rejects calls when the socket closes before opening", async () => {
+    const { socket, transport } = ws(() => null);
+    socket.close();
+    await expect(commands(transport).appHello(params)).rejects.toMatchObject({ code: "transport_closed" });
+  });
+
+  it("ignores replies that are not JSON", async () => {
+    const { socket, transport } = ws(() => null);
+    const call = commands(transport).appHello(params);
+    await new Promise((r) => setTimeout(r));
+    socket.receive("not json");
+    socket.receive(JSON.stringify({ jsonrpc: "2.0", id: 1, result: hello }));
+    await expect(call).resolves.toEqual(hello);
+  });
+
+  it("times out a call that gets no reply", async () => {
+    const { transport } = ws(() => null, 10);
+    await expect(commands(transport).appHello(params)).rejects.toMatchObject({ code: "timeout", retryable: true });
   });
 });

@@ -12,41 +12,72 @@ export class TauriTransport implements Transport {
   }
 }
 
-type Pending = { resolve: (v: unknown) => void; reject: (e: ApiError) => void };
+type Pending = {
+  resolve: (v: unknown) => void;
+  reject: (e: ApiError) => void;
+  timer: ReturnType<typeof setTimeout>;
+};
 type RpcReply = { id: number; result?: unknown; error?: { data?: ApiError } };
+
+export type WsOptions = {
+  /** Opens the socket; tests pass a fake. */
+  socket?: (url: string) => WebSocket;
+  /** Per-call timeout after the socket is open. Default 30 s. */
+  timeoutMs?: number;
+};
 
 /** Server: JSON-RPC 2.0 over one WebSocket. Rejects with an `ApiError`. */
 export class WsTransport implements Transport {
   readonly #ws: WebSocket;
   readonly #open: Promise<void>;
   readonly #pending = new Map<number, Pending>();
+  readonly #timeoutMs: number;
+  #closed = false;
   #nextId = 1;
 
-  constructor(url: string, socket: (url: string) => WebSocket = (u) => new WebSocket(u)) {
+  constructor(url: string, { socket = (u) => new WebSocket(u), timeoutMs = 30_000 }: WsOptions = {}) {
+    this.#timeoutMs = timeoutMs;
     this.#ws = socket(url);
     this.#open = new Promise((resolve, reject) => {
       this.#ws.addEventListener("open", () => resolve(), { once: true });
       this.#ws.addEventListener("error", () => reject(transportError("transport_failed")), { once: true });
+      this.#ws.addEventListener("close", () => reject(transportError("transport_closed")), { once: true });
     });
+    this.#open.catch(() => {}); // surfaced by `call`; no unhandled rejection when idle
     this.#ws.addEventListener("message", (e: MessageEvent<string>) => {
-      const reply = JSON.parse(e.data) as RpcReply;
-      const p = this.#pending.get(reply.id);
+      let reply: RpcReply;
+      try {
+        reply = JSON.parse(e.data) as RpcReply;
+      } catch {
+        return; // no id to match; the call times out
+      }
+      const p = this.#take(reply.id);
       if (!p) return;
-      this.#pending.delete(reply.id);
       if (reply.error) p.reject(reply.error.data ?? transportError("rpc_error"));
       else p.resolve(reply.result);
     });
     this.#ws.addEventListener("close", () => {
-      for (const p of this.#pending.values()) p.reject(transportError("transport_closed"));
-      this.#pending.clear();
+      this.#closed = true;
+      for (const id of [...this.#pending.keys()]) this.#take(id)?.reject(transportError("transport_closed"));
     });
   }
 
+  #take(id: number): Pending | undefined {
+    const p = this.#pending.get(id);
+    if (!p) return undefined;
+    this.#pending.delete(id);
+    clearTimeout(p.timer);
+    return p;
+  }
+
   async call<T>(method: string, _command: string, params: unknown): Promise<T> {
+    if (this.#closed) throw transportError("transport_closed");
     await this.#open;
+    if (this.#closed) throw transportError("transport_closed");
     const id = this.#nextId++;
     return new Promise<T>((resolve, reject) => {
-      this.#pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
+      const timer = setTimeout(() => this.#take(id)?.reject(transportError("timeout")), this.#timeoutMs);
+      this.#pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
       this.#ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
     });
   }
