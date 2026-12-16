@@ -51,8 +51,8 @@ Três execuções de 10 min (amostra a cada 60 s), binário release do sistema (
 De onde vem o RSS do processo do app (execução 1, aos ~7 min, `/proc/<pid>/status`): `RssAnon` 34 MiB, `RssFile` 113 MiB (bibliotecas GTK, WebKitGTK, Mesa mapeadas), `RssShmem` 4 MiB. Ou seja, o "núcleo" Rust em si (vazio neste spike) é pequeno; o que pesa é a parte de interface do WebKitGTK que roda no mesmo processo.
 
 Leitura contra as metas (binário do sistema, que é o que o deb/rpm instala):
-- **Árvore ≤ 250 MB:** falha pelo **RSS somado** (338–419 MiB), passa por **PSS** (145–213 MiB) e por **USS** (147–163 MiB).
-- **Núcleo ≤ 80 MB:** falha pelo RSS do processo (147–164 MiB), passa por USS (47–54 MiB) e por PSS (71–76 MiB, perto do limite).
+- **Árvore ≤ 250 MB:** falha pelo **RSS somado** (338–419 MiB), passa por **PSS** (145–213 MiB) e por **USS** (147–163 MiB). **Provisório:** a medição foi feita com 7 de 8 GB de swap em uso, e páginas em swap não entram no PSS nem no USS, então esses números estão subestimados. Medir de novo em ambiente limpo (tela inicial, 10 min parado, sem outro app WebKitGTK aberto), somando também o `SwapPss`, que o script agora mostra numa coluna própria; pode ser no fim do M1. A métrica oficial passou a ser PSS somado da árvore e USS do núcleo (PR #7).
+- **Núcleo ≤ 80 MB:** falha pelo RSS do processo (147–164 MiB), passa por USS (47–54 MiB) e por PSS (71–76 MiB, perto do limite). Também provisório, pelo mesmo motivo.
 - O RSS somado conta a libwebkit2gtk duas vezes (processo do app e `WebKitWebProcess`) e conta bibliotecas que o sistema já tem carregadas para outros apps GTK. Não mede o que o app custa.
 
 ## Decisão

@@ -8,12 +8,14 @@ Critério de saída: um comando de ponta a ponta no Tauri e no WebSocket, mesmo 
 ## O que foi construído
 - **Catálogo em `crates/oly-api`** (`src/lib.rs`): um macro declarativo `catalog!` recebe a lista `"app.hello" => app_hello(HelloParams) -> Hello;`. Dessa única lista saem:
   - `COMMANDS`: nome JSON-RPC, nome do comando Tauri, nomes dos tipos;
-  - `dispatch(method, params)`: o roteador JSON-RPC usado pelo servidor;
+  - `dispatch(ctx, method, params)`: o roteador JSON-RPC usado pelo servidor;
   - `types()`: os tipos `specta` para o gerador;
   - `oly_api::tauri_commands!()`: macro exportado que, **expandido no crate do hospedeiro**, gera um `#[tauri::command]` por comando e `invoke_handler()`.
 - **Comando de exemplo:** `app.hello` (`{protocol_version, client}` → `{name, version, protocol_version}`), forma reduzida do `app.hello` do SRS §7.2; recusa versão de protocolo mais nova com `protocol_unsupported`. Erros seguem o formato do §7.1 (`ApiError {code, message_key, params, retryable}`).
 - **Desktop (`apps/desktop`):** casca Tauri v2 2.13. `build.rs` lê `oly_api::COMMANDS` e gera as permissões `allow-<comando>`/`deny-<comando>` (`tauri_build::AppManifest::commands`). `capabilities/main.json` libera `allow-app-hello` só para a janela `main`.
-- **Servidor (`apps/server`):** axum 0.8, `GET /rpc` com WebSocket, JSON-RPC 2.0; o erro leva o `ApiError` em `error.data` (códigos -32700, -32601, -32602, -32000). Escuta em `127.0.0.1:7878` (`OLY_SERVER_ADDR`).
+- **Servidor (`apps/server`):** axum 0.8, `GET /rpc` com WebSocket, JSON-RPC 2.0; o erro leva o `ApiError` em `error.data` (códigos -32700 para JSON inválido, -32600 para requisição inválida, -32601, -32602, -32000). Cada requisição roda numa tarefa própria (até 32 simultâneas por conexão) e as respostas saem por um único canal de escrita, que os eventos vão reusar. Escuta em `127.0.0.1:7878` (`OLY_SERVER_ADDR`); endereço fora do loopback só com `OLY_SERVER_ALLOW_REMOTE=1`.
+- **Checagem de `Origin` (CSWSH):** o navegador não aplica CORS a WebSocket, então o upgrade é recusado (403) quando o `Origin` vem e não está na lista: a origem do próprio servidor (`http://127.0.0.1:<porta>`, `http://localhost:<porta>`) e a do Vite em dev (`http://localhost:5173`, `http://127.0.0.1:5173`). `OLY_SERVER_ALLOWED_ORIGINS` (lista separada por vírgula) substitui o padrão. Sem `Origin` (cliente que não é navegador) a conexão é aceita: esse cliente já alcança a porta em loopback; a autenticação chega no M7 (SRV-01).
+- **Contexto da chamada:** todo comando recebe `&CallContext` do hospedeiro (vazio por enquanto; vai levar transporte, sessão/principal, instância, cancelamento e o canal de eventos).
 - **Bindings:** `cargo run -p oly-api --example export_bindings` escreve `web/src/api/bindings.ts` com os tipos (`specta-typescript` 0.0.15) e `commands(transport)`, que dá uma função tipada por comando (`appHello`). `web/src/api/client.ts` tem `TauriTransport` (`invoke`) e `WsTransport` (JSON-RPC com correlação por `id`; rejeita com `ApiError`, inclusive `transport_closed`).
 - **CI:** job `bindings` regenera e falha com `git diff --exit-code`; o job `rust` instala `libwebkit2gtk-4.1-dev`, `libxdo-dev`, `librsvg2-dev` para compilar o desktop.
 
@@ -42,8 +44,10 @@ Como foi medido pela webview: `VITE_IPC_BENCH=1 tauri build --no-bundle` faz a t
 
 ## Riscos e pendências
 - **specta em release candidate** (2.0.0-rc.28, specta-typescript 0.0.15): fixados com `=` no `Cargo.toml`. A API mudou entre RCs (`TypeCollection` virou `Types`, o `Format` do `specta-serde` passou a ser obrigatório). Subir de versão de propósito, regenerando os bindings.
-- **Contexto da chamada (§7.1) ainda não existe:** o comando não recebe `principal` nem `instance`. Entra com o `oly-core`: o macro passa um `CallContext` montado pelo hospedeiro (Tauri: `State`; servidor: sessão).
-- **Servidor sem autenticação e sem checagem de `Origin`** no WebSocket (marcado `shortcut:` no código). Aceitável só em loopback; precisa de sessão (SRV-01) e de checagem de `Origin` contra CSWSH antes do M7.
+- **Contexto da chamada (§7.1) ainda vazio:** o `CallContext` já está na assinatura, mas não leva `principal` nem `instance`. Os campos entram com o `oly-core` (Tauri: `State`; servidor: sessão).
+- **Servidor sem autenticação:** aceita clientes sem `Origin`. Aceitável só em loopback; a sessão (SRV-01) entra no M7.
+- **Tipos no `catalog!` só como nome simples** (`HelloParams`, não `Vec<T>`, `()` nem caminhos): o macro do Tauri prefixa `::oly_api::` e o gerador escreve o nome como tipo TS. Comando sem parâmetros usa uma struct vazia. Aceitar tipos compostos pede mapear o nome TS no gerador; fazer quando o primeiro comando precisar.
+- **JSON-RPC sem lote e sem notificação do cliente:** os dois recebem -32600.
 - **Eventos (`tauri::ipc::Channel` e notificações JSON-RPC)** não foram cobertos; o formato `{topic, seq, data}` fica para quando o primeiro tópico existir.
 - **Nomes de argumento no Tauri:** o comando recebe um único argumento `params`; o cliente chama `invoke(cmd, { params })`. Manter assim para que os dois transportes levem o mesmo objeto.
 - `rust-version` do `oly-desktop` é 1.92 (exigência do Tauri 2.13); os crates do núcleo seguem em 1.88.
