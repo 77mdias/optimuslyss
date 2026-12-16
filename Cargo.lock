@@ -2239,8 +2239,12 @@ dependencies = [
 name = "oly-store"
 version = "0.0.0"
 dependencies = [
+ "oly-domain",
  "rusqlite",
+ "serde",
+ "serde_json",
  "sqlite-vec",
+ "tokio",
 ]
 
 [[package]]
