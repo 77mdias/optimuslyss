@@ -15,6 +15,9 @@ concurrency:
 jobs:
   rust:
     runs-on: ubuntu-latest
+    env:
+      # Landlock tests fail instead of skipping when the runner has no Landlock.
+      OLY_REQUIRE_LANDLOCK: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

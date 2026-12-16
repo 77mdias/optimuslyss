@@ -2,13 +2,16 @@
 //!
 //! ```sh
 //! cargo run -p oly-sandbox --example s03_run -- \
-//!     --rx /usr --rx /etc --rw "$PWD/work" [--tcp-connect 443] [--tcp-bind 0] -- cmd args...
+//!     --rx /usr --rx /etc --rw "$PWD/work" [--unix DIR] [--env NAME] \
+//!     [--tcp-connect 443] [--tcp-bind 0] -- cmd args...
 //! ```
 //!
+//! The child gets a clean environment (BASE_ENV + `--env` names) and a new session.
 //! Prints the kernel status and the level to stderr, then exits with the child's code.
 
 #[cfg(target_os = "linux")]
 fn main() {
+    use oly_sandbox::Level;
     use oly_sandbox::landlock::{Policy, TcpAllow, apply, kernel_status};
     use std::process::{Command, exit};
 
@@ -27,6 +30,10 @@ fn main() {
             "--rw" => policy
                 .read_write
                 .push(args.next().expect("missing path").into()),
+            "--unix" => policy
+                .unix_connect
+                .push(args.next().expect("missing path").into()),
+            "--env" => policy.env.push(args.next().expect("missing name")),
             "--tcp-connect" => {
                 let p = port();
                 policy
@@ -56,7 +63,7 @@ fn main() {
     eprintln!("[s03] kernel: {:?}", kernel_status());
     let mut child = Command::new(prog);
     child.args(rest);
-    match apply(&mut child, &policy) {
+    match apply(&mut child, &policy, Level::Partial) {
         Ok(level) => eprintln!("[s03] level: {level:?}"),
         Err(e) => {
             eprintln!("[s03] {e}");
