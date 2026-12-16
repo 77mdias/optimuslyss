@@ -131,14 +131,14 @@ Na primeira medição (2026-12-03, load average entre 11 e 18), o float ficou co
 | Linux x86_64 (GCC) | local e job `rust` do CI | `cargo test -p oly-store` passa |
 | Windows x86_64 (MSVC) | job `rust-windows` (`windows-latest`), sem máquina Windows | `cargo test -p oly-store` passa: SQLite `bundled` e `sqlite-vec.c` compilam com MSVC e o teste de FTS5 + `vec0` roda |
 | `wasm32-unknown-unknown` | passo `cargo build -p oly-wf-model --target wasm32-unknown-unknown` no job `rust` | compila. Localmente não deu para testar: o Rust do Fedora não tem o `std` de wasm32 e não há `rustup` |
-| MSRV 1.89 | job `msrv` do CI (`cargo check --workspace --locked`) | ver CI |
+| MSRV 1.89 (depois 1.93) | job `msrv` do CI (`cargo check --workspace --exclude oly-desktop --locked`) | ver CI |
 
 `oly-wf-model` exporta `validateDocument(json)` via `wasm-bindgen`, que só entra como dependência em `cfg(target_arch = "wasm32")`: o núcleo nativo depende só de `serde_json`, sem I/O nem `oly-store`. O erro é `String` (não `JsError`) para que o núcleo nativo chame a mesma função; `JsError` entra em pânico fora do wasm.
 
 ## Licenças e auditoria
 
 - `cargo-deny check licenses` passou sem exceção nova: `libsqlite3-sys` é MIT; o SQLite (domínio público) não aparece como licença separada no metadado do crate; `sqlite-vec` declara `MIT/Apache-2.0`. Nenhuma mudança em `deny.toml`.
-- `cargo-deny check advisories` **falhou** com `rusqlite` 0.40 / `libsqlite3-sys` 0.38 (SQLite 3.53.2): RUSTSEC-2026-0459 (CVE-2026-119375). SQLite antes do 3.54.0 pode devolver memória não inicializada ao abrir um banco junto de um `-wal` com tamanho de página diferente. Correção: `rusqlite` 0.43 / `libsqlite3-sys` 0.40 (SQLite 3.54.1). **Consequência:** o `rusqlite` 0.41+ declara Rust 1.89, então o MSRV do workspace subiu de 1.88 para 1.89, agora verificado no CI.
+- `cargo-deny check advisories` **falhou** com `rusqlite` 0.40 / `libsqlite3-sys` 0.38 (SQLite 3.53.2): RUSTSEC-2026-0459 (CVE-2026-119375). SQLite antes do 3.54.0 pode devolver memória não inicializada ao abrir um banco junto de um `-wal` com tamanho de página diferente. Correção: `rusqlite` 0.43 / `libsqlite3-sys` 0.40 (SQLite 3.54.1). **Consequência:** o `rusqlite` 0.41+ declara Rust 1.89, então o MSRV do workspace subiu de 1.88 para 1.89, agora verificado no CI. Ao juntar com o S-06, o job pegou o `specta` (RC) usando `fmt::from_fn`, estável só no Rust 1.93: o MSRV do workspace ficou em **1.93** (o `oly-desktop` pedia 1.92 e passou a herdar o do workspace).
 
 ## Decisão: seguir, com recuo no FTS
 
