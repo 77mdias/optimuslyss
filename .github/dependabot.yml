@@ -36,3 +36,8 @@ updates:
     groups:
       web:
         patterns: ["*"]
+    ignore:
+      # typescript-eslint rejects TS 7 ("does not support TS 7.0"); drop this
+      # once typescript-eslint supports it (typescript-eslint/typescript-eslint#10940).
+      - dependency-name: typescript
+        versions: [">=7"]
