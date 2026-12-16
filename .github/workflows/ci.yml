@@ -21,9 +21,22 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      # System libraries the Tauri host (apps/desktop) links against.
+      - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev librsvg2-dev
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+
+  # ADR-03: the committed TS bindings must match the oly-api catalog.
+  bindings:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo run -p oly-api --example export_bindings --locked
+      - name: Fail if bindings changed
+        run: git diff --exit-code -- web/src/api/bindings.ts || { echo "::error::Run 'cargo run -p oly-api --example export_bindings' and commit web/src/api/bindings.ts"; exit 1; }
 
   # RNF-OSS-08: license, ban and advisory audit for Rust crates.
   cargo-deny:
