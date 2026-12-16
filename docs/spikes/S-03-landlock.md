@@ -53,7 +53,11 @@ Mudanças no ADR-07:
   - o ambiente é limpo e o filho lidera uma sessão nova;
   - `min_level` acima do kernel é recusado;
   - `connect` a um socket UNIX fora da pasta é negado, com um socket dentro como controle.
-  - Em kernel sem Landlock, os testes avisam `SKIP`, exceto com `CI` ou `OLY_REQUIRE_LANDLOCK=1`, quando falham. O `ci.yml` define `OLY_REQUIRE_LANDLOCK=1`.
+  - Quando o kernel dá menos do que o teste precisa, o teste imprime `SKIP` e passa. A exceção é quando `OLY_REQUIRE_LANDLOCK` exige o nível:
+    - `partial` (ou `CI` definido): falha só se o Landlock estiver ausente;
+    - `full`: falha se não houver ABI 9. Use localmente, com kernel ≥ 7.1.
+  - O `ci.yml` usa `partial`, imprime `uname -r` e o nível detectado, e roda os testes do Landlock com `--show-output` para os `SKIP` aparecerem no log.
+  - **O nível `Full`, incluindo o teste do socket UNIX, só é verificado localmente**, até existir runner com kernel ≥ 7.1.
 - Medição com o exemplo `s03_run` (`--rx`, `--rw`, `--unix`, `--env`, `--tcp-connect`, `--tcp-bind`), com `strace -e trace=%file,connect` para achar os caminhos negados. Só nomes de caminho, nunca conteúdo.
 - Teste de fuga: um prompt pedindo ao agente para rodar no shell dele `touch <fora>/x; echo out=$?; touch <dentro>/x; echo in=$?`. Cada CLI recebeu no máximo 5 prompts curtos no total (somando o S-04).
 - Login: nenhum arquivo de credencial foi lido.
@@ -131,12 +135,23 @@ Rodado em `debian:stable-slim` com usuário não root, `--read-only` e `--tmpfs 
 
 O nível depende do kernel do host. Numa VPS com kernel anterior ao 7.1, o nível é `Partial` (fuga por socket UNIX aberta). O socket do Docker nunca deve ser montado no contêiner (ADR-07). Não testado: CLI logado dentro do contêiner.
 
+## Lacunas conhecidas rebaixam o nível
+
+`oly_sandbox::Gap` marca o que o kernel não fecha numa política. Qualquer lacuna em `Policy::gaps` limita o nível devolvido por `apply` a `Partial`, mesmo com ABI 9. O M3 nunca mostra "isolamento completo" para esses CLIs. As listas ficam em `oly_agents::cli::*_GAPS`, com teste.
+
+| CLI | Lacuna |
+|---|---|
+| Claude Code | nenhuma |
+| Codex | `WritableConfigRoot` (raiz de `~/.codex` gravável) |
+| OpenCode | `NoNetworkFilter` |
+| Antigravity | `SharedTerminals` (`/dev/pts`) |
+
 ## Decisão por CLI
 
 | CLI | Decisão | Nível no Linux (kernel ≥ 7.1) |
 |---|---|---|
 | Claude Code | **seguir** | completo; `~/.claude` só leitura com subpastas de estado; sandbox interno desligado |
-| Codex | **seguir, mudando o ADR-07** | completo para arquivos, com **risco residual**: `~/.codex` gravável permite plantar hook ou MCP que roda depois, fora do sandbox, quando o usuário abrir o Codex sozinho |
+| Codex | **seguir, mudando o ADR-07** | **parcial** (lacuna `WritableConfigRoot`): `~/.codex` gravável permite plantar hook ou MCP que roda depois, fora do sandbox, quando o usuário abrir o Codex sozinho |
 | OpenCode | **isolamento parcial** (sem filtro de rede) | arquivos sim, TCP não; validar a fuga quando houver provedor |
 | Antigravity | **isolamento parcial (terminal)** | completo sem `/dev/pts`, mas a ferramenta de shell não funciona; com `/dev/pts`, o shell funciona e os outros terminais do usuário ficam expostos |
 

@@ -15,7 +15,7 @@ use landlock::{
     RulesetCreated, RulesetCreatedAttr, RulesetStatus, Scope, path_beneath_rules,
 };
 
-use crate::{BASE_ENV, Level};
+use crate::{BASE_ENV, Gap, Level};
 
 /// Filesystem rights are pinned to the ABI we tested, as the crate recommends,
 /// so a newer kernel never adds untested denials. V9 adds `ResolveUnix`: without
@@ -37,6 +37,8 @@ pub struct Policy {
     pub tcp: Option<TcpAllow>,
     /// Environment variables kept besides [`BASE_ENV`]; all others are dropped.
     pub env: Vec<String>,
+    /// Known holes of this CLI's policy; any of them caps the level at `Partial`.
+    pub gaps: Vec<Gap>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -118,7 +120,7 @@ pub fn level() -> Level {
 /// nothing to apply without Landlock). The child fails to spawn if the kernel
 /// enforces less than the level returned here.
 pub fn apply(cmd: &mut Command, policy: &Policy, min_level: Level) -> Result<Level, Error> {
-    let level = level();
+    let level = level().with_gaps(&policy.gaps);
     let required = min_level.max(Level::Partial);
     if level < required {
         return Err(Error::BelowMinimum {

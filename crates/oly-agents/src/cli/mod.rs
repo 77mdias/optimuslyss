@@ -12,7 +12,15 @@ pub mod agy;
 pub mod claude;
 pub mod codex;
 
+use oly_sandbox::Gap;
 use serde_json::Value;
+
+/// Known sandbox gaps per CLI (spike S-03), passed as `Policy::gaps`: any gap
+/// caps the isolation level at `Partial`, even on a kernel with Landlock ABI 9.
+pub const CLAUDE_GAPS: &[Gap] = &[];
+pub const CODEX_GAPS: &[Gap] = &[Gap::WritableConfigRoot];
+pub const OPENCODE_GAPS: &[Gap] = &[Gap::NoNetworkFilter];
+pub const AGY_GAPS: &[Gap] = &[Gap::SharedTerminals];
 
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -68,6 +76,8 @@ pub struct StopReason {
 pub enum StopKind {
     EndTurn,
     MaxTokens,
+    /// The CLI hit its own turn/request limit.
+    MaxTurns,
     ToolUse,
     Cancelled,
     Error,
@@ -78,7 +88,8 @@ impl StopReason {
     pub fn from_raw(raw: &str) -> Self {
         let kind = match raw {
             "end_turn" | "completed" | "success" => StopKind::EndTurn,
-            "max_tokens" | "max_turn_requests" | "error_max_turns" => StopKind::MaxTokens,
+            "max_tokens" => StopKind::MaxTokens,
+            "max_turn_requests" | "error_max_turns" => StopKind::MaxTurns,
             "tool_use" => StopKind::ToolUse,
             "cancelled" | "interrupted" | "refusal" => StopKind::Cancelled,
             "failed" | "error" | "error_during_execution" => StopKind::Error,

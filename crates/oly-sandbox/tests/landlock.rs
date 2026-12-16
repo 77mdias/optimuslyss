@@ -5,8 +5,8 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use oly_sandbox::Level;
 use oly_sandbox::landlock::{Policy, apply, level};
+use oly_sandbox::{Gap, Level};
 
 fn scratch(name: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("landlock-{name}"));
@@ -28,20 +28,30 @@ fn shell_policy(allowed: &Path) -> Policy {
     }
 }
 
-/// On a kernel without Landlock the tests print SKIP and pass, except in CI or
-/// with `OLY_REQUIRE_LANDLOCK=1`, where a missing sandbox is a failure.
+/// Minimum level the environment demands: `OLY_REQUIRE_LANDLOCK=full` (local,
+/// kernel >= 7.1) or `partial` (CI; `1` and a set `CI` also mean partial).
+fn required_level() -> Level {
+    match std::env::var("OLY_REQUIRE_LANDLOCK").as_deref() {
+        Ok("full") => Level::Full,
+        Ok("partial") | Ok("1") => Level::Partial,
+        _ if std::env::var_os("CI").is_some() => Level::Partial,
+        _ => Level::Unavailable,
+    }
+}
+
+/// Skips a test that needs more than the kernel gives, unless the environment
+/// requires that level. Skips are printed (run with `--show-output` to see them).
 fn landlock_or_skip(needed: Level) -> bool {
     let got = level();
     if got >= needed {
         return true;
     }
-    let required = std::env::var_os("CI").is_some()
-        || std::env::var("OLY_REQUIRE_LANDLOCK").as_deref() == Ok("1");
     assert!(
-        !(required && got == Level::Unavailable),
-        "landlock unavailable but required (CI / OLY_REQUIRE_LANDLOCK)"
+        got >= required_level().min(needed),
+        "landlock level {got:?} is below OLY_REQUIRE_LANDLOCK ({:?})",
+        required_level()
     );
-    eprintln!("SKIP: landlock level {got:?} < {needed:?}");
+    println!("SKIP: landlock level {got:?} < {needed:?}");
     false
 }
 
@@ -141,6 +151,23 @@ fn min_level_above_kernel_is_refused() {
     }
     let mut cmd = Command::new("/bin/true");
     assert!(apply(&mut cmd, &Policy::default(), Level::Full).is_err());
+}
+
+#[test]
+fn known_gap_caps_the_returned_level() {
+    if !landlock_or_skip(Level::Partial) {
+        return;
+    }
+    let policy = Policy {
+        gaps: vec![Gap::WritableConfigRoot],
+        ..Policy::default()
+    };
+    let mut cmd = Command::new("/bin/true");
+    assert_eq!(
+        apply(&mut cmd, &policy, Level::Partial).unwrap(),
+        Level::Partial
+    );
+    assert!(apply(&mut cmd, &policy, Level::Full).is_err());
 }
 
 /// Child side of `pathname_unix_socket_outside_is_denied`: connects to the

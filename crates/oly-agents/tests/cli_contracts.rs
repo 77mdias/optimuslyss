@@ -216,6 +216,33 @@ fn claude_contract_errors() {
     .unwrap();
     assert!(matches!(&ev[1], AgentEvent::Error(e) if e.message == "boom"));
     assert_eq!(stops(&ev), [StopKind::Error]);
+    let no_reason = claude::parse_line(r#"{"type":"result","subtype":"success","is_error":false}"#);
+    assert!(matches!(
+        no_reason,
+        Err(ParseError::Missing {
+            field: "stop_reason",
+            ..
+        })
+    ));
+    let ev = claude::parse_line(
+        r#"{"type":"result","subtype":"error_max_turns","is_error":true,"result":"x"}"#,
+    )
+    .unwrap();
+    assert_eq!(stops(&ev), [StopKind::Error]);
+    assert_eq!(
+        oly_agents::cli::StopReason::from_raw("error_max_turns").kind,
+        StopKind::MaxTurns
+    );
+    let no_id = acp::parse_line(
+        r#"{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","title":"x"}}}"#,
+    );
+    assert!(matches!(
+        no_id,
+        Err(ParseError::Missing {
+            field: "toolCallId",
+            ..
+        })
+    ));
 }
 
 // --- Codex 0.175.0 (app-server) ----------------------------------------------
@@ -276,6 +303,15 @@ fn codex_auto_approval_only_under_full_landlock() {
     assert_eq!(p(Level::Partial)["approvalPolicy"], "on-request");
     assert_eq!(p(Level::Unavailable)["sandbox"], "workspace-write");
     assert_eq!(p(Level::Unavailable)["approvalPolicy"], "on-request");
+}
+
+#[test]
+fn only_claude_can_reach_full_isolation() {
+    use oly_agents::cli::{AGY_GAPS, CLAUDE_GAPS, CODEX_GAPS, OPENCODE_GAPS};
+    assert_eq!(Level::Full.with_gaps(CLAUDE_GAPS), Level::Full);
+    for gaps in [CODEX_GAPS, OPENCODE_GAPS, AGY_GAPS] {
+        assert_eq!(Level::Full.with_gaps(gaps), Level::Partial);
+    }
 }
 
 // --- OpenCode 2.0.5 (ACP) ----------------------------------------------------
