@@ -50,4 +50,4 @@ Como foi medido pela webview: `VITE_IPC_BENCH=1 tauri build --no-bundle` faz a t
 - **JSON-RPC sem lote e sem notificação do cliente:** os dois recebem -32600.
 - **Eventos (`tauri::ipc::Channel` e notificações JSON-RPC)** não foram cobertos; o formato `{topic, seq, data}` fica para quando o primeiro tópico existir.
 - **Nomes de argumento no Tauri:** o comando recebe um único argumento `params`; o cliente chama `invoke(cmd, { params })`. Manter assim para que os dois transportes levem o mesmo objeto.
-- `rust-version` do `oly-desktop` é 1.92 (exigência do Tauri 2.13); os crates do núcleo seguem em 1.88.
+- `rust-version`: o `oly-desktop` pedia 1.92 (Tauri 2.13) e os crates do núcleo 1.88; depois do S-05 e do `specta` RC (`fmt::from_fn`), todo o workspace, inclusive o `oly-desktop`, está em **1.93**.

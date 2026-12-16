@@ -148,7 +148,7 @@ Na primeira medição (2026-12-03, load average entre 11 e 18), o float ficou co
 
   Se os ~150 MiB do índice de prefixo pesarem, a alternativa é limitar o prefixo na interface (mínimo de 5 letras) e manter só a guarda; não foi medido.
 - **Vetor:** `float[768]` por força bruta atende localmente. Com a referência ~1,5x mais lenta, a estimativa vai de ~100 ms (carga baixa) a ~215 ms (pior número local, máquina carregada). Medir na referência antes do M3; se passar de 200 ms, usar `int8[768]` (p95 até 47 ms aqui, 1/4 do espaço) ou `bit[768]` como pré-filtro com reordenação em float dos ~100 melhores. O recall de `int8` e `bit` não foi medido.
-- ADR-04 fica, com duas correções: `rusqlite` ≥ 0.41 e MSRV 1.89; e a §5 ganha `prefix='3 4'` em `library_fts` com a guarda de amplitude na busca.
+- ADR-04 fica, com duas correções: `rusqlite` ≥ 0.43 (RUSTSEC-2026-0459) e MSRV 1.93 (ver acima); e a §5 ganha `prefix='3 4'` em `library_fts` com a guarda de amplitude na busca.
 
 ## Riscos e pendências
 
