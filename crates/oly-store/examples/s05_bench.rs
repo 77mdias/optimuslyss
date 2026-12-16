@@ -1,18 +1,28 @@
-//! Spike S-05 benchmark: FTS5 (10k docs) and sqlite-vec (50k x 768) search latency.
+//! Spike S-05 benchmark: FTS5 and sqlite-vec search latency at the SRS §12.2 scale.
 //!
-//! cargo run --release -p oly-store --example s05_bench [-- <dir>] [--quantized]
+//! cargo run --release -p oly-store --example s05_bench [-- <dir>] [--quantized] [--fts-variants]
 //!
-//! Synthetic corpus with a fixed seed; prints a Markdown table.
+//! SRS §10.1 indexes chunks of up to ~800 tokens, so "10k documents" means ~50k chunks
+//! in `library_fts` and `library_vec`. Synthetic corpus with a fixed seed; prints Markdown tables.
 
 use std::time::{Duration, Instant};
 
-use oly_store::rusqlite::params;
+use rusqlite::{Connection, Statement, params};
 
 const SEED: u64 = 0x05_5EED;
-const DOCS: usize = 10_000;
 const CHUNKS: usize = 50_000;
+const CHUNK_WORDS: (usize, usize) = (400, 800);
+const VOCAB: usize = 8_000;
+const ZIPF_S: f64 = 1.0;
+/// Vocabulary ranks below this are stopwords and frequent words; queries use content words above it.
+const CONTENT_RANK: usize = 60;
+const RARE_RANK: usize = 3_000;
+const QUERIES_PER_KIND: usize = 100;
+const COMMON_TERMS: &[&str] = &["de", "projeto"];
+const COMMON_REPS: usize = 30;
+/// A query matching at least this many chunks (10%) is "broad": bm25 barely separates them.
+const BROAD: usize = CHUNKS / 10;
 const DIMS: usize = 768;
-const TEXT_QUERIES: usize = 300;
 const VEC_QUERIES: usize = 100;
 
 // Small deterministic PRNG (splitmix64): no extra dependency for a benchmark.
@@ -31,9 +41,8 @@ impl Rng {
     fn below(&mut self, n: usize) -> usize {
         (self.unit() * n as f64) as usize
     }
-    /// Skewed pick: low indexes are frequent, high indexes are rare (Zipf-like).
-    fn skewed(&mut self, n: usize) -> usize {
-        (self.unit().powi(3) * n as f64) as usize
+    fn range(&mut self, lo: usize, hi: usize) -> usize {
+        lo + self.below(hi - lo)
     }
     fn gauss(&mut self) -> f32 {
         let (u1, u2) = (self.unit().max(1e-12), self.unit());
@@ -41,6 +50,27 @@ impl Rng {
     }
 }
 
+/// Zipf sampler over ranks `0..n`: P(rank r) ∝ 1 / (r + 1)^s.
+struct Zipf(Vec<f64>);
+impl Zipf {
+    fn new(n: usize, s: f64) -> Self {
+        let mut acc = 0.0;
+        Self(
+            (1..=n)
+                .map(|r| {
+                    acc += 1.0 / (r as f64).powf(s);
+                    acc
+                })
+                .collect(),
+        )
+    }
+    fn sample(&self, rng: &mut Rng) -> usize {
+        let u = rng.unit() * self.0[self.0.len() - 1];
+        self.0.partition_point(|&c| c < u).min(self.0.len() - 1)
+    }
+}
+
+/// Head: real Portuguese words, stopwords first (most frequent ranks).
 const WORDS: &[&str] = &[
     "de",
     "a",
@@ -293,17 +323,33 @@ const WORDS: &[&str] = &[
     "resultado",
 ];
 
-fn doc_text(rng: &mut Rng) -> String {
-    let n = 120 + rng.below(200);
+const SYLLABLES: &[&str] = &[
+    "ba", "be", "bi", "bo", "bu", "ca", "ce", "ci", "co", "cu", "da", "de", "di", "do", "du", "fa",
+    "fe", "fi", "fo", "fu", "ga", "ge", "gi", "go", "gu", "la", "le", "li", "lo", "lu", "ma", "me",
+    "mi", "mo", "mu", "na", "ne", "ni", "no", "nu", "pa", "pe", "pi", "po", "pu", "ra", "re", "ri",
+    "ro", "ru", "sa", "se", "si", "so", "su", "ta", "te", "ti", "to", "tu",
+];
+
+/// `VOCAB` terms: `WORDS` as the head, then distinct 3-syllable pseudo-words as the long tail.
+fn vocabulary() -> Vec<String> {
+    let n = SYLLABLES.len();
+    let mut v: Vec<String> = WORDS.iter().map(|w| w.to_string()).collect();
+    v.extend((0..VOCAB - WORDS.len()).map(|i| {
+        [i / (n * n) % n, i / n % n, i % n]
+            .map(|j| SYLLABLES[j])
+            .concat()
+    }));
+    v
+}
+
+fn chunk_text(rng: &mut Rng, vocab: &[String], zipf: &Zipf) -> String {
+    let n = rng.range(CHUNK_WORDS.0, CHUNK_WORDS.1 + 1);
     let mut s = String::with_capacity(n * 8);
     for i in 0..n {
         if i > 0 {
-            s.push(if rng.below(12) == 0 { '.' } else { ' ' });
-            if s.ends_with('.') {
-                s.push(' ');
-            }
+            s.push_str(if rng.below(12) == 0 { ". " } else { " " });
         }
-        s.push_str(WORDS[rng.skewed(WORDS.len())]);
+        s.push_str(&vocab[zipf.sample(rng)]);
     }
     s
 }
@@ -326,15 +372,111 @@ fn stats(mut v: Vec<Duration>) -> (f64, f64, f64) {
 
 type Row = (String, f64, f64, f64);
 
+/// FTS5 query sets: (label, MATCH expressions). Each is timed separately.
+type QuerySet = (String, Vec<String>);
+
+/// Database file size after folding the WAL back into it.
+fn db_mib(conn: &Connection, path: &std::path::Path) -> Result<f64, Box<dyn std::error::Error>> {
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    Ok(std::fs::metadata(path)?.len() as f64 / 1_048_576.0)
+}
+
+/// Runs a top-20 statement and counts the rows.
+fn top20(q: &mut Statement, s: &str) -> rusqlite::Result<usize> {
+    q.query_map([s], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+        .try_fold(0, |n, r| r.map(|_| n + 1))
+}
+
+fn fts_bench(
+    conn: &Connection,
+    sets: &[QuerySet],
+    rows: &mut Vec<Row>,
+    variant: &str,
+    run: &mut dyn FnMut(&str) -> rusqlite::Result<usize>,
+) -> rusqlite::Result<()> {
+    let mut count = conn.prepare("SELECT count(*) FROM library_fts WHERE library_fts MATCH ?1")?;
+    for (_, qs) in sets {
+        for s in qs.iter().take(5) {
+            run(s)?; // warm-up
+        }
+    }
+    for (label, qs) in sets {
+        let mut times = Vec::with_capacity(qs.len());
+        let mut matched: Vec<i64> = Vec::with_capacity(qs.len());
+        for s in qs {
+            let t = Instant::now();
+            run(s)?;
+            times.push(t.elapsed());
+            matched.push(count.query_row([s], |r| r.get(0))?);
+        }
+        matched.sort();
+        let (p50, p95, max) = stats(times);
+        rows.push((
+            format!(
+                "FTS5 {variant}: {label} (mediana {} pedaços casam)",
+                matched[matched.len() / 2]
+            ),
+            p50,
+            p95,
+            max,
+        ));
+    }
+    Ok(())
+}
+
+/// Times `table` two ways: the plain top-20 by bm25, and the broad-query guard (fallback):
+/// probe whether the query matches ≥ `BROAD` chunks (walks rowids, no bm25) and, if so,
+/// skip bm25 and return the newest 20, which FTS5 reads straight from the doclist.
+fn fts_variant(
+    conn: &Connection,
+    sets: &[QuerySet],
+    rows: &mut Vec<Row>,
+    table: &str,
+    label: &str,
+) -> rusqlite::Result<()> {
+    let top20_sql = |order: &str| {
+        format!(
+            "SELECT rowid, snippet({table}, 0, '[', ']', '…', 12) FROM {table}
+             WHERE {table} MATCH ?1 ORDER BY {order} LIMIT 20"
+        )
+    };
+    let mut ranked = conn.prepare(&top20_sql("rank"))?;
+    let mut newest = conn.prepare(&top20_sql("rowid DESC"))?;
+    let mut broad = conn.prepare(&format!(
+        "SELECT 1 FROM {table} WHERE {table} MATCH ?1 LIMIT 1 OFFSET {}",
+        BROAD - 1
+    ))?;
+    fts_bench(
+        conn,
+        sets,
+        rows,
+        &format!("{label}rank LIMIT 20"),
+        &mut |s| top20(&mut ranked, s),
+    )?;
+    fts_bench(
+        conn,
+        sets,
+        rows,
+        &format!("{label}guarda ≥ 10%"),
+        &mut |s| {
+            if broad.exists([s])? {
+                top20(&mut newest, s)
+            } else {
+                top20(&mut ranked, s)
+            }
+        },
+    )
+}
+
 fn vec_bench(
-    conn: &oly_store::rusqlite::Connection,
+    conn: &Connection,
     vq: &[Vec<u8>],
     rows: &mut Vec<Row>,
     label: &str,
     sql: &str,
-) -> oly_store::rusqlite::Result<()> {
+) -> rusqlite::Result<()> {
     let mut q = conn.prepare(sql)?;
-    let mut run = |v: &[u8]| -> oly_store::rusqlite::Result<usize> {
+    let mut run = |v: &[u8]| -> rusqlite::Result<usize> {
         q.query_map([v], |r| r.get::<_, i64>(0))?
             .try_fold(0, |n, r| r.map(|_| n + 1))
     };
@@ -386,62 +528,92 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     let mut rng = Rng(SEED);
+    let vocab = vocabulary();
+    let zipf = Zipf::new(VOCAB, ZIPF_S);
     let mut rows: Vec<Row> = Vec::new();
 
     // --- FTS5 ---
+    let mut phrases = Vec::with_capacity(QUERIES_PER_KIND);
+    let mut words = 0usize;
     let t = Instant::now();
     let tx = conn.transaction()?;
     {
         let mut ins = tx.prepare("INSERT INTO library_chunks(id, text) VALUES (?1, ?2)")?;
         let mut fts = tx.prepare("INSERT INTO library_fts(rowid, text) VALUES (?1, ?2)")?;
-        for id in 1..=DOCS as i64 {
-            let text = doc_text(&mut rng);
-            ins.execute(params![id, text])?;
-            fts.execute(params![id, text])?;
+        for id in 1..=CHUNKS {
+            let text = chunk_text(&mut rng, &vocab, &zipf);
+            let tokens: Vec<&str> = text.split(' ').map(|w| w.trim_end_matches('.')).collect();
+            words += tokens.len();
+            if id % (CHUNKS / QUERIES_PER_KIND) == 0 {
+                // A 2-word phrase that exists in the corpus, starting at a content word.
+                let i = (0..tokens.len() - 1)
+                    .map(|_| rng.below(tokens.len() - 1))
+                    .find(|&i| vocab[CONTENT_RANK..].iter().any(|v| v == tokens[i]))
+                    .unwrap_or(0);
+                phrases.push(format!("\"{} {}\"", tokens[i], tokens[i + 1]));
+            }
+            ins.execute(params![id as i64, text])?;
+            fts.execute(params![id as i64, text])?;
         }
     }
     tx.commit()?;
     let fts_insert = t.elapsed();
 
-    let mut q = conn.prepare(
-        "SELECT rowid, snippet(library_fts, 0, '[', ']', '…', 12) FROM library_fts
-         WHERE library_fts MATCH ?1 ORDER BY rank LIMIT 20",
-    )?;
-    let queries: Vec<String> = (0..TEXT_QUERIES)
-        .map(|i| {
-            let terms: Vec<&str> = (0..1 + i % 3)
-                .map(|_| WORDS[rng.below(WORDS.len())])
-                .collect();
-            match i % 4 {
-                0 => format!("\"{}\"", terms.join(" ")), // phrase
-                1 => format!("{}*", terms[0].chars().take(4).collect::<String>()), // prefix
-                _ => terms.join(" "),                    // implicit AND
-            }
+    let mut pick = |lo: usize, hi: usize, k: usize| -> Vec<String> {
+        (0..k).map(|_| vocab[rng.range(lo, hi)].clone()).collect()
+    };
+    let rare = (0..QUERIES_PER_KIND)
+        .map(|_| pick(RARE_RANK, VOCAB, 1).remove(0))
+        .collect();
+    let and = (0..QUERIES_PER_KIND)
+        .map(|i| pick(CONTENT_RANK, 1_500, 2 + i % 2).join(" "))
+        .collect();
+    let prefix = (0..QUERIES_PER_KIND)
+        .map(|_| {
+            let w = pick(CONTENT_RANK, VOCAB, 1).remove(0);
+            format!("{}*", w.chars().take(4).collect::<String>())
         })
         .collect();
-    let run_text =
-        |q: &mut oly_store::rusqlite::Statement, s: &str| -> oly_store::rusqlite::Result<usize> {
-            q.query_map([s], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
-                .try_fold(0, |n, r| r.map(|_| n + 1))
-        };
-    for s in queries.iter().take(20) {
-        run_text(&mut q, s)?; // warm-up
+    let mut sets: Vec<QuerySet> = vec![
+        ("termo raro".into(), rare),
+        ("E implícito, 2–3 termos".into(), and),
+        ("frase de 2 palavras".into(), phrases),
+        ("prefixo de 4 letras".into(), prefix),
+    ];
+    for term in COMMON_TERMS {
+        sets.push((
+            format!("termo comum `{term}`"),
+            vec![term.to_string(); COMMON_REPS],
+        ));
     }
-    let mut times = Vec::with_capacity(TEXT_QUERIES);
-    let mut hits = 0;
-    for s in &queries {
-        let t = Instant::now();
-        hits += run_text(&mut q, s)?;
-        times.push(t.elapsed());
+
+    let text_mib = db_mib(&conn, &path)?;
+
+    // What the interface runs, and the broad-query guard, on the SRS §5 table.
+    fts_variant(&conn, &sets, &mut rows, "library_fts", "")?;
+
+    let mut fts_builds = Vec::new();
+    if args.iter().any(|a| a == "--fts-variants") {
+        for (table, option, label) in [
+            ("library_fts_pfx", "prefix='3 4'", "prefix='3 4'"),
+            ("library_fts_col", "detail=column", "detail=column"),
+        ] {
+            let before = db_mib(&conn, &path)?;
+            let t = Instant::now();
+            conn.execute_batch(&format!(
+                "CREATE VIRTUAL TABLE {table} USING fts5(text, content='library_chunks', content_rowid='id', tokenize='unicode61 remove_diacritics 2', {option});
+                 INSERT INTO {table}({table}) VALUES ('rebuild');"
+            ))?;
+            fts_builds.push((table, t.elapsed(), db_mib(&conn, &path)? - before));
+            // detail=column has no positions: phrase queries are not available.
+            let usable: Vec<QuerySet> = sets
+                .iter()
+                .filter(|(_, qs)| table != "library_fts_col" || !qs[0].starts_with('"'))
+                .cloned()
+                .collect();
+            fts_variant(&conn, &usable, &mut rows, table, &format!("{label}, "))?;
+        }
     }
-    drop(q);
-    let (p50, p95, max) = stats(times);
-    rows.push((
-        format!("FTS5 top-20 + snippet, {DOCS} docs ({hits} hits)"),
-        p50,
-        p95,
-        max,
-    ));
 
     // --- sqlite-vec ---
     let t = Instant::now();
@@ -497,26 +669,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
-    let size_mb = std::fs::metadata(&path)?.len() as f64 / 1_048_576.0;
+    let size_mb = db_mib(&conn, &path)?;
     drop(conn);
 
+    println!(
+        "\nCorpus: {CHUNKS} pedaços, {words} palavras (média {}), vocabulário {VOCAB} termos, Zipf s={ZIPF_S}",
+        words / CHUNKS
+    );
     println!("\n| Busca | p50 (ms) | p95 (ms) | máx (ms) |\n|---|---|---|---|");
     for (label, p50, p95, max) in &rows {
         println!("| {label} | {p50:.2} | {p95:.2} | {max:.2} |");
     }
     println!("\n| Inserção | tempo (s) |\n|---|---|");
     println!(
-        "| {DOCS} docs (tabela + FTS5), 1 transação | {:.2} |",
+        "| {CHUNKS} pedaços (tabela + FTS5), 1 transação | {:.2} |",
         fts_insert.as_secs_f64()
     );
     println!(
         "| {CHUNKS} vetores float[768], 1 transação | {:.2} |",
         vec_insert.as_secs_f64()
     );
+    for (table, d, mib) in fts_builds {
+        println!(
+            "| {table} (rebuild, +{mib:.1} MiB) | {:.2} |",
+            d.as_secs_f64()
+        );
+    }
     for (name, d) in quant_insert {
         println!("| {name} (a partir do float) | {:.2} |", d.as_secs_f64());
     }
-    println!("\nArquivo após checkpoint: {size_mb:.1} MiB");
+    println!(
+        "\nArquivo após checkpoint: {text_mib:.1} MiB só texto + FTS5; {size_mb:.1} MiB no fim"
+    );
     Ok(())
 }
