@@ -1,0 +1,6 @@
+# Source: https://openrouter.ai/docs/api-reference/streaming.md ("mid-stream errors"), fetched 2026-12-16.
+# The error chunk is verbatim; the content chunk before it is constructed. HTTP status stays 200.
+data: {"id":"cmpl-abc123","object":"chat.completion.chunk","created":1234567890,"model":"openai/gpt-4o","choices":[{"index":0,"delta":{"content":"Partial"},"finish_reason":null}]}
+
+data: {"id":"cmpl-abc123","object":"chat.completion.chunk","created":1234567890,"model":"openai/gpt-4o","provider":"openai","error":{"code":502,"message":"Provider disconnected unexpectedly"},"choices":[{"index":0,"delta":{"content":""},"finish_reason":"error"}]}
+
