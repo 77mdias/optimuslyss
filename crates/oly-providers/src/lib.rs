@@ -18,8 +18,7 @@ pub trait ModelProvider: Send + Sync {
     /// Streams one model turn. The stream yields deltas, then usage, then exactly
     /// one [`ProviderEvent::Finish`], or stops at the first error. Retries happen
     /// inside, only before the first byte. Dropping the stream aborts the HTTP request.
-    fn stream(&self, req: TurnRequest)
-    -> BoxStream<'static, Result<ProviderEvent, ProviderError>>;
+    fn stream(&self, req: TurnRequest) -> BoxStream<'static, Result<ProviderEvent, ProviderError>>;
 }
 
 /// A model as the endpoint lists it; the core joins it with the catalog.
@@ -100,6 +99,9 @@ pub enum ProviderErrorKind {
     NotFound,
     /// 429.
     RateLimited,
+    /// The account has no credit or hit its spending limit (OpenAI 429
+    /// `insufficient_quota`, Anthropic "credit balance"): retrying will not help.
+    InsufficientQuota,
     /// Vendor busy (Anthropic 529, 503).
     Overloaded,
     /// Prompt larger than the context window.
@@ -108,8 +110,10 @@ pub enum ProviderErrorKind {
     InvalidRequest,
     /// Connect, first-byte or idle timeout.
     Timeout,
-    /// DNS, connection refused or reset, TLS.
+    /// DNS, connection refused or reset.
     Network,
+    /// Certificate refused or TLS handshake failed.
+    Tls,
     /// Other 5xx.
     Server,
     /// The response did not follow the wire format.

@@ -49,8 +49,14 @@ pub enum Billing {
 #[non_exhaustive]
 pub enum ProviderStatus {
     Connected,
+    /// Local server found that the owner has not confirmed yet (listener of another
+    /// OS user, or owner not verifiable on this platform); `provider.test` confirms it.
+    Detected,
     /// Last test or call failed; `status_detail` says why (redacted).
     Error,
+    /// The master key is gone from the OS vault: the stored key cannot be opened.
+    /// Nothing was deleted; pasting the key again fixes it.
+    KeyLost,
     /// The catalog terms block this vendor for the use case (SRS §8.4).
     Blocked,
 }
