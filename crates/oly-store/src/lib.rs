@@ -21,6 +21,8 @@ pub mod repo;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Database file inside the data directory.
 pub const DB_FILE: &str = "oly.db";
+/// Lock file inside the data directory: one process per directory.
+pub const LOCK_FILE: &str = "oly.lock";
 /// Writes queued for the writer before `write` waits.
 const WRITE_QUEUE: usize = 64;
 
@@ -36,6 +38,8 @@ pub enum StoreError {
     },
     /// The backup before a migration failed, so nothing was migrated (RNF 7.3).
     Backup(Box<StoreError>),
+    /// Another process (or another `Store` in this one) has this data directory open.
+    Locked,
     /// The operation did not finish: its closure panicked or the store is shutting down.
     Aborted,
 }
@@ -52,6 +56,7 @@ impl std::fmt::Display for StoreError {
                 )
             }
             Self::Backup(e) => write!(f, "backup before migration failed: {e}"),
+            Self::Locked => f.write_str("the data directory is in use by another process"),
             Self::Aborted => f.write_str("store operation aborted"),
         }
     }
@@ -82,20 +87,58 @@ impl From<rusqlite::Error> for StoreError {
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 
-/// Handle to the database. Cheap to clone; the writer thread stops when the last clone drops.
+/// Handle to the database. Cheap to clone. Dropping the last clone waits for the
+/// queued writes, closes the writer and then releases the directory lock.
 #[derive(Clone)]
 pub struct Store {
-    writer: mpsc::Sender<Job>,
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    writer: Option<mpsc::Sender<Job>>,
+    thread: Option<std::thread::JoinHandle<()>>,
     readers: Arc<Mutex<Vec<Connection>>>,
     permits: Arc<Semaphore>,
+    /// Held while the store lives; dropped last.
+    _lock: fs::File,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // Closing the channel ends the writer loop once the queue is empty.
+        drop(self.writer.take());
+        if let Some(t) = self.thread.take() {
+            // A write closure that captured the last clone drops it on the writer itself.
+            if t.thread().id() != std::thread::current().id() {
+                let _ = t.join();
+            }
+        }
+    }
 }
 
 impl Store {
     /// Creates the directory with 0700 (fixes it if more open), the file with 0600,
     /// backs up an existing database that has a pending migration, migrates and
     /// starts the writer.
+    ///
+    /// Takes `<dir>/oly.lock` first: a second `open` on the same directory, from
+    /// any process, fails with [`StoreError::Locked`] until this store is dropped.
+    ///
+    /// Blocking (file I/O, backup, migration): call it outside the async runtime
+    /// or in `spawn_blocking`.
     pub fn open(dir: &Path) -> Result<Store, StoreError> {
         private_dir(dir)?;
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(LOCK_FILE))?;
+        restrict(&dir.join(LOCK_FILE), 0o600)?;
+        lock.try_lock().map_err(|e| match e {
+            fs::TryLockError::WouldBlock => StoreError::Locked,
+            fs::TryLockError::Error(e) => StoreError::Io(e),
+        })?;
         let path = dir.join(DB_FILE);
         let existed = fs::metadata(&path).is_ok_and(|m| m.len() > 0);
         create_private_file(&path, false)?;
@@ -125,7 +168,7 @@ impl Store {
         }
 
         let (writer, mut rx) = mpsc::channel::<Job>(WRITE_QUEUE);
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("oly-store-writer".into())
             .spawn(move || {
                 while let Some(job) = rx.blocking_recv() {
@@ -136,13 +179,20 @@ impl Store {
             })?;
 
         Ok(Store {
-            writer,
-            readers: Arc::new(Mutex::new(readers)),
-            permits: Arc::new(Semaphore::new(n)),
+            inner: Arc::new(Inner {
+                writer: Some(writer),
+                thread: Some(thread),
+                readers: Arc::new(Mutex::new(readers)),
+                permits: Arc::new(Semaphore::new(n)),
+                _lock: lock,
+            }),
         })
     }
 
     /// Runs on the single writer, in one transaction: committed if `f` returns `Ok`.
+    ///
+    /// Once the job is queued, dropping the returned future does not cancel it:
+    /// the write still runs and commits, only its result is lost.
     pub async fn write<T: Send + 'static>(
         &self,
         f: impl FnOnce(&Transaction) -> rusqlite::Result<T> + Send + 'static,
@@ -157,7 +207,10 @@ impl Store {
             };
             let _ = tx.send(run());
         });
-        self.writer
+        self.inner
+            .writer
+            .as_ref()
+            .ok_or(StoreError::Aborted)?
             .send(job)
             .await
             .map_err(|_| StoreError::Aborted)?;
@@ -172,12 +225,13 @@ impl Store {
         f: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
     ) -> Result<T, StoreError> {
         let permit = self
+            .inner
             .permits
             .clone()
             .acquire_owned()
             .await
             .map_err(|_| StoreError::Aborted)?;
-        let pool = self.readers.clone();
+        let pool = self.inner.readers.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let lease = Lease::take(&pool);
@@ -207,6 +261,10 @@ impl<'a> Lease<'a> {
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
         if let Some(c) = self.conn.take() {
+            // A closure that left a transaction open would pin an old WAL snapshot.
+            if !c.is_autocommit() {
+                let _ = c.execute_batch("ROLLBACK");
+            }
             self.pool.lock().unwrap_or_else(|e| e.into_inner()).push(c);
         }
     }

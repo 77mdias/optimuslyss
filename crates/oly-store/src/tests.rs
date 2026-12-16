@@ -195,6 +195,9 @@ fn backups_keep_the_three_newest() {
     let dir = TempDir::new();
     legacy_db(dir.path());
     let c = open(&dir.path().join(DB_FILE)).unwrap();
+    // Not a name the store makes: never pruned.
+    fs::create_dir_all(dir.path().join("backups")).unwrap();
+    fs::write(dir.path().join("backups").join("oly-mine.db"), b"x").unwrap();
     let mut made = Vec::new();
     for _ in 0..5 {
         made.push(migrate::backup(&c, dir.path(), 0).unwrap());
@@ -202,10 +205,12 @@ fn backups_keep_the_three_newest() {
         std::thread::sleep(Duration::from_millis(3));
     }
     let left = backups(dir.path());
-    let newest: Vec<String> = made[2..]
+    let mut newest: Vec<String> = made[2..]
         .iter()
         .map(|p| p.file_name().unwrap().to_str().unwrap().to_owned())
         .collect();
+    newest.push("oly-mine.db".into());
+    newest.sort();
     assert_eq!(left, newest);
 }
 
@@ -294,6 +299,57 @@ async fn failed_or_panicking_write_rolls_back_and_store_keeps_working() {
 }
 
 #[tokio::test]
+async fn one_store_per_directory() {
+    let dir = TempDir::new();
+    let first = Store::open(dir.path()).unwrap();
+    assert!(matches!(Store::open(dir.path()), Err(StoreError::Locked)));
+    let clone = first.clone();
+    drop(first);
+    assert!(matches!(Store::open(dir.path()), Err(StoreError::Locked)));
+    clone
+        .write(|t| agents::ensure_default(t, "/w"))
+        .await
+        .unwrap();
+    drop(clone);
+    let again = Store::open(dir.path()).unwrap();
+    let n: i64 = again
+        .read(|c| c.query_row("SELECT count(*) FROM agents", [], |r| r.get(0)))
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+}
+
+#[tokio::test]
+async fn reader_left_in_a_transaction_is_rolled_back() {
+    let dir = TempDir::new();
+    let store = Store::open(dir.path()).unwrap();
+    let r: Result<(), _> = store
+        .read(|c| {
+            c.execute_batch("BEGIN; SELECT count(*) FROM agents;")?;
+            Err(rusqlite::Error::InvalidQuery)
+        })
+        .await;
+    assert!(r.is_err());
+    for _ in 0..8 {
+        assert!(store.read(|c| Ok(c.is_autocommit())).await.unwrap());
+    }
+}
+
+#[test]
+fn prune_only_matches_store_backup_names() {
+    for (name, ok) in [
+        ("oly-20261216T153000.123Z-v0.db", true),
+        ("oly-20261216T153000.123Z-v12.db", true),
+        ("oly-mine.db", false),
+        ("oly-20261216T153000.123Z-v.db", false),
+        ("oly-20261216T153000Z-v0.db", false),
+        ("oly-20261216T153000.123Z-v0.db-wal", false),
+    ] {
+        assert_eq!(migrate::is_backup_name(name), ok, "{name}");
+    }
+}
+
+#[tokio::test]
 async fn readers_cannot_write() {
     let dir = TempDir::new();
     let store = Store::open(dir.path()).unwrap();
@@ -330,6 +386,7 @@ fn files_are_private() {
         assert_eq!(mode(&dir.path().join("backups")), 0o700);
         let db = dir.path().join(DB_FILE);
         for f in [
+            dir.path().join(LOCK_FILE),
             db.clone(),
             PathBuf::from(format!("{}-wal", db.display())),
             PathBuf::from(format!("{}-shm", db.display())),
