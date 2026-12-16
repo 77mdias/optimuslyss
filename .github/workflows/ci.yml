@@ -15,6 +15,10 @@ concurrency:
 jobs:
   rust:
     runs-on: ubuntu-latest
+    env:
+      # Landlock tests fail if the runner has no Landlock at all. "full" (ABI 9,
+      # kernel >= 7.1) is only checked locally until runners have such a kernel.
+      OLY_REQUIRE_LANDLOCK: partial
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -26,6 +30,12 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev librsvg2-dev
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Landlock on this runner
+        run: |
+          uname -r
+          cargo run -q -p oly-sandbox --example s03_run --locked -- --rx /usr --rx /lib --rx /lib64 -- /usr/bin/true
+      - name: Landlock tests (prints SKIP reasons)
+        run: cargo test -p oly-sandbox --test landlock --locked -- --show-output
       - run: cargo test --workspace --locked
       # ADR-10: the workflow model also runs in the UI as wasm.
       - run: cargo build -p oly-wf-model --target wasm32-unknown-unknown --locked

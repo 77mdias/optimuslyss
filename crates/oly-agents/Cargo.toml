@@ -10,3 +10,7 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+oly-sandbox = { path = "../oly-sandbox" }
+serde_json.workspace = true
