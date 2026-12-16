@@ -28,20 +28,25 @@ fn client() -> String {
         "\n/** One way to reach the core: Tauri IPC or JSON-RPC over WebSocket. */\n\
          export interface Transport {\n\
          \x20 call<T>(method: string, command: string, params: unknown): Promise<T>;\n\
+         \x20 /** Like `call`, and `onEvent` gets the events until the transport closes. */\n\
+         \x20 stream<T>(method: string, command: string, params: unknown, onEvent: (event: CoreEvent) => void): Promise<T>;\n\
          }\n\n\
          /** Typed calls for every catalog command, over any transport. */\n\
          export function commands(t: Transport) {\n\
          \x20 return {\n",
     );
     for c in oly_api::COMMANDS {
-        s += &format!(
-            "    {}: (params: {}) => t.call<{}>(\"{}\", \"{}\", params),\n",
-            camel(c.tauri),
-            c.params,
-            c.result,
-            c.method,
-            c.tauri
-        );
+        let (name, params, result, method, tauri) =
+            (camel(c.tauri), c.params, c.result, c.method, c.tauri);
+        s += &if c.stream {
+            format!(
+                "    {name}: (params: {params}, onEvent: (event: CoreEvent) => void) => t.stream<{result}>(\"{method}\", \"{tauri}\", params, onEvent),\n"
+            )
+        } else {
+            format!(
+                "    {name}: (params: {params}) => t.call<{result}>(\"{method}\", \"{tauri}\", params),\n"
+            )
+        };
     }
     s + "  };\n}\n"
 }

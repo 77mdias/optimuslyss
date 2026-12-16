@@ -29,6 +29,11 @@ impl ApiError {
         self
     }
 
+    /// Contract declared, body not built yet (M1 slices replace these).
+    pub fn not_implemented() -> Self {
+        Self::new("not_implemented")
+    }
+
     pub(crate) fn invalid_params(e: serde_json::Error) -> Self {
         // Only the position: the serde message may echo user data.
         Self::new("invalid_params")

@@ -2147,6 +2147,7 @@ dependencies = [
 name = "oly-api"
 version = "0.0.0"
 dependencies = [
+ "oly-domain",
  "serde",
  "serde_json",
  "specta",

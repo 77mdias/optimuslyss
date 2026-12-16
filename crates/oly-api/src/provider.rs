@@ -1,0 +1,130 @@
+//! Provider hub and models (HUB-01, HUB-02, HUB-05). Contracts for M1; the
+//! bodies return `not_implemented` until the core slice lands.
+
+use oly_domain::{Billing, Price, ProviderKind, ProviderStatus, ReasoningEffort, Vendor};
+use serde::{Deserialize, Serialize};
+use specta::Type;
+
+use crate::{ApiError, CallContext, Empty};
+
+/// A configured provider. Never carries the key, only its last 4 characters.
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct Provider {
+    pub id: String,
+    pub kind: ProviderKind,
+    pub vendor: Vendor,
+    pub billing: Billing,
+    pub label: String,
+    pub base_url: Option<String>,
+    /// Last 4 characters of the key, for display (SRS §5 `secrets.fingerprint`).
+    pub key_hint: Option<String>,
+    pub status: ProviderStatus,
+    /// Plain-language reason when `status` is `error` or `blocked`; already redacted.
+    pub status_detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct ProviderList {
+    pub providers: Vec<Provider>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct ProviderRef {
+    pub provider_id: String,
+}
+
+/// `provider.add_api_key` params. The key crosses the webview once, here, and is
+/// never sent back.
+#[derive(Clone, Serialize, Deserialize, Type)]
+pub struct AddApiKeyParams {
+    /// `anthropic`, `openai`, `gemini`, `openrouter` or `openai_compat`.
+    pub vendor: Vendor,
+    pub label: String,
+    /// Required for `openai_compat`; overrides the default for the others.
+    pub base_url: Option<String>,
+    pub key: String,
+}
+
+impl std::fmt::Debug for AddApiKeyParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AddApiKeyParams")
+            .field("vendor", &self.vendor)
+            .field("label", &self.label)
+            .field("base_url", &self.base_url)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct DetectLocalParams {
+    /// `None`: probe Ollama on `127.0.0.1:11434` and LM Studio on `127.0.0.1:1234`.
+    pub endpoint: Option<LocalEndpoint>,
+}
+
+/// A local server the owner typed in (HUB-02, "host e porta manualmente").
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct LocalEndpoint {
+    /// `ollama` or `lmstudio`.
+    pub vendor: Vendor,
+    pub host: String,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct Model {
+    pub id: String,
+    pub label: String,
+    pub context_window: Option<u32>,
+    pub max_output_tokens: Option<u32>,
+    /// `None`: not in the catalog, so cost shows "sem preço" (never invented).
+    /// Local providers always get a zero price.
+    pub price: Option<Price>,
+    /// Levels the catalog declares for the model; empty hides the control (HUB-05).
+    pub reasoning_levels: Vec<ReasoningEffort>,
+    pub default_reasoning: Option<ReasoningEffort>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct ModelList {
+    pub models: Vec<Model>,
+    /// Date of the catalog price table (CUS-02: always visible next to a cost).
+    pub prices_as_of: Option<String>,
+}
+
+/// `provider.list`.
+pub async fn provider_list(_ctx: &CallContext, _params: Empty) -> Result<ProviderList, ApiError> {
+    Err(ApiError::not_implemented())
+}
+
+/// `provider.add_api_key`: tests the key with a free call (model list); saves
+/// only if it works (HUB-01). A bad key gets `provider_auth` and saves nothing.
+pub async fn provider_add_api_key(
+    _ctx: &CallContext,
+    _params: AddApiKeyParams,
+) -> Result<Provider, ApiError> {
+    Err(ApiError::not_implemented())
+}
+
+/// `provider.detect_local`: probes loopback (or the given endpoint) and upserts
+/// what answers; returns the local providers found (HUB-02).
+pub async fn provider_detect_local(
+    _ctx: &CallContext,
+    _params: DetectLocalParams,
+) -> Result<ProviderList, ApiError> {
+    Err(ApiError::not_implemented())
+}
+
+/// `provider.test`: runs the same free call again and updates the status.
+pub async fn provider_test(_ctx: &CallContext, _params: ProviderRef) -> Result<Provider, ApiError> {
+    Err(ApiError::not_implemented())
+}
+
+/// `provider.remove`: deletes the provider and its secret. Usage history stays.
+pub async fn provider_remove(_ctx: &CallContext, _params: ProviderRef) -> Result<Empty, ApiError> {
+    Err(ApiError::not_implemented())
+}
+
+/// `model.list`: the endpoint's live list joined with the catalog.
+pub async fn model_list(_ctx: &CallContext, _params: ProviderRef) -> Result<ModelList, ApiError> {
+    Err(ApiError::not_implemented())
+}

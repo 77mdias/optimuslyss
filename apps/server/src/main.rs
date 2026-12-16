@@ -15,7 +15,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use oly_api::{ApiError, CallContext};
+use oly_api::{ApiError, CallContext, CoreEvent, EventSink};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{sync::mpsc, task::JoinSet};
@@ -25,6 +25,9 @@ const DEFAULT_ADDR: &str = "127.0.0.1:7878";
 const DEV_ORIGINS: [&str; 2] = ["http://localhost:5173", "http://127.0.0.1:5173"];
 /// Requests running or waiting to be written, per connection.
 const MAX_IN_FLIGHT: usize = 32;
+/// Events waiting to be written, per connection; past that they are dropped and
+/// the client sees a `seq` gap (SRS §7.3) instead of the core blocking on a slow socket.
+const EVENT_QUEUE: usize = 256;
 
 #[derive(Deserialize, Serialize, Clone)]
 #[serde(untagged)]
@@ -70,24 +73,28 @@ async fn upgrade(
 }
 
 /// Each request runs in its own task, so a slow command does not hold the
-/// connection; replies (and later events) go out through one writer. A task
+/// connection; replies and events go out through one writer. Every request gets
+/// the connection's [`EventSink`]: its events become `method: "event"`
+/// notifications (SRS §7.5) and are dropped, never awaited, when the queue is full. A task
 /// reserves its reply slot before it starts, so at most `MAX_IN_FLIGHT` run or
 /// wait to be written; past that the request gets `busy` at once. The socket is
 /// always read, so a disconnect is seen even when full, and leaving aborts the
 /// tasks still running (the `JoinSet` is dropped).
 async fn serve<F, Fut>(mut socket: WebSocket, handle: F)
 where
-    F: Fn(String) -> Fut,
+    F: Fn(String, EventSink) -> Fut,
     Fut: Future<Output = Value> + Send + 'static,
 {
     let (tx, mut rx) = mpsc::channel::<String>(MAX_IN_FLIGHT);
+    let (ev_tx, mut ev_rx) = mpsc::channel::<String>(EVENT_QUEUE);
+    let sink = EventSink::new(move |e| notify(&ev_tx, &e));
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
             msg = socket.recv() => match msg {
                 Some(Ok(Message::Text(text))) => match tx.clone().try_reserve_owned() {
                     Ok(slot) => {
-                        let reply = handle(text.as_str().to_owned());
+                        let reply = handle(text.as_str().to_owned(), sink.clone());
                         tasks.spawn(async move { slot.send(reply.await.to_string()); });
                     }
                     Err(_) => {
@@ -104,9 +111,23 @@ where
                     break;
                 }
             }
+            Some(event) = ev_rx.recv() => {
+                if socket.send(Message::text(event)).await.is_err() {
+                    break;
+                }
+            }
             Some(_) = tasks.join_next() => {}
         }
     }
+}
+
+/// Queues one event notification; `false` once the connection is gone.
+fn notify(queue: &mpsc::Sender<String>, event: &CoreEvent) -> bool {
+    let msg = json!({"jsonrpc": "2.0", "method": "event", "params": event});
+    !matches!(
+        queue.try_send(msg.to_string()),
+        Err(mpsc::error::TrySendError::Closed(_))
+    )
 }
 
 fn id_of(value: &Value) -> Option<Id> {
@@ -127,7 +148,7 @@ fn error(id: Option<&Id>, code: i64, message: &str) -> Value {
 }
 
 // shortcut: batches and client notifications get -32600; add them if a client needs them.
-async fn handle(text: String) -> Value {
+async fn handle(text: String, events: EventSink) -> Value {
     let Ok(value) = serde_json::from_str::<Value>(&text) else {
         return error(None, -32700, "parse error");
     };
@@ -138,7 +159,7 @@ async fn handle(text: String) -> Value {
         }
         _ => return error(id.as_ref(), -32600, "invalid request"),
     };
-    match oly_api::dispatch(&CallContext::default(), &req.method, req.params).await {
+    match oly_api::dispatch(&CallContext::with_events(events), &req.method, req.params).await {
         Ok(result) => json!({"jsonrpc": "2.0", "id": req.id, "result": result}),
         Err(e) => {
             let code = match e.code.as_str() {
@@ -227,7 +248,7 @@ mod tests {
     /// Server whose every command is `handle`, to test the connection loop.
     async fn server_with<F, Fut>(handle: F) -> SocketAddr
     where
-        F: Fn(String) -> Fut + Clone + Send + Sync + 'static,
+        F: Fn(String, EventSink) -> Fut + Clone + Send + Sync + 'static,
         Fut: Future<Output = Value> + Send + 'static,
     {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -264,7 +285,7 @@ mod tests {
             open: Semaphore::new(0),
         });
         let g = gate.clone();
-        let addr = server_with(move |text| {
+        let addr = server_with(move |text, _| {
             let g = g.clone();
             async move {
                 g.started.fetch_add(1, SeqCst);
@@ -420,6 +441,59 @@ mod tests {
         drop(ws);
         until("3 aborts", || gate.dropped.load(SeqCst) == 3).await;
         assert_eq!(gate.open.available_permits(), 0, "none finished on its own");
+    }
+
+    fn event(seq: u32) -> CoreEvent {
+        CoreEvent {
+            topic: "task.stream:tsk_1".into(),
+            seq,
+            at: "2026-12-16T00:00:00Z".into(),
+            data: oly_api::EventData::TaskStream(oly_api::StreamBatch {
+                task_id: "tsk_1".into(),
+                deltas: vec![oly_api::StreamDelta {
+                    kind: oly_api::StreamKind::Text,
+                    text: format!("d{seq}"),
+                }],
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn events_arrive_as_notifications_and_never_block() {
+        let addr = server_with(|text, events: EventSink| async move {
+            // One more than the queue holds: past it events are dropped, never awaited.
+            for seq in 1..=EVENT_QUEUE as u32 + 1 {
+                assert!(events.send(event(seq)), "sink open");
+            }
+            json!({"jsonrpc": "2.0", "id": id_of(&serde_json::from_str(&text).unwrap()), "result": "ok"})
+        })
+        .await;
+        let mut ws = connect(addr, None).await.unwrap();
+        ws.send(WsMessage::text(r#"{"jsonrpc":"2.0","id":1,"method":"x"}"#))
+            .await
+            .unwrap();
+        // Replies and events share the writer in no fixed order: read until both are in.
+        let (mut seqs, mut replied) = (Vec::new(), false);
+        while !replied || seqs.len() < EVENT_QUEUE {
+            let msg = tokio::time::timeout(Duration::from_secs(5), ws.next()).await;
+            let v: Value =
+                serde_json::from_str(msg.unwrap().unwrap().unwrap().to_text().unwrap()).unwrap();
+            if v["id"] == 1 {
+                replied = true;
+                continue;
+            }
+            assert_eq!(v["method"], "event");
+            assert_eq!(v["params"]["data"]["kind"], "task_stream");
+            seqs.push(v["params"]["seq"].as_u64().unwrap());
+        }
+        assert!(seqs.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[tokio::test]
+    async fn stream_commands_get_the_connection_sink() {
+        // `app.subscribe` is a stub until the core lands; it must still be routed.
+        let r = call(r#"{"jsonrpc":"2.0","id":2,"method":"app.subscribe","params":{"topics":["task.stream"]}}"#).await;
+        assert_eq!(r["error"]["data"]["code"], "not_implemented");
     }
 
     #[tokio::test]

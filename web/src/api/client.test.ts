@@ -1,13 +1,27 @@
 import { describe, expect, it, vi } from "vitest";
-import { commands, type Hello } from "./bindings";
+import { commands, type CoreEvent, type Hello } from "./bindings";
 import { TauriTransport, WsTransport } from "./client";
 
 const hello: Hello = { name: "Optimuslyss", version: "0.0.0", protocol_version: 1 };
 const params = { protocol_version: 1, client: "test" };
 
+const event: CoreEvent = {
+  topic: "task.stream:tsk_1",
+  seq: 1,
+  at: "2026-12-16T00:00:00Z",
+  data: { kind: "task_stream", task_id: "tsk_1", deltas: [{ kind: "text", text: "Olá" }] },
+};
+
 vi.mock("@tauri-apps/api/core", () => ({
   isTauri: () => true,
-  invoke: vi.fn(async (cmd: string, args: unknown) => {
+  Channel: class {
+    onmessage: (m: unknown) => void = () => {};
+  },
+  invoke: vi.fn(async (cmd: string, args: { params: unknown; onEvent?: { onmessage: (m: unknown) => void } }) => {
+    if (cmd === "app_subscribe") {
+      args.onEvent?.onmessage(event); // what the core does through the Channel
+      return { topics: ["task.stream"] };
+    }
     expect(cmd).toBe("app_hello");
     expect(args).toEqual({ params });
     return hello;
@@ -84,6 +98,36 @@ describe("api client", () => {
     socket.receive("not json");
     socket.receive(JSON.stringify({ jsonrpc: "2.0", id: 1, result: hello }));
     await expect(call).resolves.toEqual(hello);
+  });
+
+  it("streams events through a Tauri Channel", async () => {
+    const got: CoreEvent[] = [];
+    const sub = await commands(new TauriTransport()).appSubscribe({ topics: ["task.stream"] }, (e) => got.push(e));
+    expect(sub).toEqual({ topics: ["task.stream"] });
+    expect(got).toEqual([event]);
+  });
+
+  it("streams events from WebSocket notifications, beside the replies", async () => {
+    const got: CoreEvent[] = [];
+    const { socket, transport } = ws(() => null);
+    const sub = commands(transport).appSubscribe({ topics: ["task.stream"] }, (e) => got.push(e));
+    await new Promise((r) => setTimeout(r));
+    socket.receive(JSON.stringify({ jsonrpc: "2.0", method: "event", params: event }));
+    socket.receive(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { topics: ["task.stream"] } }));
+    await expect(sub).resolves.toEqual({ topics: ["task.stream"] });
+    socket.receive(JSON.stringify({ jsonrpc: "2.0", method: "event", params: { ...event, seq: 2 } }));
+    await new Promise((r) => setTimeout(r));
+    expect(got.map((e) => e.seq)).toEqual([1, 2]);
+  });
+
+  it("drops the listener when the subscribe call fails", async () => {
+    const got: CoreEvent[] = [];
+    const error = { code: "not_implemented", message_key: "error.not_implemented", params: {}, retryable: false };
+    const { socket, transport } = ws(() => ({ error: { code: -32000, message: error.code, data: error } }));
+    await expect(commands(transport).appSubscribe({ topics: [] }, (e) => got.push(e))).rejects.toEqual(error);
+    socket.receive(JSON.stringify({ jsonrpc: "2.0", method: "event", params: event }));
+    await new Promise((r) => setTimeout(r));
+    expect(got).toEqual([]);
   });
 
   it("times out a call that gets no reply", async () => {

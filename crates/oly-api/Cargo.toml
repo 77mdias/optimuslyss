@@ -12,6 +12,7 @@ publish = false
 workspace = true
 
 [dependencies]
+oly-domain = { version = "0.0.0", path = "../oly-domain" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json.workspace = true
 specta = { version = "=2.0.0-rc.28", features = ["derive"] }
