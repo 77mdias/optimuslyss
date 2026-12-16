@@ -295,3 +295,5 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     Ok(conn)
 }
 
+#[cfg(test)]
+mod tests;
