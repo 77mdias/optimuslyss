@@ -2180,6 +2180,10 @@ dependencies = [
 [[package]]
 name = "oly-domain"
 version = "0.0.0"
+dependencies = [
+ "serde",
+ "specta",
+]
 
 [[package]]
 name = "oly-library"
@@ -2192,6 +2196,10 @@ version = "0.0.0"
 [[package]]
 name = "oly-providers"
 version = "0.0.0"
+dependencies = [
+ "futures-core",
+ "oly-domain",
+]
 
 [[package]]
 name = "oly-sandbox"

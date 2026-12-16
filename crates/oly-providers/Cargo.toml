@@ -10,3 +10,7 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+futures-core = { version = "0.3.34", default-features = false, features = ["alloc"] }
+oly-domain = { version = "0.0.0", path = "../oly-domain" }
