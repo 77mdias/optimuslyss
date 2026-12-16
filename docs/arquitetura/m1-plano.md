@@ -68,11 +68,20 @@ Repositórios como funções sobre `&Connection`/`&Transaction`, em `oly_store::
 
 ### (b) Núcleo
 
-**b1 `oly-secrets`** (ADR-08): chave mestra no cofre do SO pelo `keyring` com os armazenamentos de plataforma explícitos no `Cargo.toml` (req. 1); estado `Ready | Locked | KeyLost` (cofre trancado nunca gera chave nova; `NoEntry` com segredos gravados vira `key_lost`, req. 2); envelope XChaCha20-Poly1305 com chave por HKDF e AAD `v1 ‖ instance_id ‖ secret_id ‖ kind ‖ key_version ‖ bound_origin` (req. 4, 5); `secrecy`/`zeroize`, sem `Debug`/`Display`/`Serialize` nos tipos de segredo (req. 6); `Redactor` (Aho-Corasick sobre valores carregados + formas base64, URL e JSON + padrões conhecidos), com camada de `tracing`, *panic hook* e um redator com estado para os deltas (guarda o rabo de até `max_len − 1` caracteres até o próximo lote ou o fim do turno) (req. 8). **Teste canário** no CI: uma chave falsa passa por log, erro IPC, evento, banco e export e não aparece em nenhum (req. 10, critério de saída do M1). O modo senha do Linux (req. 3) espera a D-1 do Jean.
+**b1 `oly-secrets`** (ADR-08): a fonte da chave mestra é o enum `MasterKeySource` (já no PR de contratos), escolhido pelo hospedeiro na abertura:
+
+| Fonte | Onde | Como |
+|---|---|---|
+| `OsKeyring` | desktop | `keyring` com o armazenamento de plataforma fixado no `Cargo.toml` (Credential Manager, Secret Service), nunca o mock em memória (req. 1) |
+| `Password` | desktop Linux sem Secret Service | senha pedida a cada abertura, nunca guardada; chave por Argon2id `m=64 MiB, t=3, p=1` com sal por instância em `instance_meta` e verificador (AEAD de um valor fixo) para dizer "senha errada" sem tentar decifrar segredos (D-1, req. 3) |
+| `File(path)` | servidor/headless | `OLY_MASTER_KEY_FILE`, arquivo injetado em tempo de execução por um gerenciador de segredos (Docker secret em `/run/secrets`); recusa arquivo legível por outros usuários |
+| `Env` | servidor/headless, último recurso | `OLY_MASTER_KEY`, apagado do ambiente do processo logo depois de lido; os filhos já nascem com `env_clear` no sandbox |
+
+Exemplo de uso no servidor com o CriptEnv: `criptenv run -e <env> -p <id> -- oly-server` (padrão do Jean com Docker secrets). O código não depende do CriptEnv: qualquer gerenciador que entregue o arquivo ou a variável serve. No M1 só `OsKeyring` e `Password` precisam funcionar; `File` e `Env` ficam definidos no contrato e implementados no M7 se não couberem. Estado `Ready | Locked | KeyLost` (cofre trancado nunca gera chave nova; `NoEntry` com segredos gravados vira `key_lost`, req. 2); envelope XChaCha20-Poly1305 com chave por HKDF e AAD `v1 ‖ instance_id ‖ secret_id ‖ kind ‖ key_version ‖ bound_origin` (req. 4, 5); `secrecy`/`zeroize`, sem `Debug`/`Display`/`Serialize` nos tipos de segredo (req. 6); `Redactor` (Aho-Corasick sobre valores carregados + formas base64, URL e JSON + padrões conhecidos), com camada de `tracing`, *panic hook* e um redator com estado para os deltas (guarda o rabo de até `max_len − 1` caracteres até o próximo lote ou o fim do turno) (req. 8). **Teste canário** no CI: uma chave falsa passa por log, erro IPC, evento, banco e export e não aparece em nenhum (req. 10, critério de saída do M1). Sem chave de recuperação no M1 (D-5): perdeu a chave mestra, o provedor fica `key_lost` e o usuário cola a chave de novo; nada é apagado sem confirmação.
 
 **b2 `oly-catalog`**: formato e verificação na seção 5; `price(vendor, model)`, `model_meta` (rótulo, janela, níveis de raciocínio e como cada nível vai no fio), `terms(vendor, case)` e `cost_musd(usage, price) -> Option<u64>` com `checked_mul` (estouro vira `None` e o erro `cost_unavailable`, req. 18).
 
-**b3 `oly-providers`**: implementa `ModelProvider` (seção 4) para três formatos de fio, com `reqwest` + `rustls`, raízes do SO, TLS ≥ 1.2, `redirect::Policy::none()`, `without_url()` nos erros (req. 9, 11, 14); `BaseUrl` validada (só `https`, ou `http` em loopback e faixas privadas, sem *userinfo*, *query* nem fragmento, link-local recusado; resolvedor contra *rebinding*, req. 12); descoberta local (seção 6). Testes contra um servidor HTTP local com respostas SSE gravadas e saneadas por fornecedor (`crates/oly-providers/tests/fixtures/<vendor>/`), cobrindo deltas, uso, cada `ProviderErrorKind`, timeout de primeiro byte e de ociosidade, retry só antes do primeiro byte, nenhum redirecionamento seguido.
+**b3 `oly-providers`**: implementa `ModelProvider` (seção 4) para três formatos de fio, com `reqwest` + `rustls`, raízes do SO, TLS ≥ 1.2, `redirect::Policy::none()`, `without_url()` nos erros (req. 9, 11, 14); `BaseUrl` validada (só `https`, ou `http` em loopback e IPs privados com aviso, D-3, sem *userinfo*, *query* nem fragmento, link-local recusado; resolvedor contra *rebinding*, req. 12); descoberta local (seção 6). Testes contra um servidor HTTP local com respostas SSE gravadas e saneadas por fornecedor (`crates/oly-providers/tests/fixtures/<vendor>/`), cobrindo deltas, uso, cada `ProviderErrorKind`, timeout de primeiro byte e de ociosidade, retry só antes do primeiro byte, nenhum redirecionamento seguido.
 
 **b4 núcleo e hospedeiros**: `oly-core::Core::start(config)` abre o store, o cofre, o catálogo e o `EventHub`; o `CallContext` ganha `core: Arc<Core>` (o macro passa a pedir `tauri::State<Arc<Core>>` e o servidor guarda o `Core` no estado do axum; os bindings não mudam). Corpos dos comandos de `oly-api`; runtime do turno em `oly-agents::native` (histórico inteiro da conversa, só texto, sem compactação no M1); agente padrão criado no primeiro `start`; tarefas `running` na abertura viram `failed` com `interrupted`. Casca: confirmação nativa para comandos ★ (`provider.remove`) e `app.open_external` (plugin de diálogo e *opener* do Tauri; no servidor, `confirmation_unavailable` até o M7), CSP da SRS §11.2 + `base-uri 'none'; form-action 'none'` + `freezePrototype` com teste (req. 20), `umask(077)` e `PR_SET_DUMPABLE=0` no início do processo (req. 21, 25), passo de CI que falha se `oly-desktop` depender de `axum` (req. 22), validação de argumentos (chave 8–512 ASCII imprimíveis sem espaço, `label` ≤ 100, req. 19).
 
@@ -192,7 +201,7 @@ Os nomes de campo são conferidos contra as fixtures gravadas no b3; o que diver
 
 - **Formato:** `catalog/catalog.json` (fonte no repositório, SRS §4) com `schema: 1`, `seq` (inteiro monotônico), `version` (`2026.12.16-1`), `published_at` e as seções `vendors` (`console_url`, L8), `models` (por vendor: id, rótulo, janela, `max_output`, níveis de raciocínio e o mapeamento no fio, preço em micro-USD por milhão de tokens com fonte e data) e `terms` (formato do §8.4). As seções de CLI entram no M3.
 - **Assinatura:** minisign (Ed25519) sobre os **bytes** do arquivo, `catalog.json.minisig`, verificada com `minisign-verify` (MIT) **antes** do `serde_json`; o comentário confiável carrega `seq` e `published_at`, que precisam bater com o JSON (req. 18).
-- **Chave pública:** constante no binário (`crates/oly-catalog/keys/`), duas chaves (atual e próxima) para rotação. A privada fica fora do CI, cifrada com senha, com o Jean e um backup (D-4 do modelo de ameaças, pergunta 2 abaixo).
+- **Chave pública:** constante no binário (`crates/oly-catalog/keys/`), duas chaves (atual e reserva) para rotação. A privada fica com o Jean, fora do CI, cifrada com senha, com a reserva já gerada; o CI só tem as públicas (D-4, aceita pelo Jean). O Jean assina o `catalog.json` embutido antes de cada release que mude preços.
 - **Cópia embutida:** `include_bytes!` do `catalog.json` e da assinatura no `oly-catalog`, verificada na carga como qualquer outra; o CI verifica a assinatura da cópia embutida. É a base e o piso de `seq`.
 - **Sem catálogo válido:** nunca fica sem catálogo. Ordem: o último baixado válido em `catalog_state` (verificado de novo a cada carga), senão o embutido. Um embutido que não verifica é erro de build (teste no CI), não estado de execução.
 - **Busca na rede fica fora do M1** (D4): `catalog.refresh`, o interruptor "uma vez por dia" e a linha na política de privacidade entram no M2. No M1 a tela de configurações mostra só `catalog.status` e o aviso de catálogo com mais de 30 dias.
@@ -211,7 +220,7 @@ Os nomes de campo são conferidos contra as fixtures gravadas no b3; o que diver
 | Fatia | Requisitos (`docs/seguranca/ameacas-m1.md` §3) |
 |---|---|
 | (a) dados | 21 (permissões do banco, WAL, SHM, backup), 22 (só parâmetros, `group_by` fechado), 23 |
-| (b1) secrets | 1, 2, 3 (após D-1), 4, 5, 6, 8, 10 |
+| (b1) secrets | 1, 2, 3, 4, 5, 6, 8, 10 |
 | (b2) catalog | 18 |
 | (b3) providers | 9, 11, 12, 14, 15, 17 |
 | (b4) núcleo/casca | 7 (export: não há export no M1; o teste canário cobre o que existir), 13 (D2), 19, 20, 22, 24 (política de privacidade: só no que o M1 envia; sem cotação), 25 |
@@ -242,12 +251,11 @@ Os nomes de campo são conferidos contra as fixtures gravadas no b3; o que diver
 
 Busca do catálogo na rede e `catalog.refresh` (M2); conversão de moeda e `fx_rates`; `app.unsubscribe` e `since` (M7); ferramentas do agente, permissões e `tool_call`/`tool_result` no stream (M2); estúdio de agentes e `agent.*` (M2); compactação de contexto (M2); anexos e referências da biblioteca no `chat.send` (M4); busca nas conversas (`messages_fts`); faixas de preço por tamanho de prompt; Responses API da OpenAI; CLIs por assinatura (M3); OAuth (pós-MVP); rotação da chave mestra pela interface (o formato já entra); modo servidor ligado (M7); orçamentos e alertas (M6).
 
-## 10. Perguntas para o Jean
+## 10. Decisões do Jean já aplicadas (2026-12-16) e pergunta aberta
 
-1. **D-1** (modelo de ameaças): Linux sem Secret Service pede a senha a cada abertura, sem guardar? Bloqueia o req. 3 do b1.
-2. **D-4**: a chave privada do catálogo fica com você, fora do CI, cifrada e com backup? Sem ela o catálogo embutido do M1 não é assinado e o b2 usa só uma chave de teste.
-3. **D-3**: `http` sem TLS aceito em loopback **e** LAN privada (vLLM, LiteLLM), com aviso? O plano assume sim.
-4. Aceita D6 (local da mesma conta sem confirmação no Linux; Windows sempre confirma)?
+Aplicadas: D-1 (cofre do SO no desktop; senha a cada abertura sem Secret Service; servidor com a chave injetada por gerenciador de segredos), D-2 (trocar URL base pede a chave de novo), D-3 (`http` só em loopback e IPs privados, com aviso; internet sempre `https`), D-4 (chave privada do catálogo com o Jean, reserva gerada, CI só com a pública), D-5 (sem chave de recuperação no M1), cor de destaque azul-petróleo (design).
+
+Aberta: aceita a D6 (local da mesma conta de usuário entra sem confirmação no Linux; Windows sempre confirma uma vez)?
 
 ## 11. Riscos
 
