@@ -28,6 +28,15 @@ jobs:
       # ADR-10: the workflow model also runs in the UI as wasm.
       - run: cargo build -p oly-wf-model --target wasm32-unknown-unknown --locked
 
+  # MSRV: workspace rust-version (rusqlite >= 0.41 needs 1.89).
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --workspace --locked
+
   # S-05: bundled SQLite + sqlite-vec must build with MSVC.
   rust-windows:
     runs-on: windows-latest
