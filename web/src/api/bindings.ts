@@ -6,6 +6,12 @@
  *  never sent back.
  */
 export type AddApiKeyParams = {
+	/**
+	 *  Paste the key again for this provider (`key_lost`, rotation): it keeps its
+	 *  id and origin (`vendor` must match; `base_url` and `label` are ignored),
+	 *  because a key only opens for the origin it was saved with (decision D-2).
+	 */
+	provider_id: string | null,
 	/**  `anthropic`, `openai`, `gemini`, `openrouter` or `openai_compat`. */
 	vendor: Vendor,
 	label: string,
@@ -119,7 +125,11 @@ export type EventData =
 /**  Topic `provider.status`. */
 {
 	kind: "provider_status",
-} & ProviderStatusChange;
+} & ProviderStatusChange | 
+/**  Topic `vault.status`: the master key became available, locked or lost. */
+{
+	kind: "vault_status",
+} & VaultStatus;
 
 export type Hello = {
 	name: string,
@@ -191,14 +201,16 @@ export type ModelRef = {
 };
 
 export type OpenExternalParams = {
-	/**  `https:` (or `http:`) only; anything else is refused with `invalid_params`. */
+	/**  `https:` or `http:` only, without userinfo; anything else gets `invalid_params`. */
 	url: string,
 };
 
 /**
- *  Catalog price of one model, in micro-USD per million tokens
- *  (1 USD/Mtok = 1 µUSD/token; storage is integer micro-USD, SRS §5).
- *  A missing cache price means the vendor bills cache tokens as `input`.
+ *  Catalog price of one model, in micro-USD per million tokens:
+ *  `3_000_000` means US$ 3 per million tokens, i.e. 3 µUSD per token.
+ *  Cost of a turn in µUSD = Σ(tokens × price) / 1_000_000 over the buckets,
+ *  summed exactly first and rounded once, half up. A missing cache price means
+ *  the vendor bills cache tokens as `input`.
  */
 export type Price = {
 	input: number,
@@ -431,6 +443,30 @@ export type UsageSummaryParams = {
 	utc_offset_minutes: number,
 };
 
+/**  The password crosses the webview once, here; it is never stored or sent back. */
+export type VaultPasswordParams = {
+	password: string,
+};
+
+/**  State of the instance's master key (SRS ADR-08, threat model M1 S-01). */
+export type VaultState = 
+/**  The key is loaded; secrets can be opened. */
+"unlocked" | 
+/**  Password mode: waiting for `vault.unlock`. */
+"locked" | 
+/**  No OS vault on this desktop and no password yet: `vault.set_password` creates the key. */
+"needs_password" | 
+/**  The OS vault did not answer (locked keyring, service down). Retry; never a new key. */
+"keyring_unavailable" | 
+/**  Secrets exist but their key is gone. Nothing is deleted; keys are pasted again. */
+"key_lost";
+
+export type VaultStatus = {
+	state: VaultState,
+	/**  `os_keyring`, `password`, `file` or `env`. */
+	source: string,
+};
+
 /**
  *  Who serves the model (SRS §5 `providers.vendor`). M1 has the API and local families;
  *  the CLI vendors (`claude_code`, `codex`...) arrive in M3.
@@ -465,6 +501,9 @@ export function commands(t: Transport) {
     threadDelete: (params: ThreadRef) => t.call<Empty>("thread.delete", "thread_delete", params),
     taskCancel: (params: TaskRef) => t.call<Empty>("task.cancel", "task_cancel", params),
     usageSummary: (params: UsageSummaryParams) => t.call<UsageSummary>("usage.summary", "usage_summary", params),
+    vaultStatus: (params: Empty) => t.call<VaultStatus>("vault.status", "vault_status", params),
+    vaultUnlock: (params: VaultPasswordParams) => t.call<VaultStatus>("vault.unlock", "vault_unlock", params),
+    vaultSetPassword: (params: VaultPasswordParams) => t.call<VaultStatus>("vault.set_password", "vault_set_password", params),
     appSubscribe: (params: SubscribeParams, onEvent: (event: CoreEvent) => void) => t.stream<Subscription>("app.subscribe", "app_subscribe", params, onEvent),
   };
 }

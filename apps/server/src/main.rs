@@ -4,6 +4,7 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::{
     Router,
@@ -87,7 +88,10 @@ where
 {
     let (tx, mut rx) = mpsc::channel::<String>(MAX_IN_FLIGHT);
     let (ev_tx, mut ev_rx) = mpsc::channel::<String>(EVENT_QUEUE);
-    let sink = EventSink::new(move |e| notify(&ev_tx, &e));
+    // One key per connection: a second `app.subscribe` on it replaces the first.
+    static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
+    let key = format!("ws:{}", NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed));
+    let sink = EventSink::new(key, move |e| notify(&ev_tx, &e));
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
@@ -487,6 +491,30 @@ mod tests {
             seqs.push(v["params"]["seq"].as_u64().unwrap());
         }
         assert!(seqs.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[tokio::test]
+    async fn sink_key_is_stable_per_connection_and_unique_across_connections() {
+        let addr = server_with(|text, events: EventSink| async move {
+            let id = id_of(&serde_json::from_str(&text).unwrap());
+            json!({"jsonrpc": "2.0", "id": id, "result": events.key()})
+        })
+        .await;
+        let mut keys = Vec::new();
+        for _ in 0..2 {
+            let mut ws = connect(addr, None).await.unwrap();
+            for id in 1..=2 {
+                let req = json!({"jsonrpc": "2.0", "id": id, "method": "x"});
+                ws.send(WsMessage::text(req.to_string())).await.unwrap();
+                let r: Value =
+                    serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                keys.push(r["result"].as_str().unwrap().to_owned());
+            }
+        }
+        assert!(keys[0].starts_with("ws:"));
+        assert_eq!(keys[0], keys[1], "same connection, same key");
+        assert_ne!(keys[0], keys[2], "new connection, new key");
     }
 
     #[tokio::test]

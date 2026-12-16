@@ -61,12 +61,13 @@ pub async fn app_subscribe(
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct OpenExternalParams {
-    /// `https:` (or `http:`) only; anything else is refused with `invalid_params`.
+    /// `https:` or `http:` only, without userinfo; anything else gets `invalid_params`.
     pub url: String,
 }
 
 /// `app.open_external`: opens a link in the system browser after a native
-/// confirmation showing the host; the webview itself never navigates away.
+/// confirmation showing the host in punycode (no look-alike Unicode); the webview
+/// itself never navigates away.
 pub async fn app_open_external(
     _ctx: &CallContext,
     _params: OpenExternalParams,

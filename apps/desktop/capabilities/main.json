@@ -22,6 +22,9 @@
     "allow-thread-delete",
     "allow-task-cancel",
     "allow-usage-summary",
+    "allow-vault-status",
+    "allow-vault-unlock",
+    "allow-vault-set-password",
     "allow-app-subscribe"
   ]
 }

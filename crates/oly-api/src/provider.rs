@@ -37,6 +37,10 @@ pub struct ProviderRef {
 /// never sent back.
 #[derive(Clone, Serialize, Deserialize, Type)]
 pub struct AddApiKeyParams {
+    /// Paste the key again for this provider (`key_lost`, rotation): it keeps its
+    /// id and origin (`vendor` must match; `base_url` and `label` are ignored),
+    /// because a key only opens for the origin it was saved with (decision D-2).
+    pub provider_id: Option<String>,
     /// `anthropic`, `openai`, `gemini`, `openrouter` or `openai_compat`.
     pub vendor: Vendor,
     pub label: String,
@@ -48,6 +52,7 @@ pub struct AddApiKeyParams {
 impl std::fmt::Debug for AddApiKeyParams {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AddApiKeyParams")
+            .field("provider_id", &self.provider_id)
             .field("vendor", &self.vendor)
             .field("label", &self.label)
             .field("base_url", &self.base_url)
