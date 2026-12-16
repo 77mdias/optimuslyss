@@ -75,8 +75,9 @@ pub enum FinishReason {
     Other(String),
 }
 
-/// Typed provider failure. `Display` shows only the kind and status, never `detail`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Typed provider failure. `Debug` and `Display` show only the kind and status,
+/// never `detail`, so `tracing::error!(?err)` cannot leak it before the redactor.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ProviderError {
     pub kind: ProviderErrorKind,
     /// HTTP status, when there was a response.
@@ -130,6 +131,16 @@ impl ProviderErrorKind {
     }
 }
 
+impl std::fmt::Debug for ProviderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderError")
+            .field("kind", &self.kind)
+            .field("status", &self.status)
+            .field("retry_after_ms", &self.retry_after_ms)
+            .finish_non_exhaustive()
+    }
+}
+
 impl std::fmt::Display for ProviderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.status {
@@ -140,3 +151,19 @@ impl std::fmt::Display for ProviderError {
 }
 
 impl std::error::Error for ProviderError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_and_display_never_show_detail() {
+        let e = ProviderError {
+            kind: ProviderErrorKind::Auth,
+            status: Some(401),
+            detail: "Incorrect API key provided: sk-canary".into(),
+            retry_after_ms: None,
+        };
+        assert!(!format!("{e:?} {e}").contains("canary"));
+    }
+}
