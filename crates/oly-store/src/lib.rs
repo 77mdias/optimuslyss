@@ -1,22 +1,24 @@
 //! SQLite: single writer, readers, migrations, repositories
 
 use std::path::Path;
-use std::sync::Once;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use rusqlite::Connection;
 
-pub use rusqlite;
+/// How long a connection waits for a lock before failing with `SQLITE_BUSY`.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Registers `sqlite-vec` as an auto extension, so every connection opened
 /// afterwards in this process has `vec0` and the `vec_*` functions.
-pub fn register_sqlite_vec() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
+pub fn register_sqlite_vec() -> rusqlite::Result<()> {
+    static RC: OnceLock<std::ffi::c_int> = OnceLock::new();
+    let rc = *RC.get_or_init(|| {
         // The extension is statically linked; this is the documented way to load it with rusqlite.
         #[allow(unsafe_code)]
         // SAFETY: `sqlite3_vec_init` has the SQLite extension entry point ABI;
         // the crate declares it without arguments, hence the transmute.
-        let rc = unsafe {
+        unsafe {
             rusqlite::ffi::sqlite3_auto_extension(Some(std::mem::transmute::<
                 *const (),
                 unsafe extern "C" fn(
@@ -27,19 +29,23 @@ pub fn register_sqlite_vec() {
             >(
                 sqlite_vec::sqlite3_vec_init as *const ()
             )))
-        };
-        assert_eq!(
-            rc,
-            rusqlite::ffi::SQLITE_OK,
-            "sqlite3_auto_extension failed"
-        );
+        }
     });
+    if rc == rusqlite::ffi::SQLITE_OK {
+        Ok(())
+    } else {
+        Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rc),
+            Some("sqlite3_auto_extension(sqlite-vec) failed".into()),
+        ))
+    }
 }
 
 /// Opens (or creates) a database file in WAL mode with `sqlite-vec` loaded.
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
-    register_sqlite_vec();
+    register_sqlite_vec()?;
     let conn = Connection::open(path)?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
@@ -64,6 +70,10 @@ mod tests {
             .query_row("PRAGMA journal_mode", [], |r| r.get(0))
             .unwrap();
         assert_eq!(mode, "wal");
+        let busy_ms: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(busy_ms, 5000);
 
         conn.execute_batch(
             "CREATE VIRTUAL TABLE docs_fts USING fts5(text, tokenize='unicode61 remove_diacritics 2');
