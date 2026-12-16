@@ -5,6 +5,22 @@
 //! do (SRS §8.1, type rule against the "model proxy"). Timeouts, retries and the
 //! reasoning mapping are specified in `docs/arquitetura/m1-plano.md`.
 
+mod anthropic;
+mod base_url;
+mod gemini;
+mod http;
+mod local;
+mod openai;
+mod provider;
+mod sse;
+
+pub use base_url::{BaseUrl, BaseUrlError};
+pub use http::Limits;
+pub use local::{LocalServer, SocketOwner, detect_local, probe_local};
+pub use provider::{
+    DEFAULT_MAX_OUTPUT_TOKENS, HttpProvider, ProviderConfig, ReasoningWire, default_base_url,
+};
+
 use futures_core::future::BoxFuture;
 use futures_core::stream::BoxStream;
 use oly_domain::{ReasoningEffort, TokenUsage};
