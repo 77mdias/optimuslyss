@@ -10,3 +10,16 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+minisign-verify = "0.3.2"
+oly-domain = { version = "0.0.0", path = "../oly-domain" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json.workspace = true
+
+[build-dependencies]
+minisign = "0.11.0"
+serde_json.workspace = true
+
+[dev-dependencies]
+minisign = "0.11.0"
