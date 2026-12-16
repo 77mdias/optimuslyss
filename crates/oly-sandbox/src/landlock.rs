@@ -48,7 +48,10 @@ pub struct TcpAllow {
 #[derive(Debug)]
 pub enum Error {
     /// The kernel gives a lower level than the caller requires.
-    BelowMinimum { got: Level, required: Level },
+    BelowMinimum {
+        got: Level,
+        required: Level,
+    },
     Ruleset(landlock::RulesetError),
 }
 
@@ -56,7 +59,10 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::BelowMinimum { got, required } => {
-                write!(f, "landlock level {got:?} is below the required {required:?}")
+                write!(
+                    f,
+                    "landlock level {got:?} is below the required {required:?}"
+                )
             }
             Error::Ruleset(e) => write!(f, "landlock ruleset: {e}"),
         }
@@ -115,12 +121,19 @@ pub fn apply(cmd: &mut Command, policy: &Policy, min_level: Level) -> Result<Lev
     let level = level();
     let required = min_level.max(Level::Partial);
     if level < required {
-        return Err(Error::BelowMinimum { got: level, required });
+        return Err(Error::BelowMinimum {
+            got: level,
+            required,
+        });
     }
     let mut ruleset = Some(build(policy)?);
 
     cmd.env_clear();
-    for name in BASE_ENV.iter().copied().chain(policy.env.iter().map(String::as_str)) {
+    for name in BASE_ENV
+        .iter()
+        .copied()
+        .chain(policy.env.iter().map(String::as_str))
+    {
         if let Some(value) = std::env::var_os(name) {
             cmd.env(name, value);
         }

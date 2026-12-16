@@ -18,4 +18,6 @@ pub enum Level {
 
 /// Variables every sandboxed child keeps; everything else is dropped (ADR-07,
 /// SRS §8.3 rule 1c). Callers add the few a CLI needs.
-pub const BASE_ENV: &[&str] = &["PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM", "TZ"];
+pub const BASE_ENV: &[&str] = &[
+    "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM", "TZ",
+];

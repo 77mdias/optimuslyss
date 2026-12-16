@@ -117,7 +117,8 @@ pub fn parse_line(line: &str) -> Result<Vec<AgentEvent>> {
                         .unwrap_or_else(|| err.to_string()),
                 }));
             }
-            let mut reason = StopReason::from_raw(&required(turn, "/status", &kind, "turn.status")?);
+            let mut reason =
+                StopReason::from_raw(&required(turn, "/status", &kind, "turn.status")?);
             if turn.get("error").is_some_and(|e| !e.is_null()) {
                 reason.kind = StopKind::Error;
             }

@@ -15,7 +15,11 @@ pub const HANDLED: &[&str] = &[
     "result",
 ];
 /// Kinds deliberately ignored: progress and retries only.
-pub const IGNORED: &[&str] = &["system/status", "system/api_retry", "system/session_state_changed"];
+pub const IGNORED: &[&str] = &[
+    "system/status",
+    "system/api_retry",
+    "system/session_state_changed",
+];
 
 pub fn kind(v: &Value) -> String {
     let t = str_at(v, "/type").unwrap_or_default();

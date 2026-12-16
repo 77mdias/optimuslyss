@@ -14,7 +14,9 @@ fn collect(v: &Value, path: &str, acc: &mut BTreeMap<String, String>) {
         Value::Object(m) => m
             .iter()
             .for_each(|(k, x)| collect(x, &format!("{path}/{k}"), acc)),
-        Value::Array(a) => a.iter().for_each(|x| collect(x, &format!("{path}/[]"), acc)),
+        Value::Array(a) => a
+            .iter()
+            .for_each(|x| collect(x, &format!("{path}/[]"), acc)),
         Value::String(s) => acc.entry(path.to_owned()).or_default().push_str(s),
         _ => {}
     }

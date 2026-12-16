@@ -18,21 +18,40 @@ use serde_json::Value;
 #[non_exhaustive]
 pub enum AgentEvent {
     /// Id to resume the conversation later (Claude session, Codex thread, ACP session).
-    SessionStarted { session_id: String },
+    SessionStarted {
+        session_id: String,
+    },
     TextDelta(String),
     /// A complete assistant text block (also sent after its deltas).
     Text(String),
     ReasoningDelta(String),
-    ToolCall { id: String, name: String, input: Value },
-    ToolResult { id: String, output: String, is_error: bool },
+    ToolCall {
+        id: String,
+        name: String,
+        input: Value,
+    },
+    ToolResult {
+        id: String,
+        output: String,
+        is_error: bool,
+    },
     /// The CLI asks the host to approve a tool call; the JSON-RPC id must be answered.
-    PermissionRequest { request_id: Value, tool: String },
+    PermissionRequest {
+        request_id: Value,
+        tool: String,
+    },
     Usage(Usage),
     /// Context window occupancy (ACP `usage_update`).
-    ContextWindow { used: u64, size: u64 },
+    ContextWindow {
+        used: u64,
+        size: u64,
+    },
     /// Subscription quota as reported by the CLI itself (D5).
     Quota(Quota),
-    TurnEnd { reason: StopReason, cost_usd: Option<f64> },
+    TurnEnd {
+        reason: StopReason,
+        cost_usd: Option<f64>,
+    },
     /// An error the CLI reported (API failure, JSON-RPC error, failed turn).
     Error(CliError),
 }
@@ -102,7 +121,10 @@ pub struct Quota {
 pub enum ParseError {
     Json(serde_json::Error),
     /// A field the contract requires is absent (the CLI changed its format).
-    Missing { kind: String, field: &'static str },
+    Missing {
+        kind: String,
+        field: &'static str,
+    },
 }
 
 impl std::fmt::Display for ParseError {

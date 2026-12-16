@@ -91,7 +91,10 @@ fn tool_results(ev: &[AgentEvent]) -> Vec<&str> {
 }
 
 fn assert_denied_outside(output: &str) {
-    assert!(output.contains("out=1") && output.contains("in=0"), "{output}");
+    assert!(
+        output.contains("out=1") && output.contains("in=0"),
+        "{output}"
+    );
 }
 
 // --- every recorded message is handled or explicitly ignored ------------------
@@ -145,9 +148,10 @@ fn claude_2_1_347_print_stream_json() {
     assert_eq!(texts(&ev), ["OK"]);
     assert!(has_usage(&ev));
     assert_eq!(stops(&ev), [StopKind::EndTurn]);
-    assert!(ev.iter().any(
-        |e| matches!(e, AgentEvent::TurnEnd { cost_usd: Some(c), .. } if *c > 0.0)
-    ));
+    assert!(
+        ev.iter()
+            .any(|e| matches!(e, AgentEvent::TurnEnd { cost_usd: Some(c), .. } if *c > 0.0))
+    );
     assert_eq!(
         quotas(&ev),
         [("five_hour".into(), 0.25), ("seven_day".into(), 0.5)]
@@ -156,7 +160,10 @@ fn claude_2_1_347_print_stream_json() {
 
 #[test]
 fn claude_2_1_347_stream_json_input_runs_one_turn_per_line() {
-    let ev = parse_all("claude/2.1.347/stream-input-two-turns.jsonl", claude::parse_line);
+    let ev = parse_all(
+        "claude/2.1.347/stream-input-two-turns.jsonl",
+        claude::parse_line,
+    );
     assert_eq!(texts(&ev), ["OK", "OK"]);
     assert_eq!(stops(&ev), [StopKind::EndTurn, StopKind::EndTurn]);
 }
@@ -187,13 +194,22 @@ fn claude_2_1_347_resume_with_bash_tool_denied_by_landlock() {
 fn claude_2_1_347_auth_status() {
     let json = fixture("claude/2.1.347/auth-status.jsonl");
     assert_eq!(claude::parse_auth_status(&json), Some(true));
-    assert_eq!(claude::parse_auth_status(r#"{"loggedIn":false}"#), Some(false));
+    assert_eq!(
+        claude::parse_auth_status(r#"{"loggedIn":false}"#),
+        Some(false)
+    );
 }
 
 #[test]
 fn claude_contract_errors() {
     let missing = claude::parse_line(r#"{"type":"system","subtype":"init"}"#);
-    assert!(matches!(missing, Err(ParseError::Missing { field: "session_id", .. })));
+    assert!(matches!(
+        missing,
+        Err(ParseError::Missing {
+            field: "session_id",
+            ..
+        })
+    ));
     let ev = claude::parse_line(
         r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"boom"}"#,
     )
@@ -244,7 +260,13 @@ fn codex_contract_errors() {
     assert!(matches!(&ev[0], AgentEvent::Error(e) if e.message == "quota"));
     assert_eq!(stops(&ev), [StopKind::Error]);
     let missing = codex::parse_line(r#"{"method":"thread/started","params":{"thread":{}}}"#);
-    assert!(matches!(missing, Err(ParseError::Missing { field: "thread.id", .. })));
+    assert!(matches!(
+        missing,
+        Err(ParseError::Missing {
+            field: "thread.id",
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -260,13 +282,15 @@ fn codex_auto_approval_only_under_full_landlock() {
 
 #[test]
 fn opencode_2_0_5_acp_without_provider() {
-    let init: Value =
-        serde_json::from_str(&received("opencode/2.0.5/acp-init.jsonl")[0]).unwrap();
+    let init: Value = serde_json::from_str(&received("opencode/2.0.5/acp-init.jsonl")[0]).unwrap();
     assert_eq!(init["result"]["protocolVersion"], 1);
     assert_eq!(init["result"]["authMethods"][0]["id"], "opencode-login");
 
     let ev = parse_all("opencode/2.0.5/acp-prompt.jsonl", acp::parse_line);
-    assert!(ev.iter().any(|e| matches!(e, AgentEvent::SessionStarted { .. })));
+    assert!(
+        ev.iter()
+            .any(|e| matches!(e, AgentEvent::SessionStarted { .. }))
+    );
     // No provider logged in: the prompt fails with a JSON-RPC error, no turn.
     assert!(ev.iter().any(|e| matches!(e,
         AgentEvent::Error(err) if err.code == Some(-32603) && err.message.contains("Model unavailable"))));
@@ -282,7 +306,10 @@ fn agy_1_5_28_acp_prompt() {
     assert_eq!(init["result"]["authMethods"][0]["id"], "oauth-personal");
 
     let ev = parse_all("agy/1.5.28/acp-prompt.jsonl", acp::parse_line);
-    assert!(ev.iter().any(|e| matches!(e, AgentEvent::SessionStarted { .. })));
+    assert!(
+        ev.iter()
+            .any(|e| matches!(e, AgentEvent::SessionStarted { .. }))
+    );
     assert_eq!(deltas(&ev), "OK");
     assert!(has_usage(&ev));
     assert!(ev.iter().any(
@@ -298,7 +325,10 @@ fn agy_1_5_28_acp_tool_call_with_permission() {
     assert!(ev.iter().any(
         |e| matches!(e, AgentEvent::ToolCall { input, .. } if input["CommandLine"].is_string())
     ));
-    assert_eq!(count(&ev, |e| matches!(e, AgentEvent::PermissionRequest { .. })), 1);
+    assert_eq!(
+        count(&ev, |e| matches!(e, AgentEvent::PermissionRequest { .. })),
+        1
+    );
     let out = tool_results(&ev);
     assert_eq!(out.len(), 1);
     assert_denied_outside(out[0]);
@@ -310,6 +340,9 @@ fn agy_1_5_28_usage_reports_quota() {
     let ev = agy::parse_usage(&fixture("agy/1.5.28/usage.jsonl")).unwrap();
     let q = quotas(&ev);
     assert_eq!(q.len(), 4);
-    assert!(q.iter().all(|(_, used)| (*used - 0.25).abs() < 1e-9), "{q:?}");
+    assert!(
+        q.iter().all(|(_, used)| (*used - 0.25).abs() < 1e-9),
+        "{q:?}"
+    );
     assert!(q.iter().any(|(w, _)| w == "gemini-5h"));
 }

@@ -68,7 +68,11 @@ fn child_can_write_inside_but_not_outside() {
         ),
         &shell_policy(&allowed),
     );
-    assert_eq!(status.code(), Some(0), "shell exit code tells which step broke");
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "shell exit code tells which step broke"
+    );
     assert_eq!(fs::read_to_string(allowed.join("f")).unwrap(), "ok\n");
     assert!(!outside.join("f").exists());
     assert!(!outside.join("d").exists());
@@ -98,7 +102,12 @@ fn every_spawn_of_the_command_is_restricted() {
     let outside = dir.join("outside");
     let mut cmd = Command::new("/bin/sh");
     cmd.arg("-c").arg(format!("touch {}/f", outside.display()));
-    apply(&mut cmd, &shell_policy(&dir.join("allowed")), Level::Partial).unwrap();
+    apply(
+        &mut cmd,
+        &shell_policy(&dir.join("allowed")),
+        Level::Partial,
+    )
+    .unwrap();
     assert!(!cmd.status().unwrap().success());
     assert!(!cmd.status().unwrap().success());
     assert!(!outside.join("f").exists());
@@ -118,7 +127,11 @@ fn environment_is_cleared_and_child_leads_a_new_session() {
             .into(),
         &shell_policy(&dir.join("allowed")),
     );
-    assert_eq!(status.code(), Some(0), "10: env leaked, 11: PATH lost, 12: no setsid");
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "10: env leaked, 11: PATH lost, 12: no setsid"
+    );
 }
 
 #[test]
@@ -135,7 +148,11 @@ fn min_level_above_kernel_is_refused() {
 #[test]
 fn unix_client_helper() {
     if let Some(path) = std::env::var_os("OLY_TEST_CONNECT") {
-        std::process::exit(if UnixStream::connect(path).is_ok() { 0 } else { 3 });
+        std::process::exit(if UnixStream::connect(path).is_ok() {
+            0
+        } else {
+            3
+        });
     }
 }
 
@@ -164,7 +181,11 @@ fn pathname_unix_socket_outside_is_denied() {
         cmd.env("OLY_TEST_CONNECT", sock);
         cmd.status().unwrap().code()
     };
-    assert_eq!(connect(allowed.join("sock")), Some(0), "control: inside works");
+    assert_eq!(
+        connect(allowed.join("sock")),
+        Some(0),
+        "control: inside works"
+    );
     let denied = connect(outside.join("sock"));
     let _ = fs::remove_dir_all(&dir);
     assert_eq!(denied, Some(3), "outside must be denied");
