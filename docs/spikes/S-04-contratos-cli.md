@@ -16,7 +16,7 @@ Critério (SRS §15): testes de contrato gravados por versão.
 
 ## Resposta curta
 
-Os quatro têm um canal estável por stdio, com uma mensagem JSON por linha. O formato de evento interno do ADR-09 (`AgentEvent`) cobre os quatro sem perda relevante.
+Os quatro têm um canal estável por stdio, com uma mensagem JSON por linha. O formato de evento interno do ADR-09 (`AgentEvent`) cobre texto, raciocínio, ferramentas, aprovação, tokens, janela de contexto (`usage_update` do ACP), cota (Claude e Codex no fluxo; `agy` pelo comando `agy usage`), fim de turno normalizado (`StopReason`, com o texto original) e erros do CLI. Ficam fora: as novas tentativas do Claude (`system/api_retry`), o custo por modelo (`modelUsage`), o título de sessão do ACP e a lista de comandos. Elas aparecem nas listas `IGNORED` de cada parser.
 
 **D5 e D6 melhoram:**
 
@@ -28,10 +28,14 @@ Os quatro têm um canal estável por stdio, com uma mensagem JSON por linha. O f
 
 Entregues:
 
-- `oly-providers::cli`, com os parsers `claude`, `codex` e `acp`;
-- 11 fixtures sanitizadas em `crates/oly-providers/tests/fixtures/<cli>/<versão>/`;
-- 9 testes de contrato (`tests/cli_contracts.rs`) que só leem as fixtures;
-- o script de gravação `tests/fixtures/capture.py`.
+- `oly-agents::cli` (ADR-09: adaptador de CLI é só `AgentRuntime`), com os parsers `claude`, `codex`, `acp` e `agy`:
+  - entrada uniforme: uma linha em, `Result<Vec<AgentEvent>, ParseError>` fora;
+  - campo obrigatório ausente vira erro tipado;
+  - cada parser lista os tipos de mensagem que trata (`HANDLED`) e os que ignora de propósito (`IGNORED`);
+- 11 fixtures sanitizadas em `crates/oly-agents/tests/fixtures/<cli>/<versão>/`. Plano, cota e expiração de login foram trocados por valores sintéticos;
+- 13 testes de contrato (`tests/cli_contracts.rs`), que só leem as fixtures. Eles conferem os valores de cota pelos parsers e falham se aparecer um tipo de mensagem que não está em nenhuma das duas listas;
+- o teste `tests/fixture_privacy.rs`: falha se aparecer o usuário, a `$HOME` ou o hostname da máquina, ou um UUID não sintético, inclusive nas strings concatenadas por campo (os deltas picam o texto);
+- o script de gravação `tests/fixtures/capture.py`, com os passos versionados em `tests/fixtures/steps/`.
 
 Todas as gravações rodaram dentro do Landlock do S-03.
 
@@ -63,6 +67,7 @@ Todas as gravações rodaram dentro do Landlock do S-03.
   - notificações que só ecoam a configuração do usuário (MCP, hooks, marketplaces) descartadas;
   - lista de comandos do ACP cortada em 5.
   Depois, revisão à mão.
+- **Incidente:** a primeira versão do PR publicou, nos deltas `item/agentMessage/delta` do Codex, um caminho real da máquina, picado em tokens. A sanitização trabalhava string por string e não o pegou. As fixtures foram corrigidas e o histórico do branch foi reescrito. Desde então existe o teste `fixture_privacy`, e o README pede uma conta Unix descartável para gravar.
 - CI: os testes não chamam CLI nenhum.
 
 ## Contratos
@@ -184,10 +189,10 @@ Todas as gravações rodaram dentro do Landlock do S-03.
 |---|---|---|
 | Claude Code | **seguir** | stream-json completo, com cota e login por comando. Fixar `--setting-sources` (ver S-03, risco 1) |
 | Codex | **seguir** | o app-server cobre turno, aprovação, cota e login, e gera o próprio esquema. Risco: subcomando "experimental" |
-| OpenCode | **seguir** (ACP) | `initialize` e `session/new` estáveis. Falta gravar um turno com provedor logado |
+| OpenCode | **seguir, condicionado a gravar um turno com provedor logado** | `initialize` e `session/new` estáveis; turno, uso, ferramenta e permissão do OpenCode ainda sem fixture |
 | Antigravity | **seguir** (ACP) | ACP completo, com uso por turno e cota por comando. Uso via ACP permitido de forma expressa (parecer 2.5) |
 
-O parser mínimo fica em `oly-providers::cli` porque foi pedido assim. Pelo ADR-09, os adaptadores de CLI implementam só `AgentRuntime`. Quando forem construídos, `cli` deve ir para `oly-agents`, longe dos clientes HTTP (`ModelProvider`).
+Os parsers ficam em `oly-agents::cli`, longe dos clientes HTTP (`ModelProvider`, em `oly-providers`), como pede o ADR-09. `codex::thread_start_params(cwd, level)` liga a aprovação automática do Codex só com Landlock `Full` (ver S-03).
 
 ## Riscos e pendências
 
@@ -197,4 +202,4 @@ O parser mínimo fica em `oly-providers::cli` porque foi pedido assim. Pelo ADR-
 4. **Configuração do usuário entra nos eventos.** Codex e `agy` anunciam os servidores MCP, hooks, skills e plugins do usuário (no `agy`, centenas de comandos). Não registrar essas listas na auditoria nem na telemetria.
 5. **`stream-json` sem `--verbose` não foi testado.** Manter `--verbose` no adaptador.
 6. **Retentativas do Claude** (`system/api_retry`, até 10) ainda não entram no `AgentEvent`. Avaliar um evento "aguardando" para a interface.
-7. **Fixtures valem por versão.** A cada versão nova do CLI, gravar de novo com `capture.py` (3 a 5 prompts curtos), revisar à mão e manter as antigas enquanto a versão estiver no catálogo.
+7. **Fixtures valem por versão.** A cada versão nova do CLI, gravar de novo com `capture.py` numa conta Unix descartável (3 a 5 prompts curtos), rodar `fixture_privacy`, revisar à mão e manter as antigas enquanto a versão estiver no catálogo.
