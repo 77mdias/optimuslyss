@@ -245,7 +245,7 @@ optimuslyss/
 └─ docs/
 ```
 
-Regra de dependência: `oly-domain` ← todos; `oly-policy` não depende de provedores; hospedeiros só dependem de `oly-core` e `oly-api`.
+Regra de dependência: hospedeiros → `oly-api` → `oly-core` → `oly-domain`; `oly-domain` ← todos; `oly-policy` não depende de provedores; hospedeiros só dependem de `oly-core` e `oly-api`. **O núcleo nunca depende de `oly-api`:** os tipos que ele publica para a interface (erro `ApiError`, eventos `CoreEvent` e o `EventSink`) moram em `oly-domain`, com `specta`, e o `oly-api` só os reexporta. A aresta `oly-api → oly-core` existe desde o M1, então o contrário é erro de ciclo do Cargo (decidido em 2026-12-16, revisão do PR #22).
 
 ---
 

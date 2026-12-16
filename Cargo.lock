@@ -2147,6 +2147,8 @@ dependencies = [
 name = "oly-api"
 version = "0.0.0"
 dependencies = [
+ "oly-core",
+ "oly-domain",
  "serde",
  "serde_json",
  "specta",
@@ -2166,6 +2168,9 @@ version = "0.0.0"
 [[package]]
 name = "oly-core"
 version = "0.0.0"
+dependencies = [
+ "oly-domain",
+]
 
 [[package]]
 name = "oly-desktop"
@@ -2180,6 +2185,10 @@ dependencies = [
 [[package]]
 name = "oly-domain"
 version = "0.0.0"
+dependencies = [
+ "serde",
+ "specta",
+]
 
 [[package]]
 name = "oly-library"
@@ -2192,6 +2201,10 @@ version = "0.0.0"
 [[package]]
 name = "oly-providers"
 version = "0.0.0"
+dependencies = [
+ "futures-core",
+ "oly-domain",
+]
 
 [[package]]
 name = "oly-sandbox"

@@ -2,6 +2,29 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main",
   "description": "Main window only. Each catalog command is granted by name (SRS 7.2, RNF-SEG-02).",
-  "windows": ["main"],
-  "permissions": ["allow-app-hello"]
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "allow-app-hello",
+    "allow-app-open-external",
+    "allow-catalog-status",
+    "allow-provider-list",
+    "allow-provider-add-api-key",
+    "allow-provider-detect-local",
+    "allow-provider-test",
+    "allow-provider-remove",
+    "allow-model-list",
+    "allow-chat-send",
+    "allow-chat-history",
+    "allow-thread-list",
+    "allow-thread-rename",
+    "allow-thread-delete",
+    "allow-task-cancel",
+    "allow-usage-summary",
+    "allow-vault-status",
+    "allow-vault-unlock",
+    "allow-vault-set-password",
+    "allow-app-subscribe"
+  ]
 }

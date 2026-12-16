@@ -1,5 +1,5 @@
-import { invoke, isTauri } from "@tauri-apps/api/core";
-import { commands, type ApiError, type Transport } from "./bindings";
+import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
+import { commands, type ApiError, type CoreEvent, type Transport } from "./bindings";
 
 function transportError(code: string): ApiError {
   return { code, message_key: `error.${code}`, params: {}, retryable: true };
@@ -10,6 +10,13 @@ export class TauriTransport implements Transport {
   call<T>(_method: string, command: string, params: unknown): Promise<T> {
     return invoke<T>(command, { params });
   }
+
+  /** Stream commands take a `Channel`; the core keeps it until the webview drops it. */
+  stream<T>(_method: string, command: string, params: unknown, onEvent: (event: CoreEvent) => void): Promise<T> {
+    const onEventChannel = new Channel<CoreEvent>();
+    onEventChannel.onmessage = onEvent;
+    return invoke<T>(command, { params, onEvent: onEventChannel });
+  }
 }
 
 type Pending = {
@@ -17,7 +24,7 @@ type Pending = {
   reject: (e: ApiError) => void;
   timer: ReturnType<typeof setTimeout>;
 };
-type RpcReply = { id: number; result?: unknown; error?: { data?: ApiError } };
+type RpcReply = { id: number; method?: string; params?: unknown; result?: unknown; error?: { data?: ApiError } };
 
 export type WsOptions = {
   /** Opens the socket; tests pass a fake. */
@@ -31,6 +38,7 @@ export class WsTransport implements Transport {
   readonly #ws: WebSocket;
   readonly #open: Promise<void>;
   readonly #pending = new Map<number, Pending>();
+  readonly #listeners = new Set<(event: CoreEvent) => void>();
   readonly #timeoutMs: number;
   #closed = false;
   #nextId = 1;
@@ -50,6 +58,10 @@ export class WsTransport implements Transport {
         reply = JSON.parse(e.data) as RpcReply;
       } catch {
         return; // no id to match; the call times out
+      }
+      if (reply.method === "event") {
+        for (const listener of this.#listeners) listener(reply.params as CoreEvent);
+        return;
       }
       const p = this.#take(reply.id);
       if (!p) return;
@@ -80,6 +92,20 @@ export class WsTransport implements Transport {
       this.#pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
       this.#ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
     });
+  }
+
+  /**
+   * Events come as `method: "event"` notifications on the same socket, until it closes.
+   * One subscription per connection: every listener gets every event of the socket.
+   */
+  async stream<T>(method: string, command: string, params: unknown, onEvent: (event: CoreEvent) => void): Promise<T> {
+    this.#listeners.add(onEvent);
+    try {
+      return await this.call<T>(method, command, params);
+    } catch (e) {
+      this.#listeners.delete(onEvent);
+      throw e;
+    }
   }
 }
 

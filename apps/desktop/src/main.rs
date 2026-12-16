@@ -60,19 +60,53 @@ mod tests {
     }
 
     #[test]
-    fn other_windows_are_denied() {
-        // The capability only covers `main`.
-        assert!(invoke(&window("other"), "app_hello", hello()).is_err());
+    fn stream_commands_take_a_channel() {
+        let w = window("main");
+        let params = json!({"topics": ["task.stream"]});
+        // With the channel the call reaches the (stub) command...
+        let err = invoke(
+            &w,
+            "app_subscribe",
+            json!({"params": params, "onEvent": "__CHANNEL__:1"}),
+        )
+        .unwrap_err();
+        assert_eq!(err["code"], "not_implemented");
+        // ...without it Tauri refuses the arguments before the command runs.
+        let err = invoke(&w, "app_subscribe", json!({"params": params})).unwrap_err();
+        assert!(err.as_str().is_some_and(|e| e.contains("onEvent")), "{err}");
     }
 
     #[test]
-    fn capability_grants_every_catalog_command() {
-        let cap: Value = serde_json::from_str(include_str!("../capabilities/main.json")).unwrap();
-        let perms = cap["permissions"].as_array().unwrap();
+    fn other_windows_are_denied() {
+        // The capability only covers `main`; the ACL refuses before the arguments are read.
+        let w = window("other");
         for c in oly_api::COMMANDS {
-            let p = format!("allow-{}", c.tauri.replace('_', "-"));
-            assert!(perms.contains(&Value::from(p.clone())), "missing {p}");
+            let err = invoke(&w, c.tauri, hello()).unwrap_err();
+            assert!(
+                err.as_str().is_some_and(|e| e.contains("not allowed")),
+                "{}: {err}",
+                c.tauri
+            );
         }
+    }
+
+    #[test]
+    fn capability_grants_exactly_the_catalog_commands() {
+        // Equality, not inclusion: nothing beyond the catalog (threat model M1, S-18).
+        let cap: Value = serde_json::from_str(include_str!("../capabilities/main.json")).unwrap();
+        let mut perms: Vec<&str> = cap["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p.as_str().unwrap())
+            .collect();
+        let mut want: Vec<String> = oly_api::COMMANDS
+            .iter()
+            .map(|c| format!("allow-{}", c.tauri.replace('_', "-")))
+            .collect();
+        perms.sort_unstable();
+        want.sort_unstable();
+        assert_eq!(perms, want);
     }
 
     /// `cargo test -p oly-desktop --release -- --ignored --nocapture ipc_latency`
