@@ -50,6 +50,25 @@ describe("first opening", () => {
   });
 });
 
+describe("first opening, unconfirmed local server", () => {
+  it("shows a detected server as found, with the confirmation, then opens a chat with it", async () => {
+    const { user } = renderApp({ scenario: "local_detected" });
+    await ready();
+    expect(await screen.findByText("Encontramos o Ollama em 127.0.0.1:11434, mas não deu para confirmar que ele é seu. Confirme para usar.")).toBeTruthy();
+    expect(screen.queryByText(/Nenhum servidor local encontrado/)).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Confirmar e usar" }));
+    expect(await screen.findByText(/Encontramos o Ollama neste computador com 3 modelos/)).toBeTruthy();
+  });
+
+  it("confirming a server without models says how to pull one", async () => {
+    const { user } = renderApp({ scenario: "local_detected", ollamaModels: [] });
+    await ready();
+    await user.click(await screen.findByRole("button", { name: "Confirmar e usar" }));
+    expect(await screen.findByText(/ollama pull/)).toBeTruthy();
+    expect(screen.queryByText(/não está respondendo/)).toBeNull();
+  });
+});
+
 describe("first opening, configured", () => {
   it("C: providers but no chats shows the empty list and a new chat", async () => {
     renderApp({ seedThreads: false });
@@ -219,6 +238,41 @@ describe("conversation", () => {
     await waitFor(() => expect(mock.calls.filter((c) => c.method === "chat.send")).toHaveLength(1));
     await new Promise((r) => setTimeout(r, 200));
     expect(mock.calls.filter((c) => c.method === "chat.send")).toHaveLength(1);
+  });
+
+  it("a known key typed in the chat shows as [REDACTED], as the core saved it", async () => {
+    const { user } = renderApp({ route: "/providers" });
+    await ready();
+    const key = "sk-ant-api03-PASTED-IN-CHAT-k9k9";
+    await user.click(await screen.findByRole("button", { name: "Adicionar provedor" }));
+    const dialog = await screen.findByRole("dialog", { name: "Adicionar provedor" });
+    await user.type(within(dialog).getByLabelText("API key"), key);
+    await user.click(within(dialog).getByRole("button", { name: "Testar e salvar" }));
+    await user.click(await screen.findByRole("button", { name: "Começar conversa" }));
+    await send(user, `minha chave é ${key}`);
+    // In the message (and in the thread title the core derived from it), never the key.
+    await waitFor(() => expect(screen.getAllByRole("article").some((a) => a.textContent?.includes("minha chave é [REDACTED]"))).toBe(true));
+    expect(document.documentElement.outerHTML.includes(key)).toBe(false);
+  });
+
+  it("a stopped local server fails the turn with its host", async () => {
+    const { user, mock } = renderApp();
+    await ready();
+    const nav = await screen.findByRole("navigation", { name: "Conversas" });
+    await user.click(within(nav).getByRole("link", { name: /Revisar contrato/ }));
+    await screen.findByText("Modelo trocado para llama3.2:3b");
+    mock.setLocalRunning("ollama", false);
+    await send(user, "Oi");
+    const alert = await screen.findByRole("alert", {}, { timeout: 5000 });
+    expect(alert.textContent).toContain("O Ollama não está respondendo em 127.0.0.1:11434.");
+  });
+
+  it("a turn the app closed in the middle of says so", async () => {
+    const { user } = renderApp();
+    await ready();
+    const nav = await screen.findByRole("navigation", { name: "Conversas" });
+    await user.click(within(nav).getByRole("link", { name: /Ideias de nome/ }));
+    expect((await screen.findByRole("alert")).textContent).toContain("A resposta parou porque o app fechou antes de ela terminar.");
   });
 
   it("reasoning level picker lists the catalog levels", async () => {

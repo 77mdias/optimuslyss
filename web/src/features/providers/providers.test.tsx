@@ -127,7 +127,8 @@ describe("providers list and detail", () => {
     expect(within(nav).getByRole("link", { name: /Anthropic pessoal.*Conectado/ })).toBeTruthy();
     expect(within(nav).getByRole("link", { name: /OpenRouter.*Com erro/ })).toBeTruthy();
     expect(within(nav).getByRole("link", { name: /Ollama.*Rodando/ })).toBeTruthy();
-    expect(screen.getByText("A OpenRouter recusou esta chave.")).toBeTruthy();
+    // status_detail carries the core's error code; the page says it in words.
+    expect(screen.getByText(/^A OpenRouter recusou esta chave\. Confira se copiou/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Começar conversa" }).hasAttribute("disabled")).toBe(true);
     // ↑/↓ move between providers.
     within(nav).getByRole("link", { name: /Anthropic pessoal/ }).focus();
@@ -159,6 +160,40 @@ describe("providers list and detail", () => {
     await user.click(within(alert).getByRole("button", { name: "Remover" }));
     expect(await screen.findByText("Anthropic pessoal foi removido.")).toBeTruthy();
     expect(screen.getByRole("heading", { level: 1, name: "OpenRouter" })).toBeTruthy();
+  });
+
+  it("a server with no models reads 'Sem modelos' with how to get one, never 'Parado'", async () => {
+    const { user } = renderApp({ scenario: "local_detected", ollamaModels: [], route: "/providers/loc_ollama" });
+    await ready();
+    await user.click(await screen.findByRole("button", { name: "Confirmar e usar" }));
+    expect(await screen.findByText(/não tem nenhum modelo.*ollama pull llama3\.2/)).toBeTruthy();
+    expect(within(screen.getByRole("navigation", { name: "Provedores" })).getByRole("link", { name: /Ollama.*Sem modelos/ })).toBeTruthy();
+    expect(screen.queryByText(/não está respondendo/)).toBeNull();
+  });
+
+  it("Cancel in the core's confirmation is not an error", async () => {
+    const { user, mock } = renderApp({ route: "/providers/prv_anthropic" });
+    await ready();
+    mock.answerConfirm = false;
+    await user.click(await screen.findByRole("button", { name: "Mais ações" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Remover provedor" }));
+    await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Remover" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("heading", { level: 1, name: "Anthropic pessoal" })).toBeTruthy();
+    // Focus is back on the menu button that started it.
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "Mais ações" })));
+  });
+
+  it("closing 'Adicionar provedor' with Esc puts focus back on the button that opened it", async () => {
+    const { user } = renderApp({ route: "/providers" });
+    await ready();
+    const opener = await screen.findByRole("button", { name: "Adicionar provedor" });
+    await user.click(opener);
+    await screen.findByRole("dialog", { name: "Adicionar provedor" });
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(opener));
   });
 
   it("manual local address: wrong port says nothing answered, right one opens the detail", async () => {

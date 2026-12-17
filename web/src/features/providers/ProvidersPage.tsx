@@ -3,14 +3,14 @@ import { arrowNav } from "../../lib/keys";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import { CircleHelp, Ellipsis, Plus } from "lucide-react";
 import type { Model, ModelList, Provider } from "../../api/bindings";
-import { isUsable, useCore } from "../../core/core";
+import { asApiError, isUsable, useCore } from "../../core/core";
 import { errorText, useT } from "../../i18n";
 import { fmtDate, fmtPricePerM, fmtTime, fmtTokens, isToday } from "../../lib/format";
 import { showNotice, useNotice } from "../../lib/notice";
 import { usePrefs } from "../../lib/prefs";
 import { navigate } from "../../lib/router";
 import { cn } from "../../lib/utils";
-import { providerStatus, vendorName } from "../../lib/vendor";
+import { hasNoModels, hostOf, problemText, providerStatus, vendorName } from "../../lib/vendor";
 import { ContentHeader, ListLayout, ListToggle } from "../../app/layout";
 import { useShell, useTitle } from "../../app/shell-context";
 import { Button } from "../../components/ui/button";
@@ -91,7 +91,7 @@ function ProviderGroup({ title, providers, active, tabbable }: { title: string; 
       <h2 className="px-2 py-1 text-xs font-medium uppercase text-muted">{title}</h2>
       <ul>
         {providers.map((p) => {
-          const s = providerStatus(p, core.testing.includes(p.id));
+          const s = providerStatus(p, core.testing.includes(p.id), core.models[p.id]);
           return (
             <li key={p.id}>
               <a
@@ -120,12 +120,13 @@ function ProviderDetail({ provider: p }: { provider: Provider }) {
   const [removing, setRemoving] = useState(false);
   const [removeBusy, setRemoveBusy] = useState(false);
   const testing = core.testing.includes(p.id);
-  const s = providerStatus(p, testing);
   const list = core.models[p.id];
+  const s = providerStatus(p, testing, list);
   const models = list && "models" in list ? list : undefined;
   const testedAt = core.testedAt[p.id];
   const vendor = vendorName(p.vendor, t);
   const local = p.kind === "local";
+  const noModels = hasNoModels(p, list);
 
   async function remove() {
     setRemoveBusy(true);
@@ -135,6 +136,11 @@ function ProviderDetail({ provider: p }: { provider: Provider }) {
       setRemoving(false);
       showNotice({ tone: "info", text: t("providers.remove.done", { label: p.label }) });
       navigate({ page: "providers", id: rest[0]?.id }, true);
+    } catch (e) {
+      setRemoving(false);
+      const err = asApiError(e);
+      // Cancel in the core's native confirmation is a choice, not an error: nothing to say.
+      if (err.code !== "cancelled_by_user") showNotice({ tone: "danger", text: errorText(t, err, { vendor }), providerId: p.id });
     } finally {
       setRemoveBusy(false);
     }
@@ -200,12 +206,16 @@ function ProviderDetail({ provider: p }: { provider: Provider }) {
           {t("providers.detail.confirmLocal")}
         </Banner>
       )}
-      {p.status === "error" && !testing && (
+      {(p.status === "error" || noModels) && !testing && (
         <Banner
-          tone="danger"
+          tone={noModels ? "warning" : "danger"}
           live={false}
           actions={
-            local ? (
+            noModels ? (
+              <Button size="sm" onClick={() => void core.testProvider(p.id)}>
+                {t("onboarding.local.retry")}
+              </Button>
+            ) : local ? (
               <Button size="sm" loading={core.scanning} onClick={() => void core.scanLocal()}>
                 {t("onboarding.local.retry")}
               </Button>
@@ -221,7 +231,7 @@ function ProviderDetail({ provider: p }: { provider: Provider }) {
             )
           }
         >
-          {local ? t("providers.local.stopped", { vendor, address: p.base_url ?? "" }) : p.status_detail}
+          {noModels ? t("errors.local_no_models", { host: hostOf(p.base_url) }) : problemText(p, t)}
         </Banner>
       )}
 
@@ -242,7 +252,7 @@ function ProviderDetail({ provider: p }: { provider: Provider }) {
         )}
       </dl>
 
-      {isUsable(p) && <ModelsTable provider={p} list={list} />}
+      {isUsable(p) && !noModels && <ModelsTable provider={p} list={list} />}
 
       <ConfirmDialog
         open={removing}
