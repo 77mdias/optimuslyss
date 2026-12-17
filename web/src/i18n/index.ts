@@ -1,5 +1,7 @@
 import { useCallback } from "react";
+import type { Vendor } from "../api/bindings";
 import { usePrefs, type Lang } from "../lib/prefs";
+import { vendorName } from "../lib/vendor";
 import { en } from "./en";
 import { ptBR, type MessageKey } from "./pt-BR";
 
@@ -37,8 +39,13 @@ export function hasKey(key: string): key is MessageKey {
 
 /** Text of a core error (design §9). `context` fills params the core left out (vendor, host). */
 export function errorText(t: T, e: { code: string; message_key: string; params: Record<string, string> }, context: Params = {}) {
-  return t(hasKey(e.message_key) ? e.message_key : "errors.unknown", { code: e.code, ...context, ...e.params });
+  const params: Params = { code: e.code, ...context, ...e.params };
+  // A vendor id (`openai_compat`) is shown by name; a name the core already chose stays as is.
+  if (typeof params.vendor === "string" && params.vendor in VENDOR_IDS) params.vendor = vendorName(params.vendor as Vendor, t);
+  return t(hasKey(e.message_key) ? e.message_key : "errors.unknown", params);
 }
+
+const VENDOR_IDS = { anthropic: 1, openai: 1, gemini: 1, openrouter: 1, openai_compat: 1, ollama: 1, lmstudio: 1 } satisfies Record<Vendor, 1>;
 
 export function useT(): T {
   const { lang } = usePrefs();

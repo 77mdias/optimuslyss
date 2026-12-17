@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { CoreEvent } from "../api/bindings";
 import { MockTransport, turnCost } from "../api/mock";
-import { translate } from "../i18n";
+import { errorText, hasKey, translate, type Params } from "../i18n";
 import { parseRoute } from "../lib/router";
 import { fmtMoney as fmtMoneyRaw, fmtTokens as fmtTokensRaw } from "../lib/format";
 import { EventBus } from "./events";
@@ -115,5 +115,34 @@ describe("router", () => {
   it("falls back to chat on a malformed hash", () => {
     expect(parseRoute("#/chat/%E0%A4%A")).toEqual({ page: "chat" });
     expect(parseRoute("#/providers/prv_1")).toEqual({ page: "providers", id: "prv_1" });
+  });
+});
+
+describe("core error codes", () => {
+  // Every code the core (b4, PR #29) sends as `errors.<code>`, in both languages.
+  const CODES = [
+    "invalid_api_key", "permission_denied", "insufficient_quota", "rate_limited", "network_unreachable", "timeout",
+    "tls_error", "invalid_base_url", "not_openai_compatible", "provider_unavailable", "provider_redirect",
+    "provider_protocol", "invalid_request", "vault_unavailable", "vault_locked", "vault_wrong_state", "source_unsupported",
+    "duplicate_provider", "local_unreachable", "local_no_models", "local_unconfirmed", "model_not_found",
+    "context_length_exceeded", "content_blocked", "stream_interrupted", "interrupted", "cancelled_by_user", "not_found",
+    "confirmation_unavailable", "thread_busy", "key_lost", "wrong_password", "weak_password", "unknown",
+  ];
+
+  it("has plain text for each, in pt-BR and en", () => {
+    for (const code of CODES) {
+      expect(hasKey(`errors.${code}`), code).toBe(true);
+      expect(translate("en", `errors.${code}`), code).not.toBe(translate("pt-BR", `errors.${code}`));
+    }
+  });
+
+  it("fills the params the core sends: host, and vendor by its shown name", () => {
+    const t = (key: string, params?: Params) => translate("pt-BR", key, params);
+    const e = (code: string, params: Record<string, string>) => ({ code, message_key: `errors.${code}`, params, retryable: true });
+    expect(errorText(t, e("local_unreachable", { vendor: "ollama", host: "127.0.0.1:11434" }))).toBe(
+      "O Ollama não está respondendo em 127.0.0.1:11434. Abra o Ollama e tente de novo.",
+    );
+    expect(errorText(t, e("local_no_models", { host: "127.0.0.1:11434" }))).toContain("ollama pull llama3.2");
+    expect(errorText(t, e("invalid_api_key", { vendor: "Anthropic", host: "api.anthropic.com", status: "401" }))).toMatch(/^A Anthropic recusou/);
   });
 });
