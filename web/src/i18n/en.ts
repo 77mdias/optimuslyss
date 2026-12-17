@@ -14,6 +14,10 @@ export const en: Record<MessageKey, string> = {
   "nav.providers": "Providers",
   "nav.costs": "Costs",
   "nav.settings": "Settings",
+  "nav.chat.rail": "Chats",
+  "nav.providers.rail": "Providers",
+  "nav.costs.rail": "Costs",
+  "nav.settings.rail": "Settings",
   "nav.showList": "Show chats",
   "nav.showProviders": "Show providers",
 

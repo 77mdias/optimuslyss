@@ -12,6 +12,10 @@ export const ptBR = {
   "nav.providers": "Provedores",
   "nav.costs": "Custos",
   "nav.settings": "Configurações",
+  "nav.chat.rail": "Conversas",
+  "nav.providers.rail": "Prove\u00addores",
+  "nav.costs.rail": "Custos",
+  "nav.settings.rail": "Configu\u00adrações",
   "nav.showList": "Mostrar conversas",
   "nav.showProviders": "Mostrar provedores",
 

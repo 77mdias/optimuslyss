@@ -314,7 +314,7 @@ function Content({
                         <th scope="colgroup" colSpan={6} className="py-1 pl-1 text-left font-medium">
                           {label}
                         </th>
-                        <td className="py-1 text-right">{rows.every((r) => r.unpriced_turns > 0 && r.est_cost_musd === 0) ? "" : money(sub.cost)}</td>
+                        <td className="py-1 pr-4 text-right">{rows.every((r) => r.unpriced_turns > 0 && r.est_cost_musd === 0) ? "" : money(sub.cost)}</td>
                       </tr>
                       {[...rows].sort(byCost).map((r) => (
                         <tr key={`${pid}/${r.model_id}`} className="border-t border-border [&>td]:py-1.5 [&>td]:pr-4">

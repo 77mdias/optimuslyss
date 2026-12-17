@@ -102,7 +102,7 @@ function Page() {
   return <ChatPage id={route.id} />;
 }
 
-const railItems: { route: Route; icon: typeof MessagesSquare; label: MessageKey }[] = [
+const railItems: { route: Route; icon: typeof MessagesSquare; label: "nav.chat" | "nav.providers" | "nav.costs" | "nav.settings" }[] = [
   { route: { page: "chat" }, icon: MessagesSquare, label: "nav.chat" },
   { route: { page: "providers" }, icon: PlugZap, label: "nav.providers" },
   { route: { page: "costs" }, icon: Coins, label: "nav.costs" },
@@ -119,14 +119,17 @@ function Rail() {
         <a
           href={`#/${r.page}`}
           aria-current={active ? "page" : undefined}
+          aria-label={t(label)}
           className={cn(
-            "flex w-14 flex-col items-center gap-1 rounded-md px-0.5 py-2 text-xs text-muted hover:bg-background",
+            "flex w-16 flex-col items-center gap-1 rounded-md py-2 text-xs text-muted hover:bg-background",
             active && "bg-accent-soft text-primary hover:bg-accent-soft",
           )}
         >
           <Icon aria-hidden className="size-5" />
-          {/* "Configurações" is wider than the rail: hyphenate rather than cut it. */}
-          <span className="max-w-full text-center leading-tight [hyphens:auto] [overflow-wrap:anywhere] max-[719px]:sr-only">{t(label)}</span>
+          {/* Rail texts carry soft hyphens where a word is wider than the rail; the link keeps the plain name. */}
+          <span aria-hidden className="max-w-full text-center leading-tight max-[719px]:hidden">
+            {t(`${label}.rail`)}
+          </span>
         </a>
       </li>
     );

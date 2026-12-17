@@ -123,9 +123,12 @@ body {
   @apply bg-background font-sans text-base text-foreground antialiased;
 }
 
-:focus-visible {
-  outline: 2px solid var(--ring);
-  outline-offset: 2px;
+/* In the base layer, so a utility like `outline-none` on a wrapped control can opt out. */
+@layer base {
+  :focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
 }
 
 .tabular {
