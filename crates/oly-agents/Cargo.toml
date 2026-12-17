@@ -14,3 +14,12 @@ workspace = true
 [dependencies]
 oly-sandbox = { path = "../oly-sandbox" }
 serde_json.workspace = true
+futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
+oly-domain = { version = "0.0.0", path = "../oly-domain" }
+oly-providers = { version = "0.0.0", path = "../oly-providers" }
+oly-secrets = { version = "0.0.0", path = "../oly-secrets" }
+tokio = { version = "1.54.1", features = ["macros", "time"] }
+tokio-util = { version = "0.7.20", default-features = false }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["macros", "rt", "test-util"] }

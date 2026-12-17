@@ -9,6 +9,11 @@
 # SwapPss (swap split like PSS) gets its own column: read PSS + SwapPss under
 # memory pressure.
 #
+# The core sets PR_SET_DUMPABLE 0 (threat model req. 25), so its smaps_rollup
+# cannot be read from outside: the app is started with OLY_MEMORY_REPORT and the
+# core writes its own numbers there every 30 s. Any other process of the tree
+# that cannot be read stops the script with an error (no silent gaps).
+#
 # Set APP_LOG=<file> to keep the app's stdout/stderr.
 # Usage: scripts/measure-rss.sh <app-binary> [idle-seconds=600] [sample-every=60]
 # Example: scripts/measure-rss.sh target/release/oly-desktop
@@ -28,20 +33,46 @@ descendants() {
 
 # Value in KiB of field $1 in text $2 (0 if absent).
 kib() { awk -v k="$1" '$1 == k":" {v = $2} END {print v + 0}' <<<"$2"; }
+# Value of key $1 in the core's `key=value` report $2.
+field() { awk -F= -v k="$1" '$1 == k {v = $2} END {print v + 0}' <<<"$2"; }
+
+fail() {
+  echo "error: cannot read /proc/$1/$2 ($(ps -o comm= -p "$1" 2>/dev/null || echo '?')); the totals would be wrong." >&2
+  if [ "$1" = "$pid" ]; then
+    echo "The core writes its own numbers to OLY_MEMORY_REPORT every 30 s; none from pid $1 in $report yet." >&2
+  fi
+  exit 1
+}
+
+report=$(mktemp)
 
 sample() {
   local root=$1 t=$2 rss=0 pss=0 uss=0 swp=0 p st sm r s u w
   printf '%s\n' "--- t=${t}s"
   printf '%-8s %-28s %10s %10s %10s %12s\n' PID NAME RSS_KiB PSS_KiB USS_KiB SwapPss_KiB
   for p in "$root" $(descendants "$root"); do
-    # The process may exit between listing and reading: skip it.
-    st=$(cat "/proc/$p/status" 2>/dev/null) || continue
-    sm=$(cat "/proc/$p/smaps_rollup" 2>/dev/null) || continue
-    r=$(kib VmRSS "$st")
-    s=$(kib Pss "$sm")
-    u=$(($(kib Private_Clean "$sm") + $(kib Private_Dirty "$sm")))
-    w=$(kib SwapPss "$sm")
-    printf '%-8s %-28s %10s %10s %10s %12s\n' "$p" "$(awk '$1 == "Name:" {print $2}' <<<"$st")" "$r" "$s" "$u" "$w"
+    # Exited between listing and reading: nothing to count.
+    [ -d "/proc/$p" ] || continue
+    st=$(cat "/proc/$p/status" 2>/dev/null) || { [ -d "/proc/$p" ] || continue; fail "$p" status; }
+    name=$(awk '$1 == "Name:" {print $2}' <<<"$st")
+    if sm=$(cat "/proc/$p/smaps_rollup" 2>/dev/null) && [ -n "$sm" ]; then
+      r=$(kib VmRSS "$st")
+      s=$(kib Pss "$sm")
+      u=$(($(kib Private_Clean "$sm") + $(kib Private_Dirty "$sm")))
+      w=$(kib SwapPss "$sm")
+    elif [ "$p" = "$root" ] && grep -qx "pid=$p" "$report" 2>/dev/null; then
+      # The core is not dumpable: use the numbers it wrote itself.
+      rep=$(cat "$report")
+      r=$(field Rss "$rep")
+      s=$(field Pss "$rep")
+      u=$(field USS "$rep")
+      w=$(field SwapPss "$rep")
+      name="$name(self-report)"
+    else
+      [ -d "/proc/$p" ] || continue
+      fail "$p" smaps_rollup
+    fi
+    printf '%-8s %-28s %10s %10s %10s %12s\n' "$p" "$name" "$r" "$s" "$u" "$w"
     rss=$((rss + r))
     pss=$((pss + s))
     uss=$((uss + u))
@@ -51,9 +82,9 @@ sample() {
     "$((rss / 1024))" "$((pss / 1024))" "$((uss / 1024))" "$((swp / 1024))"
 }
 
-"$bin" >"${APP_LOG:-/dev/null}" 2>&1 &
+OLY_MEMORY_REPORT="$report" "$bin" >"${APP_LOG:-/dev/null}" 2>&1 &
 pid=$!
-trap 'kill "$pid" 2>/dev/null || true' EXIT
+trap 'kill "$pid" 2>/dev/null || true; rm -f "$report"' EXIT
 
 for ((t = every; t <= idle; t += every)); do
   sleep "$every"

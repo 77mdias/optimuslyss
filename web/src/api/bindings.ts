@@ -24,7 +24,7 @@ export type AddApiKeyParams = {
 export type ApiError = {
 	/**  Stable snake_case code, e.g. `permission_denied`. */
 	code: string,
-	/**  i18n key the interface translates. */
+	/**  i18n key the interface translates: `errors.<code>`. */
 	message_key: string,
 	params: { [key in string]: string },
 	retryable: boolean,
@@ -81,6 +81,12 @@ export type ChatSent = {
 	thread_id: string,
 	/**  The user message just saved. */
 	message_id: string,
+	/**
+	 *  Its text as saved: a known key pasted into it is already `[REDACTED]`.
+	 *  Always sent by the core; optional in the type so older clients and the
+	 *  interface's mock keep compiling (additive change).
+	 */
+	text?: string | null,
 };
 
 /**  Envelope of every event: `{topic, seq, at, data}` (SRS §7.3). */
@@ -88,8 +94,9 @@ export type CoreEvent = {
 	/**  `task.stream:<task_id>`, `task.updated`, `usage.recorded`, `provider.status`. */
 	topic: string,
 	/**
-	 *  Grows by one per topic; a gap means events were dropped and the interface
-	 *  reloads the state with the matching `get`/`history` command.
+	 *  Per topic (each `task.stream:<id>` is its own topic): the first event of a
+	 *  topic has `seq == 1` and each next one adds 1. A gap means events were
+	 *  dropped and the interface reloads the state with the matching command.
 	 */
 	seq: number,
 	/**
@@ -375,7 +382,10 @@ export type Turn = {
 	task_id: string,
 	model: ModelRef,
 	reasoning: ReasoningEffort | null,
-	/**  `done`, `failed` or `cancelled` ("parada por você"). */
+	/**
+	 *  `running` while the turn runs (its message is already in `chat.history`),
+	 *  then `done`, `failed` or `cancelled` ("parada por você").
+	 */
 	status: TaskStatus,
 	/**  Already redacted. */
 	error: ApiError | null,

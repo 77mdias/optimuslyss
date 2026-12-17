@@ -13,8 +13,9 @@ use specta::Type;
 pub struct CoreEvent {
     /// `task.stream:<task_id>`, `task.updated`, `usage.recorded`, `provider.status`.
     pub topic: String,
-    /// Grows by one per topic; a gap means events were dropped and the interface
-    /// reloads the state with the matching `get`/`history` command.
+    /// Per topic (each `task.stream:<id>` is its own topic): the first event of a
+    /// topic has `seq == 1` and each next one adds 1. A gap means events were
+    /// dropped and the interface reloads the state with the matching command.
     pub seq: u32,
     /// UTC, ISO-8601 with milliseconds. For `task.stream`, when the core received the
     /// batch's first delta, so the interface can measure delta-to-paint (SRS §12.2).

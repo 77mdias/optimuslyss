@@ -8,7 +8,7 @@ use specta::Type;
 pub struct ApiError {
     /// Stable snake_case code, e.g. `permission_denied`.
     pub code: String,
-    /// i18n key the interface translates.
+    /// i18n key the interface translates: `errors.<code>`.
     pub message_key: String,
     pub params: BTreeMap<String, String>,
     pub retryable: bool,
@@ -18,7 +18,7 @@ impl ApiError {
     pub fn new(code: &str) -> Self {
         Self {
             code: code.to_owned(),
-            message_key: format!("error.{code}"),
+            message_key: format!("errors.{code}"),
             params: BTreeMap::new(),
             retryable: false,
         }
@@ -42,3 +42,14 @@ impl std::fmt::Display for ApiError {
 }
 
 impl std::error::Error for ApiError {}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn message_key_is_errors_dot_code() {
+        assert_eq!(
+            super::ApiError::new("thread_busy").message_key,
+            "errors.thread_busy"
+        );
+    }
+}

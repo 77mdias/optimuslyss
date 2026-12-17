@@ -31,6 +31,13 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev librsvg2-dev
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # S-20 / req. 22: the desktop opens no port.
+      - name: oly-desktop does not depend on axum
+        run: |
+          if cargo tree -p oly-desktop -e normal --locked --prefix none | grep -E '^(axum|tauri-plugin-localhost) '; then
+            echo "::error::oly-desktop must not depend on axum or tauri-plugin-localhost (S-20)"
+            exit 1
+          fi
       - name: Landlock on this runner
         run: |
           uname -r
