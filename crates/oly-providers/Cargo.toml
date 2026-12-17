@@ -13,4 +13,19 @@ workspace = true
 
 [dependencies]
 futures-core = { version = "0.3.34", default-features = false, features = ["alloc"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
 oly-domain = { version = "0.0.0", path = "../oly-domain" }
+# rustls + ring with the OS root store (rustls-native-certs). reqwest 0.13 only offers
+# rustls through rustls-platform-verifier, which pulls webpki-root-certs
+# (CDLA-Permissive-2.0, not in deny.toml) on wasm32; its default aws-lc-rs is
+# OpenSSL-licensed. Move to 0.13 if deny.toml ever allows those.
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-native-roots", "http2", "system-proxy"] }
+rustls = { version = "0.23.4", default-features = false, features = ["std"] }
+secrecy = "0.10.3"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json.workspace = true
+tokio = { version = "1.54.1", features = ["net", "time"] }
+url = "2.5.4"
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "io-util"] }

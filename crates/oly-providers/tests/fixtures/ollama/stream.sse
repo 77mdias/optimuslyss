@@ -1,0 +1,14 @@
+# Constructed from the Ollama OpenAI-compatibility source (github.com/ollama/ollama, openai/openai.go and
+# middleware/openai.go, main branch), read 2026-12-16; no model was installed for a live capture.
+# Shapes: `delta.reasoning` for thinking models, finish chunk, then `choices: []` with usage and the
+# non-standard `timings`, then [DONE]. Ollama reports no reasoning_tokens.
+data: {"id":"chatcmpl-42","object":"chat.completion.chunk","created":1734000000,"model":"qwen3:0.6b","system_fingerprint":"fp_ollama","choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning":"The user greets me."},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-42","object":"chat.completion.chunk","created":1734000000,"model":"qwen3:0.6b","system_fingerprint":"fp_ollama","choices":[{"index":0,"delta":{"role":"assistant","content":"Hi"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-42","object":"chat.completion.chunk","created":1734000000,"model":"qwen3:0.6b","system_fingerprint":"fp_ollama","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":"stop"}]}
+
+data: {"id":"chatcmpl-42","object":"chat.completion.chunk","created":1734000000,"model":"qwen3:0.6b","system_fingerprint":"fp_ollama","choices":[],"usage":{"prompt_tokens":11,"completion_tokens":9,"total_tokens":20},"timings":{"prompt_n":11,"predicted_n":9}}
+
+data: [DONE]
+
