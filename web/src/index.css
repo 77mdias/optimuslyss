@@ -1,30 +1,285 @@
 @import "tailwindcss";
 
-/* shadcn/ui-style tokens (light only until the design system lands). */
+/* Design tokens of docs/design/m1-primeiro-agente.md §11 (teal accent, light and dark). */
 :root {
-  --background: oklch(0.985 0 0);
-  --foreground: oklch(0.205 0 0);
-  --card: oklch(1 0 0);
-  --muted-foreground: oklch(0.5 0 0);
-  --primary: oklch(0.36 0.15 277);
-  --primary-foreground: oklch(0.985 0 0);
-  --border: oklch(0.92 0 0);
-  --ring: oklch(0.6 0.15 277);
-  --radius: 0.625rem;
+  --background: oklch(0.985 0.002 250);
+  --surface: oklch(1 0 0);
+  --surface-sunken: oklch(0.962 0.003 250);
+  --border: oklch(0.905 0.004 250);
+  --border-strong: oklch(0.62 0.008 250);
+  --foreground: oklch(0.24 0.012 250);
+  --muted-foreground: oklch(0.48 0.012 250);
+  --primary: oklch(0.48 0.085 210);
+  --primary-foreground: oklch(0.99 0 0);
+  --accent-soft: oklch(0.95 0.02 210);
+  --ring: oklch(0.55 0.11 210);
+  --success: oklch(0.47 0.1 155);
+  --success-soft: oklch(0.96 0.025 155);
+  --warning: oklch(0.5 0.1 65);
+  --warning-soft: oklch(0.965 0.03 85);
+  --destructive: oklch(0.51 0.17 27);
+  --danger-soft: oklch(0.96 0.02 27);
+  --shadow-overlay: 0 8px 24px oklch(0.2 0.01 250 / 0.12), 0 0 0 1px var(--border);
+  --overlay: oklch(0.2 0.01 250 / 0.4);
+
+  --motion-fast: 120ms;
+  --motion-base: 160ms;
+  --motion-slow: 240ms;
+  --ease-out: cubic-bezier(0.2, 0, 0, 1);
+  --control-h: 32px;
+  --control-h-sm: 28px;
+  --rail-w: 64px;
+  --list-w: 280px;
+  --content-max: 760px;
+  color-scheme: light;
+}
+
+.dark {
+  --background: oklch(0.18 0.006 250);
+  --surface: oklch(0.21 0.007 250);
+  --surface-sunken: oklch(0.155 0.006 250);
+  --border: oklch(0.3 0.008 250);
+  --border-strong: oklch(0.52 0.01 250);
+  --foreground: oklch(0.93 0.004 250);
+  --muted-foreground: oklch(0.72 0.01 250);
+  --primary: oklch(0.77 0.085 205);
+  --primary-foreground: oklch(0.18 0.006 250);
+  --accent-soft: oklch(0.28 0.035 210);
+  --ring: oklch(0.72 0.1 210);
+  --success: oklch(0.77 0.12 155);
+  --success-soft: oklch(0.26 0.04 155);
+  --warning: oklch(0.82 0.11 80);
+  --warning-soft: oklch(0.27 0.04 80);
+  --destructive: oklch(0.72 0.14 25);
+  --danger-soft: oklch(0.26 0.045 25);
+  --shadow-overlay: 0 8px 24px oklch(0 0 0 / 0.5), 0 0 0 1px var(--border);
+  --overlay: oklch(0 0 0 / 0.6);
+  color-scheme: dark;
+}
+
+@media (pointer: coarse) {
+  :root {
+    --control-h: 44px;
+    --control-h-sm: 44px;
+  }
 }
 
 @theme inline {
   --color-background: var(--background);
+  --color-surface: var(--surface);
+  --color-sunken: var(--surface-sunken);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
   --color-foreground: var(--foreground);
-  --color-card: var(--card);
-  --color-muted-foreground: var(--muted-foreground);
+  --color-muted: var(--muted-foreground);
   --color-primary: var(--primary);
   --color-primary-foreground: var(--primary-foreground);
-  --color-border: var(--border);
+  --color-accent-soft: var(--accent-soft);
   --color-ring: var(--ring);
-  --radius-lg: var(--radius);
+  --color-success: var(--success);
+  --color-success-soft: var(--success-soft);
+  --color-warning: var(--warning);
+  --color-warning-soft: var(--warning-soft);
+  --color-destructive: var(--destructive);
+  --color-danger-soft: var(--danger-soft);
+  --color-overlay: var(--overlay);
+  --shadow-overlay: var(--shadow-overlay);
+
+  /* Plan §1 (c): system fonts, nothing bundled. */
+  --font-sans: system-ui, "Segoe UI", "Noto Sans", sans-serif;
+  --font-mono: ui-monospace, "Cascadia Mono", "DejaVu Sans Mono", monospace;
+
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 13px;
+  --text-sm--line-height: 20px;
+  --text-base: 14px;
+  --text-base--line-height: 20px;
+  --text-md: 15px;
+  --text-md--line-height: 24px;
+  --text-lg: 17px;
+  --text-lg--line-height: 24px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 10px;
+
+  --spacing-control: var(--control-h);
+  --spacing-control-sm: var(--control-h-sm);
+  --spacing-rail: var(--rail-w);
+  --spacing-list: var(--list-w);
+  --container-content: var(--content-max);
+}
+
+html,
+body,
+#root {
+  height: 100%;
 }
 
 body {
-  @apply bg-background text-foreground antialiased;
+  @apply bg-background font-sans text-base text-foreground antialiased;
+}
+
+:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Radix layers: fade and lift (§10); with reduced motion, opacity only. */
+@keyframes oly-fade-in {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes oly-pop-in {
+  from {
+    opacity: 0;
+    transform: scale(0.98);
+  }
+}
+@keyframes oly-lift-in {
+  from {
+    opacity: 0;
+    transform: translateY(2px);
+  }
+}
+@keyframes oly-slide-in {
+  from {
+    transform: translateX(-100%);
+  }
+}
+@keyframes oly-blink {
+  50% {
+    opacity: 0;
+  }
+}
+@keyframes oly-dots {
+  0%,
+  100% {
+    opacity: 0.25;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+@keyframes oly-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.anim-overlay[data-state="open"] {
+  animation: oly-fade-in var(--motion-base) var(--ease-out);
+}
+.anim-dialog[data-state="open"] {
+  animation: oly-pop-in var(--motion-base) var(--ease-out);
+}
+.anim-pop[data-state="open"],
+.anim-pop[data-state="delayed-open"] {
+  animation: oly-lift-in var(--motion-fast) var(--ease-out);
+}
+.anim-sheet[data-state="open"] {
+  animation: oly-slide-in var(--motion-slow) var(--ease-out);
+}
+.stream-cursor {
+  color: var(--primary);
+  animation: oly-blink 1s steps(1) infinite;
+}
+.thinking-dot {
+  animation: oly-dots 1.2s ease-in-out infinite;
+}
+.thinking-dot:nth-child(2) {
+  animation-delay: 0.2s;
+}
+.thinking-dot:nth-child(3) {
+  animation-delay: 0.4s;
+}
+.spin {
+  animation: oly-spin 1s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .anim-dialog[data-state="open"],
+  .anim-pop[data-state="open"],
+  .anim-pop[data-state="delayed-open"],
+  .anim-sheet[data-state="open"] {
+    animation: oly-fade-in var(--motion-fast) linear;
+  }
+  .stream-cursor,
+  .thinking-dot,
+  .spin {
+    animation: none;
+  }
+}
+
+/* Model content (§5.6.7): reading style, headings demoted, no layout surprises. */
+.md {
+  font-size: var(--text-md);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.md > * + * {
+  margin-top: 12px;
+}
+.md h4,
+.md h5,
+.md h6 {
+  font-weight: 600;
+  font-size: var(--text-lg);
+}
+.md h5,
+.md h6 {
+  font-size: var(--text-md);
+}
+.md ul {
+  list-style: disc;
+  padding-left: 24px;
+}
+.md ol {
+  list-style: decimal;
+  padding-left: 24px;
+}
+.md li > ul,
+.md li > ol {
+  margin-top: 4px;
+}
+.md blockquote {
+  border-left: 2px solid var(--border-strong);
+  padding-left: 12px;
+  color: var(--muted-foreground);
+}
+.md code {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  background: var(--surface-sunken);
+  border-radius: var(--radius-sm);
+  padding: 1px 4px;
+}
+.md pre code {
+  background: none;
+  padding: 0;
+}
+.md table {
+  border-collapse: collapse;
+  font-size: var(--text-sm);
+}
+.md th,
+.md td {
+  border: 1px solid var(--border);
+  padding: 4px 8px;
+  text-align: left;
+}
+.md a {
+  color: var(--primary);
+  text-decoration: underline;
+}
+.md hr {
+  border-color: var(--border);
 }
