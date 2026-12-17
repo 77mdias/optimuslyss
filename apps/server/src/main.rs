@@ -1,5 +1,6 @@
 //! Optimuslyss server host. Spike S-06: JSON-RPC 2.0 over WebSocket on `/rpc`,
 //! answering the same `oly-api` catalog the desktop serves over Tauri IPC.
+//! M1 does not ship it (S-20): it is the development host of the web build.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -16,7 +17,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use oly_api::{ApiError, CallContext, CoreEvent, EventSink};
+use oly_api::{ApiError, CallContext, Core, CoreEvent, EventSink};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{sync::mpsc, task::JoinSet};
@@ -49,10 +50,33 @@ struct Request {
 /// Browser origins allowed to open the socket.
 type Origins = Arc<[String]>;
 
-fn router(origins: Origins) -> Router {
+#[derive(Clone)]
+struct AppState {
+    origins: Origins,
+    core: Arc<Core>,
+}
+
+fn router(origins: Origins, core: Arc<Core>) -> Router {
     Router::new()
         .route("/rpc", get(upgrade))
-        .with_state(origins)
+        .with_state(AppState { origins, core })
+}
+
+/// No native dialogs here: ★ commands and external links wait for M7 (sessions).
+struct ServerHost;
+
+impl oly_core::Host for ServerHost {
+    fn confirm(
+        &self,
+        _title: String,
+        _message: String,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<bool, ApiError>> + Send + '_>> {
+        Box::pin(async { Err(ApiError::new("confirmation_unavailable")) })
+    }
+
+    fn open_url(&self, _url: &str) -> Result<(), ApiError> {
+        Err(ApiError::new("confirmation_unavailable"))
+    }
 }
 
 // Browsers do not apply CORS to WebSocket, so any page could reach a local port:
@@ -60,17 +84,19 @@ fn router(origins: Origins) -> Router {
 // non-browser client, which can reach a loopback port anyway; accepted until
 // sessions (SRV-01) land in M7.
 async fn upgrade(
-    State(origins): State<Origins>,
+    State(state): State<AppState>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
     if let Some(origin) = headers.get(ORIGIN)
-        && !origins.iter().any(|o| o.as_bytes() == origin.as_bytes())
+        && !state.origins.iter().any(|o| o.as_bytes() == origin.as_bytes())
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    ws.max_message_size(1 << 20)
-        .on_upgrade(|socket| serve(socket, handle))
+    let core = state.core;
+    ws.max_message_size(1 << 20).on_upgrade(move |socket| {
+        serve(socket, move |text, sink| handle(core.clone(), text, sink))
+    })
 }
 
 /// Each request runs in its own task, so a slow command does not hold the
@@ -152,7 +178,7 @@ fn error(id: Option<&Id>, code: i64, message: &str) -> Value {
 }
 
 // shortcut: batches and client notifications get -32600; add them if a client needs them.
-async fn handle(text: String, events: EventSink) -> Value {
+async fn handle(core: Arc<Core>, text: String, events: EventSink) -> Value {
     let Ok(value) = serde_json::from_str::<Value>(&text) else {
         return error(None, -32700, "parse error");
     };
@@ -163,7 +189,8 @@ async fn handle(text: String, events: EventSink) -> Value {
         }
         _ => return error(id.as_ref(), -32600, "invalid request"),
     };
-    match oly_api::dispatch(&CallContext::with_events(events), &req.method, req.params).await {
+    let ctx = CallContext::with_events(core, events);
+    match oly_api::dispatch(&ctx, &req.method, req.params).await {
         Ok(result) => json!({"jsonrpc": "2.0", "id": req.id, "result": result}),
         Err(e) => {
             let code = match e.code.as_str() {
@@ -214,26 +241,66 @@ fn allowed_origins(addr: SocketAddr, env: Option<&str>) -> Origins {
     }
 }
 
-#[tokio::main]
-async fn main() -> std::io::Result<()> {
+/// `OLY_DATA_DIR`, else `$XDG_DATA_HOME/optimuslyss-server`, else
+/// `~/.local/share/optimuslyss-server` (apart from the desktop's, which it would lock).
+fn data_dir() -> std::io::Result<std::path::PathBuf> {
+    let var = |k| std::env::var_os(k).filter(|v| !v.is_empty());
+    if let Some(dir) = var("OLY_DATA_DIR") {
+        return Ok(dir.into());
+    }
+    let base = match var("XDG_DATA_HOME") {
+        Some(d) => std::path::PathBuf::from(d),
+        None => std::path::PathBuf::from(
+            var("HOME").ok_or_else(|| std::io::Error::other("set OLY_DATA_DIR or HOME"))?,
+        )
+        .join(".local/share"),
+    };
+    Ok(base.join("optimuslyss-server"))
+}
+
+fn main() -> std::io::Result<()> {
+    // Before any thread or file (req. 21, 25).
+    oly_core::harden_process();
+    let redactor = oly_core::oly_secrets::Redactor::new();
+    oly_core::init_logging(&redactor);
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(redactor))
+}
+
+async fn run(redactor: oly_core::oly_secrets::Redactor) -> std::io::Result<()> {
     let addr = bind_addr(std::env::var("OLY_SERVER_ADDR").ok().as_deref())
         .map_err(std::io::Error::other)?;
     let origins = allowed_origins(
         addr,
         std::env::var("OLY_SERVER_ALLOWED_ORIGINS").ok().as_deref(),
     );
+    // shortcut: the server opens the vault like the desktop (OS keyring, else a
+    // password) until `File`/`Env` land with server mode in M7.
+    let core = Core::start(oly_core::CoreConfig {
+        data_dir: data_dir()?,
+        master_key: oly_core::oly_secrets::MasterKeySource::OsKeyring,
+        key_store: None,
+        host: Arc::new(ServerHost),
+        connector: oly_core::default_connector(),
+        redactor,
+    })
+    .await
+    .map_err(std::io::Error::other)?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     println!(
         "oly-server {} on ws://{addr}/rpc",
         env!("CARGO_PKG_VERSION")
     );
-    axum::serve(listener, router(origins)).await
+    axum::serve(listener, router(origins, core)).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use futures_util::{SinkExt, StreamExt};
+    use oly_core::fake::{TestCore, transcript};
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     use std::time::Duration;
     use tokio::sync::Semaphore;
@@ -241,12 +308,14 @@ mod tests {
         Error as WsError, Message as WsMessage, client::IntoClientRequest,
     };
 
-    async fn server() -> SocketAddr {
+    async fn server() -> (SocketAddr, TestCore) {
+        let t = TestCore::start().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let origins = allowed_origins(addr, None);
-        tokio::spawn(async move { axum::serve(listener, router(origins)).await });
-        addr
+        let core = t.core.clone();
+        tokio::spawn(async move { axum::serve(listener, router(origins, core)).await });
+        (addr, t)
     }
 
     /// Server whose every command is `handle`, to test the connection loop.
@@ -331,7 +400,8 @@ mod tests {
     }
 
     async fn call(text: &str) -> Value {
-        let mut ws = connect(server().await, None).await.unwrap();
+        let (addr, _t) = server().await;
+        let mut ws = connect(addr, None).await.unwrap();
         ws.send(WsMessage::text(text)).await.unwrap();
         let reply = ws.next().await.unwrap().unwrap();
         serde_json::from_str(reply.to_text().unwrap()).unwrap()
@@ -387,7 +457,8 @@ mod tests {
 
     #[tokio::test]
     async fn replies_keep_their_ids_across_concurrent_requests() {
-        let mut ws = connect(server().await, None).await.unwrap();
+        let (addr, _t) = server().await;
+        let mut ws = connect(addr, None).await.unwrap();
         for id in 1..=10 {
             let req = json!({"jsonrpc": "2.0", "id": id, "method": "app.hello",
                 "params": {"protocol_version": 1, "client": "test"}});
@@ -519,14 +590,61 @@ mod tests {
 
     #[tokio::test]
     async fn stream_commands_get_the_connection_sink() {
-        // `app.subscribe` is a stub until the core lands; it must still be routed.
-        let r = call(r#"{"jsonrpc":"2.0","id":2,"method":"app.subscribe","params":{"topics":["task.stream"]}}"#).await;
-        assert_eq!(r["error"]["data"]["code"], "not_implemented");
+        let r = call(r#"{"jsonrpc":"2.0","id":2,"method":"app.subscribe","params":{"topics":["task.stream","x"]}}"#).await;
+        assert_eq!(r["result"]["topics"], json!(["task.stream"]));
+    }
+
+    #[tokio::test]
+    async fn no_native_confirmation_on_the_server() {
+        use oly_core::Host;
+        let err = ServerHost.confirm(String::new(), String::new()).await.unwrap_err();
+        assert_eq!(err.code, "confirmation_unavailable");
+        assert_eq!(ServerHost.open_url("https://x.example").unwrap_err().code, "confirmation_unavailable");
+    }
+
+    /// The same turn as `oly-desktop`'s `turn_events_over_the_channel`: the two
+    /// transports must deliver the same events (plan §1, tests b4).
+    #[tokio::test]
+    async fn turn_events_over_websocket() {
+        let (addr, _t) = server().await;
+        let mut ws = connect(addr, None).await.unwrap();
+        let mut id = 0;
+        let mut rpc = async |ws: &mut tokio_tungstenite::WebSocketStream<_>, method: &str, params: Value| {
+            id += 1;
+            let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+            ws.send(WsMessage::text(req.to_string())).await.unwrap();
+            id
+        };
+        rpc(&mut ws, "app.subscribe", json!({"topics": oly_core::FAMILIES})).await;
+        let detect = rpc(&mut ws, "provider.detect_local", json!({"endpoint": null})).await;
+        let (mut events, mut provider, mut done) = (Vec::new(), None, false);
+        while !done {
+            let msg = tokio::time::timeout(Duration::from_secs(10), ws.next()).await;
+            let v: Value =
+                serde_json::from_str(msg.unwrap().unwrap().unwrap().to_text().unwrap()).unwrap();
+            if v["method"] == "event" {
+                let e: CoreEvent = serde_json::from_value(v["params"].clone()).unwrap();
+                done = matches!(e.data, oly_api::EventData::UsageRecorded(_));
+                events.push(e);
+            } else if v["id"] == detect {
+                let pid = v["result"]["providers"][0]["id"].clone();
+                provider = Some(pid.clone());
+                rpc(
+                    &mut ws,
+                    "chat.send",
+                    json!({"thread_id": null, "text": "oi", "reasoning": null,
+                        "model": {"provider_id": pid, "model_id": "fake-model"}}),
+                )
+                .await;
+            }
+        }
+        assert!(provider.is_some());
+        assert_eq!(transcript(&events), oly_core::fake::expected_echo_transcript("oi"));
     }
 
     #[tokio::test]
     async fn foreign_origin_is_refused() {
-        let addr = server().await;
+        let (addr, _t) = server().await;
         for origin in [
             "https://evil.example".to_owned(),
             "null".to_owned(),
@@ -544,7 +662,7 @@ mod tests {
 
     #[tokio::test]
     async fn allowed_origins_are_accepted() {
-        let addr = server().await;
+        let (addr, _t) = server().await;
         connect(addr, Some(&format!("http://{addr}")))
             .await
             .unwrap();

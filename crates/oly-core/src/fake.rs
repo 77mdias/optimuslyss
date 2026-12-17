@@ -349,3 +349,48 @@ impl Drop for TestCore {
 pub fn temp_dir() -> std::path::PathBuf {
     std::env::temp_dir().join(crate::new_id("oly-core-test"))
 }
+
+/// What one turn looked like on the wire, without timing (batch boundaries,
+/// `at`, ids): the streamed text, the final status and the usage record. The
+/// host tests compare it across the two transports.
+#[cfg(any(test, feature = "test-util"))]
+pub fn transcript(events: &[crate::CoreEvent]) -> serde_json::Value {
+    use oly_domain::events::EventData;
+    let mut text = String::new();
+    let mut out = serde_json::json!({});
+    for e in events {
+        match &e.data {
+            EventData::TaskStream(b) => b.deltas.iter().for_each(|d| text.push_str(&d.text)),
+            EventData::TaskUpdated(u) => out["updated"] = serde_json::json!(u.status),
+            EventData::UsageRecorded(u) => {
+                out["usage"] = serde_json::json!({
+                    "billing": u.billing,
+                    "usage": u.usage,
+                    "est_cost_musd": u.est_cost_musd,
+                })
+            }
+            _ => {}
+        }
+    }
+    out["text"] = text.into();
+    out
+}
+
+/// `transcript` of a turn answered by the echo script to `text` on a local provider.
+#[cfg(any(test, feature = "test-util"))]
+pub fn expected_echo_transcript(text: &str) -> serde_json::Value {
+    let answer = format!("Eco: {text}");
+    serde_json::json!({
+        "text": answer,
+        "updated": "done",
+        "usage": {
+            "billing": "local",
+            "usage": {
+                "input": text.len().div_ceil(4),
+                "output": answer.chars().count().div_ceil(4),
+                "cache_read": 0, "cache_write": 0, "reasoning": 0,
+            },
+            "est_cost_musd": 0,
+        },
+    })
+}

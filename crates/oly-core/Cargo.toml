@@ -29,6 +29,7 @@ serde_json.workspace = true
 tokio = { version = "1.54.1", features = ["rt", "sync", "time", "macros"] }
 tokio-util = { version = "0.7.20", default-features = false }
 tracing = "0.1.44"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
 url = "2.5.9"
 zeroize = "1.9.2"
 
@@ -36,5 +37,4 @@ zeroize = "1.9.2"
 rustix = { version = "1.1.6", default-features = false, features = ["std", "process"] }
 
 [dev-dependencies]
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time", "test-util"] }

@@ -61,6 +61,53 @@ pub trait Connector: Send + Sync + 'static {
     fn local_owner(&self, base_url: &str) -> BoxFuture<'_, SocketOwner>;
 }
 
+/// The connector a host uses: the fake endpoint when `OLY_FAKE_PROVIDER=1` in
+/// a debug build (dev demo), else [`NoConnector`].
+///
+/// shortcut: the HTTP connector over `oly-providers` (`HttpProvider`, `BaseUrl`,
+/// local discovery) replaces `NoConnector` when that slice (PR #26) lands.
+pub fn default_connector() -> Arc<dyn Connector> {
+    if cfg!(debug_assertions) && std::env::var("OLY_FAKE_PROVIDER").is_ok_and(|v| v == "1") {
+        tracing::warn!("OLY_FAKE_PROVIDER=1: model calls go to the offline fake endpoint");
+        return Arc::new(crate::fake::FakeConnector::new());
+    }
+    Arc::new(NoConnector)
+}
+
+/// No model endpoint yet: adding a key fails, local discovery finds nothing.
+pub struct NoConnector;
+
+impl Connector for NoConnector {
+    fn endpoint(&self, _vendor: Vendor, _base_url: Option<&str>) -> Result<Endpoint, ApiError> {
+        Err(ApiError::new("not_implemented"))
+    }
+
+    fn connect(
+        &self,
+        _vendor: Vendor,
+        _base_url: &str,
+        _key: Option<SecretValue>,
+    ) -> Result<Arc<dyn ModelProvider>, ProviderError> {
+        Err(ProviderError {
+            kind: ProviderErrorKind::Protocol,
+            status: None,
+            detail: "no HTTP client in this build yet".into(),
+            retry_after_ms: None,
+        })
+    }
+
+    fn detect_local(
+        &self,
+        _endpoint: Option<(Vendor, String, u16)>,
+    ) -> BoxFuture<'_, Result<Vec<LocalFound>, ApiError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn local_owner(&self, _base_url: &str) -> BoxFuture<'_, SocketOwner> {
+        Box::pin(async { SocketOwner::Unknown })
+    }
+}
+
 /// What the error happened in, for the codes of plan §4.
 #[derive(Debug, Clone)]
 pub struct ErrorContext {

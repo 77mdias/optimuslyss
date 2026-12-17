@@ -27,7 +27,7 @@ mod vault;
 mod tests;
 
 pub use chat::Sent;
-pub use connector::{Connector, Endpoint, LocalFound, SocketOwner};
+pub use connector::{Connector, Endpoint, LocalFound, SocketOwner, default_connector};
 pub use hub::{EventHub, FAMILIES};
 pub use oly_catalog;
 pub use oly_domain::ApiError;
@@ -36,7 +36,7 @@ pub use oly_providers::RemoteModel;
 pub use oly_secrets;
 pub use oly_store::repo;
 pub use providers::ProviderView;
-pub use util::{harden_process, iso, new_id, now_iso};
+pub use util::{harden_process, init_logging, iso, new_id, now_iso};
 
 /// What only the host can do: native dialogs and the system browser.
 pub trait Host: Send + Sync + 'static {

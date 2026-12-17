@@ -68,6 +68,19 @@ pub fn harden_process() {
     }
 }
 
+/// Logs go to stderr through the redactor, and so does a panic message (req. 8).
+/// Level from `OLY_LOG` (`info` by default).
+pub fn init_logging(redactor: &oly_secrets::Redactor) {
+    let r = redactor.clone();
+    let filter = tracing_subscriber::EnvFilter::try_from_env("OLY_LOG")
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(move || r.writer(std::io::stderr()))
+        .try_init();
+    redactor.install_panic_hook();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
