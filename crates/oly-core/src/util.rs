@@ -133,7 +133,9 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Ok(m) = std::fs::symlink_metadata(path)
         && m.uid() != rustix::process::getuid().as_raw()
     {
-        return Err(std::io::Error::other("the report path belongs to another user"));
+        return Err(std::io::Error::other(
+            "the report path belongs to another user",
+        ));
     }
     let name = path
         .file_name()

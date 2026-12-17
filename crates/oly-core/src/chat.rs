@@ -144,7 +144,10 @@ impl Core {
                 .await
         };
         if let Err(e) = saved {
-            self.turns.lock().unwrap_or_else(|e| e.into_inner()).remove(&task_id);
+            self.turns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&task_id);
             return Err(match e {
                 oly_store::StoreError::Sqlite(rusqlite::Error::InvalidParameterName(f))
                     if f == "thread_id" =>
@@ -177,7 +180,10 @@ impl Core {
     /// The turn task died (panic): fail the task and its message, free the thread.
     pub(crate) async fn crashed(&self, sent: Sent) {
         tracing::error!(task_id = %sent.task_id, "turn task panicked");
-        self.turns.lock().unwrap_or_else(|e| e.into_inner()).remove(&sent.task_id);
+        self.turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&sent.task_id);
         self.hub.forget(&format!("task.stream:{}", sent.task_id));
         let error = ApiError::new("internal");
         let (tsk, msg, e) = (
@@ -191,7 +197,9 @@ impl Core {
             .store
             .write(move |tx| {
                 let status: String =
-                    tx.query_row("SELECT status FROM tasks WHERE id = ?1", [&tsk], |r| r.get(0))?;
+                    tx.query_row("SELECT status FROM tasks WHERE id = ?1", [&tsk], |r| {
+                        r.get(0)
+                    })?;
                 if status != "running" {
                     return Ok(false);
                 }
@@ -296,7 +304,12 @@ impl Core {
 
     /// `task.cancel`: a finished or unknown task is a no-op.
     pub fn task_cancel(&self, task_id: &str) {
-        if let Some(r) = self.turns.lock().unwrap_or_else(|e| e.into_inner()).get(task_id) {
+        if let Some(r) = self
+            .turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(task_id)
+        {
             r.token.cancel();
         }
     }
@@ -575,7 +588,10 @@ impl Core {
                 Ok(())
             })
             .await;
-        self.turns.lock().unwrap_or_else(|e| e.into_inner()).remove(&sent.task_id);
+        self.turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&sent.task_id);
         let (status, message_id, error) = match saved {
             Ok(()) => (status, Some(agent_msg), error),
             Err(e) => (TaskStatus::Failed, None, Some(store_err(e))),

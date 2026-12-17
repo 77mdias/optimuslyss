@@ -364,7 +364,10 @@ mod tests {
         )
         .await;
         // Call 0 is the start; call 1 is the first delta.
-        assert_eq!(batches[0].first_at, std::time::UNIX_EPOCH + Duration::from_secs(1001));
+        assert_eq!(
+            batches[0].first_at,
+            std::time::UNIX_EPOCH + Duration::from_secs(1001)
+        );
     }
 
     #[tokio::test(start_paused = true)]

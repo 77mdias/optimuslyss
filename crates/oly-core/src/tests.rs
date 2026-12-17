@@ -403,7 +403,11 @@ async fn the_crash_watcher_never_rewrites_a_finished_turn() {
     let t = TestCore::start().await;
     let ev = subscribe(&t.core);
     let pid = local(&t).await;
-    let sent = t.core.chat_send(None, "oi".into(), model(&pid, "m"), None).await.unwrap();
+    let sent = t
+        .core
+        .chat_send(None, "oi".into(), model(&pid, "m"), None)
+        .await
+        .unwrap();
     assert_eq!(finished(&ev, &sent.task_id).await.status, TaskStatus::Done);
     t.core.crashed(sent.clone()).await;
     let updates = ev
@@ -413,7 +417,11 @@ async fn the_crash_watcher_never_rewrites_a_finished_turn() {
         .filter(|e| matches!(&e.data, EventData::TaskUpdated(u) if u.task_id == sent.task_id))
         .count();
     assert_eq!(updates, 1);
-    let page = t.core.chat_history(sent.thread_id, None, None).await.unwrap();
+    let page = t
+        .core
+        .chat_history(sent.thread_id, None, None)
+        .await
+        .unwrap();
     assert_eq!(page.items[1].body.turn.as_ref().unwrap()["status"], "done");
 }
 
@@ -925,7 +933,8 @@ async fn canary_secret_never_leaves_the_core() {
     std::fs::create_dir(&dir).unwrap();
     {
         let db = rusqlite::Connection::open(dir.join("oly.db")).unwrap();
-        db.execute_batch("CREATE TABLE seed (x); INSERT INTO seed VALUES (1);").unwrap();
+        db.execute_batch("CREATE TABLE seed (x); INSERT INTO seed VALUES (1);")
+            .unwrap();
     }
     #[cfg(unix)]
     {
