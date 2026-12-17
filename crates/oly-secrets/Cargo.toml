@@ -10,3 +10,29 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+aho-corasick = "1.1.5"
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
+base64 = "0.23.1"
+chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
+getrandom = "0.4"
+hkdf = "0.13.0"
+hmac = "0.13.0"
+keyring-core = "1.1.0"
+oly-domain = { version = "0.0.0", path = "../oly-domain" }
+regex = "1.13.2"
+secrecy = "0.10.3"
+sha2 = "0.11.3"
+tokio = { version = "1.54.2", default-features = false, features = ["rt", "sync"] }
+zeroize = "1.9.2"
+
+[dev-dependencies]
+static_assertions = "1.1.0"
+tokio = { version = "1.54.2", features = ["rt", "macros", "rt-multi-thread"] }
+
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
+zbus-secret-service-keyring-store = { version = "1.0.1", features = ["crypto-rust"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-native-keyring-store = { version = "1.1.0", default-features = false }
