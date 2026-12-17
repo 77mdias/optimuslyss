@@ -1,14 +1,16 @@
 //! How the core reaches model endpoints, and how provider failures become `ApiError`s.
 //!
-//! [`Connector`] is the seam over `oly-providers`: the HTTP implementation
-//! (`HttpProvider`, `BaseUrl`, local discovery) plugs in here; tests and the dev
-//! demo use [`crate::fake::FakeConnector`].
+//! [`Connector`] is the seam over `oly-providers`: [`HttpConnector`] in the hosts,
+//! [`crate::fake::FakeConnector`] in tests and the dev demo.
 
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use oly_domain::{ApiError, Vendor};
-use oly_providers::{ModelProvider, ProviderError, ProviderErrorKind};
+use oly_providers::{
+    AddrClass, BaseUrl, HttpProvider, Limits, ModelProvider, ProviderConfig, ProviderError,
+    ProviderErrorKind, ReasoningWire, SocketOwner,
+};
 use oly_secrets::SecretValue;
 
 /// A validated base URL.
@@ -22,14 +24,6 @@ pub struct Endpoint {
     pub host: String,
 }
 
-/// Who owns a local listening socket (decision D6).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SocketOwner {
-    SameUser,
-    OtherUser,
-    Unknown,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalFound {
     pub vendor: Vendor,
@@ -37,18 +31,29 @@ pub struct LocalFound {
     pub owner: SocketOwner,
 }
 
+/// What a client needs; `key` is `None` for local providers.
+pub struct ConnectRequest<'a> {
+    pub vendor: Vendor,
+    pub base_url: &'a str,
+    pub key: Option<SecretValue>,
+    /// Stored with the provider after its first connection (S-11, anti-rebinding).
+    pub address_class: Option<AddrClass>,
+    /// What each reasoning level becomes on the wire, from the catalog (D11).
+    pub reasoning: ReasoningWire,
+}
+
+pub struct Client {
+    pub model: Arc<dyn ModelProvider>,
+    /// The address class once the first request pinned it, to store.
+    pub pinned: Arc<dyn Fn() -> Option<AddrClass> + Send + Sync>,
+}
+
 pub trait Connector: Send + Sync + 'static {
     /// The vendor's default endpoint, or `base_url` checked against the `BaseUrl`
     /// rules; `invalid_base_url` otherwise.
     fn endpoint(&self, vendor: Vendor, base_url: Option<&str>) -> Result<Endpoint, ApiError>;
 
-    /// A client for one provider; `key` is `None` for local ones.
-    fn connect(
-        &self,
-        vendor: Vendor,
-        base_url: &str,
-        key: Option<SecretValue>,
-    ) -> Result<Arc<dyn ModelProvider>, ProviderError>;
+    fn connect(&self, req: ConnectRequest<'_>) -> Result<Client, ProviderError>;
 
     /// Probes loopback (`None`) or the endpoint the user typed (plan §6).
     fn detect_local(
@@ -61,50 +66,92 @@ pub trait Connector: Send + Sync + 'static {
     fn local_owner(&self, base_url: &str) -> BoxFuture<'_, SocketOwner>;
 }
 
-/// The connector a host uses: the fake endpoint when `OLY_FAKE_PROVIDER=1` in
-/// a debug build (dev demo), else [`NoConnector`].
-///
-/// shortcut: the HTTP connector over `oly-providers` (`HttpProvider`, `BaseUrl`,
-/// local discovery) replaces `NoConnector` when that slice (PR #26) lands.
+/// The connector a host uses: [`HttpConnector`], or the offline fake endpoint
+/// when `OLY_FAKE_PROVIDER=1` in a debug build (dev demo).
 pub fn default_connector() -> Arc<dyn Connector> {
     if cfg!(debug_assertions) && std::env::var("OLY_FAKE_PROVIDER").is_ok_and(|v| v == "1") {
         tracing::warn!("OLY_FAKE_PROVIDER=1: model calls go to the offline fake endpoint");
         return Arc::new(crate::fake::FakeConnector::new());
     }
-    Arc::new(NoConnector)
+    Arc::new(HttpConnector)
 }
 
-/// No model endpoint yet: adding a key fails, local discovery finds nothing.
-pub struct NoConnector;
+/// `oly-providers`: `HttpProvider` (Anthropic, OpenAI-compatible, Gemini), the
+/// `BaseUrl` rules and the loopback discovery.
+pub struct HttpConnector;
 
-impl Connector for NoConnector {
-    fn endpoint(&self, _vendor: Vendor, _base_url: Option<&str>) -> Result<Endpoint, ApiError> {
-        Err(ApiError::new("not_implemented"))
+impl Connector for HttpConnector {
+    fn endpoint(&self, vendor: Vendor, base_url: Option<&str>) -> Result<Endpoint, ApiError> {
+        let url = match base_url {
+            Some(u) => BaseUrl::parse(u).ok(),
+            None => oly_providers::default_base_url(vendor),
+        }
+        .ok_or_else(|| ApiError::new("invalid_base_url"))?;
+        Ok(Endpoint {
+            base_url: url.as_str().to_owned(),
+            origin: url.origin(),
+            host: url.host().to_owned(),
+        })
     }
 
-    fn connect(
-        &self,
-        _vendor: Vendor,
-        _base_url: &str,
-        _key: Option<SecretValue>,
-    ) -> Result<Arc<dyn ModelProvider>, ProviderError> {
-        Err(ProviderError {
-            kind: ProviderErrorKind::Protocol,
+    fn connect(&self, req: ConnectRequest<'_>) -> Result<Client, ProviderError> {
+        let base_url = BaseUrl::parse(req.base_url).map_err(|_| ProviderError {
+            kind: ProviderErrorKind::InvalidRequest,
             status: None,
-            detail: "no HTTP client in this build yet".into(),
+            detail: oly_providers::UntrustedDetail::new("stored base URL no longer valid"),
             retry_after_ms: None,
+        })?;
+        let p = HttpProvider::new(ProviderConfig {
+            vendor: req.vendor,
+            base_url,
+            api_key: req.key.map(|k| k.expose().to_owned().into()),
+            reasoning: Some(req.reasoning),
+            limits: Limits::default(),
+            address_class: req.address_class,
+        })?;
+        let pinned = p.clone();
+        Ok(Client {
+            model: Arc::new(p),
+            pinned: Arc::new(move || pinned.address_class()),
         })
     }
 
     fn detect_local(
         &self,
-        _endpoint: Option<(Vendor, String, u16)>,
+        endpoint: Option<(Vendor, String, u16)>,
     ) -> BoxFuture<'_, Result<Vec<LocalFound>, ApiError>> {
-        Box::pin(async { Ok(Vec::new()) })
+        let found = |s: oly_providers::LocalServer| LocalFound {
+            vendor: s.vendor,
+            base_url: s.base_url.as_str().to_owned(),
+            owner: s.owner,
+        };
+        Box::pin(async move {
+            match endpoint {
+                None => Ok(oly_providers::detect_local()
+                    .await
+                    .into_iter()
+                    .map(found)
+                    .collect()),
+                Some((vendor, host, port)) => {
+                    match oly_providers::probe_local(vendor, &host, port).await {
+                        Ok(Some(s)) => Ok(vec![found(s)]),
+                        Ok(None) => {
+                            let mut e = ApiError::new("local_unreachable").with_param("host", host);
+                            e.retryable = true;
+                            Err(e)
+                        }
+                        Err(_) => Err(ApiError::new("invalid_base_url")),
+                    }
+                }
+            }
+        })
     }
 
-    fn local_owner(&self, _base_url: &str) -> BoxFuture<'_, SocketOwner> {
-        Box::pin(async { SocketOwner::Unknown })
+    fn local_owner(&self, base_url: &str) -> BoxFuture<'_, SocketOwner> {
+        let owner = BaseUrl::parse(base_url)
+            .map(|b| oly_providers::socket_owner_of(&b))
+            .unwrap_or(SocketOwner::Unknown);
+        Box::pin(async move { owner })
     }
 }
 
@@ -193,7 +240,7 @@ mod tests {
         ProviderError {
             kind,
             status,
-            detail: "sk-canary-detail".into(),
+            detail: oly_providers::UntrustedDetail::new("sk-canary-detail"),
             retry_after_ms: Some(1500),
         }
     }

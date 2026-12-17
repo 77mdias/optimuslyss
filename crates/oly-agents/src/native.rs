@@ -11,6 +11,7 @@ use oly_domain::TokenUsage;
 use oly_domain::events::{StreamDelta, StreamKind};
 use oly_providers::{
     FinishReason, ModelProvider, ProviderError, ProviderErrorKind, ProviderEvent, TurnRequest,
+    UntrustedDetail,
 };
 use oly_secrets::Redactor;
 use tokio_util::sync::CancellationToken;
@@ -85,7 +86,7 @@ pub async fn run_turn(
                     error: ProviderError {
                         kind: ProviderErrorKind::Protocol,
                         status: None,
-                        detail: "stream ended without a finish".into(),
+                        detail: UntrustedDetail::new("stream ended without a finish"),
                         retry_after_ms: None,
                     },
                     after_first_byte: got_any,
@@ -324,7 +325,7 @@ mod tests {
         let err = ProviderError {
             kind: ProviderErrorKind::Network,
             status: None,
-            detail: String::new(),
+            detail: UntrustedDetail::new(""),
             retry_after_ms: None,
         };
         let (out, _) = run(

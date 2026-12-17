@@ -11,8 +11,9 @@ use oly_store::repo::{Page, agents, messages, tasks, threads, usage};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use crate::connector::{SocketOwner, provider_error};
+use crate::connector::provider_error;
 use crate::{Core, iso, new_id, now_iso, store_err};
+use oly_providers::SocketOwner;
 
 /// What `chat.send` returns.
 #[derive(Debug, Clone)]
@@ -280,7 +281,7 @@ impl Core {
                         cx.after_first_byte = *after_first_byte;
                         tracing::warn!(
                             status = ?error.status,
-                            detail = %self.redactor.redact(&error.detail),
+                            detail = %error.detail.redact_with(|t| self.redactor.redact(t)),
                             "turn failed"
                         );
                         let mut e = provider_error(error, &cx);
@@ -350,26 +351,28 @@ impl Core {
             .get(&task_id)
             .map(|r| r.partial.clone())
             .unwrap_or_default();
-        Ok(native::run_turn(&*client, req, token, &self.redactor, |b| {
-            {
-                let mut partial = partial.lock().unwrap();
-                for d in &b.deltas {
-                    match d.kind {
-                        StreamKind::Reasoning => partial.1.push_str(&d.text),
-                        _ => partial.0.push_str(&d.text),
+        Ok(
+            native::run_turn(&*client.model, req, token, &self.redactor, |b| {
+                {
+                    let mut partial = partial.lock().unwrap();
+                    for d in &b.deltas {
+                        match d.kind {
+                            StreamKind::Reasoning => partial.1.push_str(&d.text),
+                            _ => partial.0.push_str(&d.text),
+                        }
                     }
                 }
-            }
-            self.hub.publish(
-                topic,
-                iso(b.first_at),
-                EventData::TaskStream(StreamBatch {
-                    task_id: task_id.clone(),
-                    deltas: b.deltas,
-                }),
-            );
-        })
-        .await)
+                self.hub.publish(
+                    topic,
+                    iso(b.first_at),
+                    EventData::TaskStream(StreamBatch {
+                        task_id: task_id.clone(),
+                        deltas: b.deltas,
+                    }),
+                );
+            })
+            .await,
+        )
     }
 
     /// Whole thread, oldest first, text only (M1: no compaction).

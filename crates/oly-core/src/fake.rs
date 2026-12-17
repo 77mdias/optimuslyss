@@ -14,10 +14,10 @@ use oly_providers::{
     FinishReason, ModelProvider, ProviderError, ProviderErrorKind, ProviderEvent, RemoteModel,
     Role, TurnRequest,
 };
-use oly_secrets::SecretValue;
 
 use crate::Host;
-use crate::connector::{Connector, Endpoint, LocalFound, SocketOwner};
+use crate::connector::{Client, ConnectRequest, Connector, Endpoint, LocalFound};
+use oly_providers::SocketOwner;
 
 /// One step of a scripted turn.
 #[derive(Debug, Clone)]
@@ -101,18 +101,17 @@ impl Connector for FakeConnector {
         })
     }
 
-    fn connect(
-        &self,
-        _vendor: Vendor,
-        _base_url: &str,
-        key: Option<SecretValue>,
-    ) -> Result<Arc<dyn ModelProvider>, ProviderError> {
-        Ok(Arc::new(FakeProvider {
-            shared: self.0.clone(),
-            bad_key: key
-                .filter(|k| k.expose().contains("invalid"))
-                .map(|k| k.expose().to_owned()),
-        }))
+    fn connect(&self, req: ConnectRequest<'_>) -> Result<Client, ProviderError> {
+        Ok(Client {
+            model: Arc::new(FakeProvider {
+                shared: self.0.clone(),
+                bad_key: req
+                    .key
+                    .filter(|k| k.expose().contains("invalid"))
+                    .map(|k| k.expose().to_owned()),
+            }),
+            pinned: Arc::new(|| Some(oly_providers::AddrClass::Public)),
+        })
     }
 
     fn detect_local(
@@ -151,7 +150,9 @@ impl ModelProvider for FakeProvider {
             Some(key) => Err(ProviderError {
                 kind: ProviderErrorKind::Auth,
                 status: Some(401),
-                detail: format!("Incorrect API key provided: {key}"),
+                detail: oly_providers::UntrustedDetail::new(format!(
+                    "Incorrect API key provided: {key}"
+                )),
                 retry_after_ms: None,
             }),
             None => {

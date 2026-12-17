@@ -5,12 +5,12 @@ use std::time::Duration;
 
 use oly_domain::events::{EventData, ProviderStatusChange};
 use oly_domain::{ApiError, Billing, ProviderKind, ProviderStatus, Vendor};
-use oly_providers::{ModelProvider, RemoteModel};
+use oly_providers::{AddrClass, ModelProvider, RemoteModel, SocketOwner};
 use oly_secrets::{SecretAad, SecretValue, dedup_mac};
 use oly_store::repo::{providers, secrets};
 use serde_json::json;
 
-use crate::connector::{ErrorContext, SocketOwner, provider_error, vendor_name};
+use crate::connector::{Client, ConnectRequest, ErrorContext, provider_error, vendor_name};
 use crate::{Core, is_constraint, new_id, now_iso, store_err};
 
 const SECRET_KIND: &str = "api_key";
@@ -144,15 +144,17 @@ impl Core {
             adding: true,
             after_first_byte: false,
         };
+        let pin = existing.as_ref().and_then(address_class);
         let client = self
-            .connector
             .connect(
                 vendor,
                 &endpoint.base_url,
                 Some(SecretValue::new(key.expose().to_owned())),
+                pin,
             )
             .map_err(|e| provider_error(&e, &cx))?;
-        list_models(&*client, &cx, &self.redactor).await?;
+        list_models(&*client.model, &cx, &self.redactor).await?;
+        let pinned = (client.pinned)();
 
         let secret_id = own_secret.unwrap_or_else(|| new_id("sec"));
         let sealed = keys
@@ -196,7 +198,7 @@ impl Core {
             secret_id: Some(secret_id),
             status: ProviderStatus::Connected,
             status_detail: None,
-            config: json!({}),
+            config: json!({"address_class": pinned}),
         };
         let repaste = existing.is_some();
         let saved = self
@@ -290,15 +292,17 @@ impl Core {
     pub async fn provider_test(&self, id: &str) -> Result<ProviderView, ApiError> {
         let p = self.provider(id).await?;
         match self.client(&p).await {
-            Ok((client, cx)) => match list_models(&*client, &cx, &self.redactor).await {
+            Ok((client, cx)) => match list_models(&*client.model, &cx, &self.redactor).await {
                 Ok(_) => {
-                    if p.kind == ProviderKind::Local && !confirmed_by_user(&p) {
-                        let id = p.id.clone();
-                        self.store
-                            .write(move |tx| set_config(tx, &id, &json!({"confirmed": "user"})))
-                            .await
-                            .map_err(store_err)?;
+                    let mut patch = json!({"address_class": (client.pinned)()});
+                    if p.kind == ProviderKind::Local {
+                        patch["confirmed"] = "user".into();
                     }
+                    let id = p.id.clone();
+                    self.store
+                        .write(move |tx| merge_config(tx, &id, &patch))
+                        .await
+                        .map_err(store_err)?;
                     self.set_status(&p.id, ProviderStatus::Connected, None)
                         .await?;
                 }
@@ -345,7 +349,10 @@ impl Core {
     pub async fn models(&self, id: &str) -> Result<(Vendor, Vec<RemoteModel>), ApiError> {
         let p = self.provider(id).await?;
         let (client, cx) = self.client(&p).await?;
-        Ok((p.vendor, list_models(&*client, &cx, &self.redactor).await?))
+        Ok((
+            p.vendor,
+            list_models(&*client.model, &cx, &self.redactor).await?,
+        ))
     }
 
     pub(crate) async fn provider(&self, id: &str) -> Result<providers::Provider, ApiError> {
@@ -370,7 +377,7 @@ impl Core {
     pub(crate) async fn client(
         &self,
         p: &providers::Provider,
-    ) -> Result<(Arc<dyn ModelProvider>, ErrorContext), ApiError> {
+    ) -> Result<(Client, ErrorContext), ApiError> {
         let base_url = p.base_url.clone().unwrap_or_default();
         let endpoint = self.connector.endpoint(p.vendor, Some(&base_url))?;
         let key = match &p.secret_id {
@@ -385,10 +392,30 @@ impl Core {
             after_first_byte: false,
         };
         let client = self
-            .connector
-            .connect(p.vendor, &endpoint.base_url, key)
+            .connect(p.vendor, &endpoint.base_url, key, address_class(p))
             .map_err(|e| provider_error(&e, &cx))?;
         Ok((client, cx))
+    }
+
+    /// With the catalog's reasoning mapping for this vendor (D11).
+    fn connect(
+        &self,
+        vendor: Vendor,
+        base_url: &str,
+        key: Option<SecretValue>,
+        address_class: Option<AddrClass>,
+    ) -> Result<Client, oly_providers::ProviderError> {
+        let catalog = self.catalog.clone();
+        self.connector.connect(ConnectRequest {
+            vendor,
+            base_url,
+            key,
+            address_class,
+            reasoning: Arc::new(move |model, effort| {
+                let wire = catalog.model_meta(vendor, model)?.reasoning_wire(effort)?;
+                Some(serde_json::Value::Object(wire.clone()))
+            }),
+        })
     }
 
     async fn open_secret(&self, secret_id: &str, origin: &str) -> Result<SecretValue, ApiError> {
@@ -486,12 +513,16 @@ async fn list_models(
     redactor: &oly_secrets::Redactor,
 ) -> Result<Vec<RemoteModel>, ApiError> {
     match tokio::time::timeout(LIST_TIMEOUT, client.list_models()).await {
+        // A local server with nothing pulled cannot answer a turn (plan §4).
+        Ok(Ok(models)) if models.is_empty() && cx.local => {
+            Err(ApiError::new("local_no_models").with_param("host", &cx.host))
+        }
         Ok(Ok(models)) => Ok(models),
         Ok(Err(e)) => {
             tracing::warn!(
                 vendor = %vendor_name(cx.vendor),
                 status = ?e.status,
-                detail = %redactor.redact(&e.detail),
+                detail = %e.detail.redact_with(|t| redactor.redact(t)),
                 "model list failed"
             );
             Err(provider_error(&e, cx))
@@ -524,15 +555,20 @@ fn default_label(v: Vendor) -> &'static str {
     }
 }
 
+/// The address class pinned at the first connection (S-11).
+fn address_class(p: &providers::Provider) -> Option<AddrClass> {
+    serde_json::from_value(p.config["address_class"].clone()).ok()
+}
+
 /// shortcut: `oly_store::repo::providers` has no config update yet; move it there.
-fn set_config(
+fn merge_config(
     tx: &rusqlite::Connection,
     id: &str,
-    config: &serde_json::Value,
+    patch: &serde_json::Value,
 ) -> rusqlite::Result<()> {
     tx.execute(
-        "UPDATE providers SET config = ?2 WHERE id = ?1",
-        rusqlite::params![id, config.to_string()],
+        "UPDATE providers SET config = json_patch(config, ?2) WHERE id = ?1",
+        rusqlite::params![id, patch.to_string()],
     )
     .map(drop)
 }

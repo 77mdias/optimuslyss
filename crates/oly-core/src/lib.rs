@@ -27,12 +27,15 @@ mod vault;
 mod tests;
 
 pub use chat::Sent;
-pub use connector::{Connector, Endpoint, LocalFound, SocketOwner, default_connector};
+pub use connector::{
+    Client, ConnectRequest, Connector, Endpoint, HttpConnector, LocalFound, default_connector,
+};
 pub use hub::{EventHub, FAMILIES};
 pub use oly_catalog;
 pub use oly_domain::ApiError;
 pub use oly_domain::events::{CoreEvent, EventSink};
 pub use oly_providers::RemoteModel;
+pub use oly_providers::SocketOwner;
 pub use oly_secrets;
 pub use oly_store::repo;
 pub use providers::ProviderView;
@@ -87,7 +90,7 @@ pub struct Core {
     store: Store,
     hub: EventHub,
     vault: vault::Vault,
-    catalog: Catalog,
+    catalog: Arc<Catalog>,
     connector: Arc<dyn Connector>,
     host: Arc<dyn Host>,
     redactor: Redactor,
@@ -126,7 +129,7 @@ impl Core {
             hub: EventHub::default(),
             vault,
             // M1: the embedded copy only (D4); the download arrives in M2.
-            catalog: Catalog::embedded(),
+            catalog: Arc::new(Catalog::embedded()),
             connector: config.connector,
             host: config.host,
             redactor: config.redactor,

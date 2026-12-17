@@ -369,7 +369,7 @@ async fn provider_failures_map_to_plan_codes() {
         Step::Error(ProviderError {
             kind: ProviderErrorKind::Timeout,
             status: None,
-            detail: String::new(),
+            detail: oly_providers::UntrustedDetail::new(""),
             retry_after_ms: None,
         }),
     ]);
@@ -816,7 +816,7 @@ async fn canary_secret_never_leaves_the_core() {
         Step::Error(ProviderError {
             kind: ProviderErrorKind::Network,
             status: None,
-            detail: format!("connection reset, key {CANARY}"),
+            detail: oly_providers::UntrustedDetail::new(format!("connection reset, key {CANARY}")),
             retry_after_ms: None,
         }),
     ]);
@@ -885,4 +885,124 @@ impl std::io::Write for LogBuf {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+/// Minimal Ollama: `/api/version` (recognition), `/v1/models` and an SSE turn.
+async fn fake_ollama() -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_lowercase();
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0);
+                while buf.len() < head_end + len {
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let path = head.split_whitespace().nth(1).unwrap_or("").to_owned();
+                let (ctype, body) = match path.as_str() {
+                    "/api/version" => ("application/json", r#"{"version":"0.9.0"}"#.to_owned()),
+                    "/v1/models" => (
+                        "application/json",
+                        r#"{"object":"list","data":[{"id":"llama3.2:3b","object":"model"}]}"#.to_owned(),
+                    ),
+                    "/v1/chat/completions" => (
+                        "text/event-stream",
+                        [
+                            r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":"Olá do "},"finish_reason":null}]}"#,
+                            r#"{"choices":[{"index":0,"delta":{"content":"Ollama"},"finish_reason":null}]}"#,
+                            r#"{"choices":[{"index":0,"delta":{"content":""},"finish_reason":"stop"}]}"#,
+                            r#"{"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":4,"total_tokens":15}}"#,
+                            "[DONE]",
+                        ]
+                        .map(|d| format!("data: {d}\n\n"))
+                        .concat(),
+                    ),
+                    _ => ("text/plain", String::new()),
+                };
+                let status = if body.is_empty() {
+                    "404 Not Found"
+                } else {
+                    "200 OK"
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    port
+}
+
+/// The real `HttpConnector` (oly-providers) end to end: manual local endpoint,
+/// model list, a streamed turn with usage, cost 0.
+#[tokio::test(flavor = "multi_thread")]
+async fn http_connector_runs_a_turn_on_a_local_server() {
+    let port = fake_ollama().await;
+    let dir = temp_dir();
+    let core = Core::start(CoreConfig {
+        data_dir: dir.clone(),
+        master_key: MasterKeySource::OsKeyring,
+        key_store: Some(Arc::new(MemoryKeyStore::default())),
+        host: FakeHost::new(true),
+        connector: Arc::new(crate::HttpConnector),
+        redactor: Redactor::new(),
+    })
+    .await
+    .unwrap();
+    let ev = subscribe(&core);
+    let p = core
+        .provider_detect_local(Some((Vendor::Ollama, "127.0.0.1".into(), port)))
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        p.row.base_url.as_deref(),
+        Some(format!("http://127.0.0.1:{port}/v1").as_str())
+    );
+    // Same user on Linux connects at once; elsewhere the owner confirms (D6).
+    let p = core.provider_test(&p.row.id).await.unwrap();
+    assert_eq!(p.row.status, ProviderStatus::Connected);
+    let (_, models) = core.models(&p.row.id).await.unwrap();
+    assert_eq!(models[0].id, "llama3.2:3b");
+    let sent = core
+        .chat_send(None, "oi".into(), model(&p.row.id, "llama3.2:3b"), None)
+        .await
+        .unwrap();
+    let up = finished(&ev, &sent.task_id).await;
+    assert_eq!(up.status, TaskStatus::Done, "{:?}", up.error);
+    assert_eq!(streamed(&ev, &sent.task_id), "Olá do Ollama");
+    let u = until("usage", || usage_records(&ev).pop()).await;
+    assert_eq!(
+        (u.usage.input, u.usage.output, u.est_cost_musd),
+        (11, 4, Some(0))
+    );
+    drop(core);
+    let _ = std::fs::remove_dir_all(dir);
 }
