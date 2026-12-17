@@ -397,6 +397,26 @@ async fn a_panicking_turn_fails_and_frees_the_thread() {
     assert_eq!(finished(&ev, &again.task_id).await.status, TaskStatus::Done);
 }
 
+/// A panic after `finish` committed leaves the finished turn alone.
+#[tokio::test]
+async fn the_crash_watcher_never_rewrites_a_finished_turn() {
+    let t = TestCore::start().await;
+    let ev = subscribe(&t.core);
+    let pid = local(&t).await;
+    let sent = t.core.chat_send(None, "oi".into(), model(&pid, "m"), None).await.unwrap();
+    assert_eq!(finished(&ev, &sent.task_id).await.status, TaskStatus::Done);
+    t.core.crashed(sent.clone()).await;
+    let updates = ev
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(&e.data, EventData::TaskUpdated(u) if u.task_id == sent.task_id))
+        .count();
+    assert_eq!(updates, 1);
+    let page = t.core.chat_history(sent.thread_id, None, None).await.unwrap();
+    assert_eq!(page.items[1].body.turn.as_ref().unwrap()["status"], "done");
+}
+
 #[tokio::test]
 async fn provider_failures_map_to_plan_codes() {
     let t = TestCore::start().await;

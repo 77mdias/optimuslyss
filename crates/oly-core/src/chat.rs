@@ -71,7 +71,7 @@ impl Core {
         let thread_id = thread_id.unwrap_or_else(|| new_id("thr"));
         let token = CancellationToken::new();
         {
-            let mut turns = self.turns.lock().unwrap();
+            let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
             if turns.values().any(|r| r.thread_id == thread_id) {
                 return Err(ApiError::new("thread_busy"));
             }
@@ -144,7 +144,7 @@ impl Core {
                 .await
         };
         if let Err(e) = saved {
-            self.turns.lock().unwrap().remove(&task_id);
+            self.turns.lock().unwrap_or_else(|e| e.into_inner()).remove(&task_id);
             return Err(match e {
                 oly_store::StoreError::Sqlite(rusqlite::Error::InvalidParameterName(f))
                     if f == "thread_id" =>
@@ -175,9 +175,9 @@ impl Core {
     }
 
     /// The turn task died (panic): fail the task and its message, free the thread.
-    async fn crashed(&self, sent: Sent) {
+    pub(crate) async fn crashed(&self, sent: Sent) {
         tracing::error!(task_id = %sent.task_id, "turn task panicked");
-        self.turns.lock().unwrap().remove(&sent.task_id);
+        self.turns.lock().unwrap_or_else(|e| e.into_inner()).remove(&sent.task_id);
         self.hub.forget(&format!("task.stream:{}", sent.task_id));
         let error = ApiError::new("internal");
         let (tsk, msg, e) = (
@@ -185,21 +185,32 @@ impl Core {
             sent.agent_message_id.clone(),
             serde_json::to_string(&error).unwrap_or_default(),
         );
+        // Only a turn still `running`: a panic after `finish` committed must not
+        // turn `done` into `failed` nor send a second `task.updated`.
         let saved = self
             .store
             .write(move |tx| {
+                let status: String =
+                    tx.query_row("SELECT status FROM tasks WHERE id = ?1", [&tsk], |r| r.get(0))?;
+                if status != "running" {
+                    return Ok(false);
+                }
                 tasks::set_status(tx, &tsk, TaskStatus::Failed, Some("internal"), None)?;
                 tx.execute(
                     "UPDATE messages SET body = json_set(body, '$.turn.status', 'failed',
                          '$.turn.error', json(?2))
                      WHERE id = ?1 AND json_extract(body, '$.turn.status') = 'running'",
                     [&msg, &e],
-                )
-                .map(drop)
+                )?;
+                Ok(true)
             })
             .await;
-        if let Err(e) = saved {
-            let _ = store_err(e);
+        match saved {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => {
+                let _ = store_err(e);
+            }
         }
         self.hub.publish(
             "task.updated",
@@ -226,11 +237,11 @@ impl Core {
             .read(move |c| messages::page(c, &thread_id, cursor.as_deref(), limit))
             .await
             .map_err(store_err)?;
-        let turns = self.turns.lock().unwrap();
+        let turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
         for m in &mut page.items {
             let task = m.body.turn.as_ref().and_then(|t| t["task_id"].as_str());
             if let Some(r) = task.and_then(|t| turns.get(t)) {
-                let partial = r.partial.lock().unwrap();
+                let partial = r.partial.lock().unwrap_or_else(|e| e.into_inner());
                 m.body.text.clone_from(&partial.0);
                 m.body.reasoning_text = (!partial.1.is_empty()).then(|| partial.1.clone());
             }
@@ -285,7 +296,7 @@ impl Core {
 
     /// `task.cancel`: a finished or unknown task is a no-op.
     pub fn task_cancel(&self, task_id: &str) {
-        if let Some(r) = self.turns.lock().unwrap().get(task_id) {
+        if let Some(r) = self.turns.lock().unwrap_or_else(|e| e.into_inner()).get(task_id) {
             r.token.cancel();
         }
     }
@@ -416,7 +427,7 @@ impl Core {
         Ok(
             native::run_turn(&*client.model, req, token, &self.redactor, |b| {
                 {
-                    let mut partial = partial.lock().unwrap();
+                    let mut partial = partial.lock().unwrap_or_else(|e| e.into_inner());
                     for d in &b.deltas {
                         match d.kind {
                             StreamKind::Reasoning => partial.1.push_str(&d.text),
@@ -564,7 +575,7 @@ impl Core {
                 Ok(())
             })
             .await;
-        self.turns.lock().unwrap().remove(&sent.task_id);
+        self.turns.lock().unwrap_or_else(|e| e.into_inner()).remove(&sent.task_id);
         let (status, message_id, error) = match saved {
             Ok(()) => (status, Some(agent_msg), error),
             Err(e) => (TaskStatus::Failed, None, Some(store_err(e))),

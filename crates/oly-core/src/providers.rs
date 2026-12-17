@@ -305,7 +305,7 @@ impl Core {
                         match self.connector.local_owner(base).await {
                             SocketOwner::OtherUser(uid) => patch["confirmed_uid"] = uid.into(),
                             SocketOwner::Unknown => {
-                                self.session_confirmed.lock().unwrap().insert(p.id.clone());
+                                self.session_confirmed.lock().unwrap_or_else(|e| e.into_inner()).insert(p.id.clone());
                             }
                             SocketOwner::SameUser => patch["auto"] = true.into(),
                         }
@@ -506,7 +506,7 @@ impl Core {
             SocketOwner::SameUser => true,
             SocketOwner::OtherUser(uid) => p.config["confirmed_uid"].as_u64() == Some(uid.into()),
             SocketOwner::Unknown => {
-                self.session_confirmed.lock().unwrap().contains(&p.id)
+                self.session_confirmed.lock().unwrap_or_else(|e| e.into_inner()).contains(&p.id)
                     || at_turn && cfg!(target_os = "linux") && p.config["auto"] == true
             }
         }
