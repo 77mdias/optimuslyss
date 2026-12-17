@@ -6,6 +6,7 @@ import { parseRoute } from "../lib/router";
 import { fmtMoney as fmtMoneyRaw, fmtTokens as fmtTokensRaw } from "../lib/format";
 import { EventBus } from "./events";
 import { StreamStore } from "./stream";
+import { pendingTurns, withPending } from "./pending";
 
 const ev = (topic: string, seq: number, text = "x"): CoreEvent => ({
   topic,
@@ -144,5 +145,23 @@ describe("core error codes", () => {
     );
     expect(errorText(t, e("local_no_models", { host: "127.0.0.1:11434" }))).toContain("ollama pull llama3.2");
     expect(errorText(t, e("invalid_api_key", { vendor: "Anthropic", host: "api.anthropic.com", status: "401" }))).toMatch(/^A Anthropic recusou/);
+  });
+});
+
+describe("pending turns", () => {
+  it("show the saved (redacted) user message until history has it, never twice", () => {
+    const msg = (id: string, role: "user" | "agent", text: string, task?: string) => ({
+      id,
+      role,
+      text,
+      reasoning_text: null,
+      created_at: "2026-12-17T10:00:00Z",
+      turn: task ? { task_id: task, model: { provider_id: "p", model_id: "m" }, reasoning: null, status: "running" as const, error: null, usage: null, billing: "metered" as const, est_cost_musd: null, price_version: null, duration_ms: 0 } : null,
+    });
+    pendingTurns.set("t1", { threadId: "th", user: msg("u1", "user", "chave [REDACTED]"), agent: msg("pending:t1", "agent", "", "t1") });
+    expect(withPending([], "th").map((m) => m.text)).toEqual(["chave [REDACTED]", ""]);
+    expect(withPending([msg("u1", "user", "chave [REDACTED]")], "th").map((m) => m.id)).toEqual(["u1", "pending:t1"]);
+    expect(withPending([msg("u1", "user", "x"), msg("a1", "agent", "oi", "t1")], "th").map((m) => m.id)).toEqual(["u1", "a1"]);
+    pendingTurns.clear();
   });
 });

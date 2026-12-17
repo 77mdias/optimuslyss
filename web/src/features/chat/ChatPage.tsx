@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useReducer, useRef, useState, type ReactNode } from "react";
 import { ArrowDown } from "lucide-react";
-import type { ApiError, Message, ModelRef, ReasoningEffort } from "../../api/bindings";
+import type { ApiError, ChatSent, Message, ModelRef, ReasoningEffort } from "../../api/bindings";
 import { asApiError, findModel, isUsable, useCore, useCoreEvent, usableModels } from "../../core/core";
 import { errorText, useT } from "../../i18n";
 import { setPrefs, usePrefs } from "../../lib/prefs";
@@ -140,14 +140,16 @@ function Conversation({ id }: { id?: string }) {
     const reasoning = m?.reasoning_levels.length ? (same(ref, model) ? level : m.default_reasoning) : null;
     setSendError(undefined);
     try {
-      const r = await core.api.chatSend({ thread_id: id ?? null, text, model: ref, reasoning });
+      // `text` (as saved, redacted) is in the core's ChatSent since #29; read here until main's bindings have it.
+      const r: ChatSent & { text?: string | null } = await core.api.chatSend({ thread_id: id ?? null, text, model: ref, reasoning });
       setLastModel(ref);
       const now = new Date().toISOString();
       const provider = core.providers?.find((p) => p.id === ref.provider_id);
-      // Only the reply placeholder is kept: the user message comes back from chat.history as
-      // the core saved it, redacted ([REDACTED] for a known key), so the typed text is not kept.
+      // The typed text is never kept: the user message shown is the one the core saved, with a
+      // known key already [REDACTED] (ChatSent.text, else chat.history right after).
       pendingTurns.set(r.task_id, {
         threadId: r.thread_id,
+        user: typeof r.text === "string" ? { id: r.message_id, role: "user", text: r.text, reasoning_text: null, turn: null, created_at: now } : undefined,
         agent: {
           id: `pending:${r.task_id}`,
           role: "agent",
