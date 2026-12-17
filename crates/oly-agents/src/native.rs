@@ -69,6 +69,8 @@ pub async fn run_turn(
     let mut acc = Acc::default();
     let mut usage = None;
     let mut got_any = false;
+    let mut arrived = SystemTime::now();
+    let mut in_reasoning = false;
     let end = loop {
         let deadline = acc.deadline;
         let window = async move {
@@ -94,10 +96,19 @@ pub async fn run_turn(
                 Some(Err(error)) => break TurnEnd::Failed { error, after_first_byte: got_any },
                 Some(Ok(ev)) => {
                     got_any = true;
+                    arrived = SystemTime::now();
                     match ev {
-                        ProviderEvent::TextDelta(t) => acc.push(StreamKind::Text, text_r.push(&t), &mut emit),
+                        ProviderEvent::TextDelta(t) => {
+                            // The answer starts: the whole reasoning goes out now, not at the end.
+                            if std::mem::take(&mut in_reasoning) {
+                                acc.push(StreamKind::Reasoning, reasoning_r.finish(), arrived, &mut emit);
+                                acc.flush(&mut emit);
+                            }
+                            acc.push(StreamKind::Text, text_r.push(&t), arrived, &mut emit)
+                        }
                         ProviderEvent::ReasoningDelta(t) => {
-                            acc.push(StreamKind::Reasoning, reasoning_r.push(&t), &mut emit)
+                            in_reasoning = true;
+                            acc.push(StreamKind::Reasoning, reasoning_r.push(&t), arrived, &mut emit)
                         }
                         ProviderEvent::Usage(u) => usage = Some(u),
                         ProviderEvent::Finish(FinishReason::ContentFilter) => break TurnEnd::ContentBlocked,
@@ -109,8 +120,8 @@ pub async fn run_turn(
         }
     };
     drop(stream);
-    acc.push(StreamKind::Text, text_r.finish(), &mut emit);
-    acc.push(StreamKind::Reasoning, reasoning_r.finish(), &mut emit);
+    acc.push(StreamKind::Text, text_r.finish(), arrived, &mut emit);
+    acc.push(StreamKind::Reasoning, reasoning_r.finish(), arrived, &mut emit);
     acc.flush(&mut emit);
     TurnOutcome {
         text: acc.text,
@@ -132,12 +143,19 @@ struct Acc {
 }
 
 impl Acc {
-    fn push(&mut self, kind: StreamKind, text: String, emit: &mut impl FnMut(Batch)) {
+    /// `arrived`: when the provider delta that released `text` arrived (`CoreEvent.at`).
+    fn push(
+        &mut self,
+        kind: StreamKind,
+        text: String,
+        arrived: SystemTime,
+        emit: &mut impl FnMut(Batch),
+    ) {
         if text.is_empty() {
             return;
         }
         if self.first_at.is_none() {
-            self.first_at = Some(SystemTime::now());
+            self.first_at = Some(arrived);
             self.deadline = Some(tokio::time::Instant::now() + BATCH_WINDOW);
         }
         match kind {
@@ -262,19 +280,37 @@ mod tests {
         assert_eq!(out.text, format!("{a}{b}{c}"));
         assert_eq!(out.reasoning, r);
         assert_eq!(out.usage, Some(usage));
-        assert_eq!(batches.len(), 2);
-        let kinds: Vec<_> = batches[0].deltas.iter().map(|d| d.kind).collect();
-        assert_eq!(
-            kinds,
-            [StreamKind::Reasoning, StreamKind::Text],
-            "merged by kind"
-        );
+        // Reasoning alone (cut when the answer starts), then the window, then the end.
+        assert_eq!(batches.len(), 3);
+        let kinds = |b: &Batch| b.deltas.iter().map(|d| d.kind).collect::<Vec<_>>();
+        assert_eq!(kinds(&batches[0]), [StreamKind::Reasoning]);
+        assert_eq!(kinds(&batches[1]), [StreamKind::Text], "a and b merged");
         let sent: String = batches
             .iter()
             .flat_map(|b| b.deltas.iter().filter(|d| d.kind == StreamKind::Text))
             .map(|d| d.text.as_str())
             .collect();
         assert_eq!(sent, out.text, "nothing lost or doubled across batches");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reasoning_goes_out_whole_when_the_answer_starts() {
+        let r = "r".repeat(300);
+        let (_, batches) = run(
+            vec![
+                Some(Ok(ProviderEvent::ReasoningDelta(r.clone()))),
+                text(&"a".repeat(300)),
+                Some(Ok(ProviderEvent::Finish(FinishReason::EndTurn))),
+            ],
+            &CancellationToken::new(),
+            &Redactor::new(),
+        )
+        .await;
+        // Without the cut the held-back reasoning tail would only leave with the turn's end.
+        assert_eq!(batches[0].deltas.len(), 1);
+        assert_eq!(batches[0].deltas[0].kind, StreamKind::Reasoning);
+        assert_eq!(batches[0].deltas[0].text, r);
+        assert!(batches[1..].iter().flat_map(|b| &b.deltas).all(|d| d.kind == StreamKind::Text));
     }
 
     #[tokio::test(start_paused = true)]
