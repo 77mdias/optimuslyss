@@ -50,6 +50,7 @@ export type MockScenario =
   | "configured"
   | "empty"
   | "local"
+  | "local_detected"
   | "local_no_models"
   | "needs_password"
   | "locked"
@@ -71,6 +72,8 @@ export type MockOptions = {
   batchMs?: [number, number];
   /** Seed the configured scenarios with chats (false: providers but no chats, design 5.1-C). */
   seedThreads?: boolean;
+  /** Models pulled in the local Ollama (default three; `[]` for `local_no_models`). */
+  ollamaModels?: string[];
 };
 
 export const MOCK_PASSWORD = "correct horse battery";
@@ -78,7 +81,8 @@ const PRICES_AS_OF = "2026-12-10";
 const PRICE_VERSION = "2026.12.10";
 const OLD_PRICE_VERSION = "2026.12.01";
 
-type LocalServer = { vendor: "ollama" | "lmstudio"; host: string; port: number; running: boolean; models: string[] };
+/** `otherUser`: the listener belongs to another OS user, so the core marks it `detected` (D6). */
+type LocalServer = { vendor: "ollama" | "lmstudio"; host: string; port: number; running: boolean; models: string[]; otherUser: boolean };
 type Thread = { summary: ThreadSummary; messages: Message[] };
 type RunningTurn = {
   timer?: ReturnType<typeof setTimeout>;
@@ -212,6 +216,13 @@ export class MockTransport implements Transport {
   #turns = new Map<string, RunningTurn>();
   #usage: UsageRecord[] = [];
   #n = 100;
+  #waitUntil = 0;
+  /** Keys pasted in this session, redacted from chat messages as the core does. Never shown. */
+  #knownKeys = new Set<string>();
+  /** Local providers the owner confirmed with `provider.test`. */
+  #confirmed = new Set<string>();
+  /** The native confirmation of ★ commands: false = the owner pressed Cancel. */
+  answerConfirm = true;
 
   constructor(options: MockOptions = {}) {
     this.#o = {
@@ -222,6 +233,7 @@ export class MockTransport implements Transport {
       slowMs: 31_000,
       batchMs: [16, 33],
       seedThreads: true,
+      ollamaModels: ["llama3.2:3b", "qwen2.5-coder:7b", "mistral:7b"],
       ...options,
     };
     const s = this.#o.scenario;
@@ -230,8 +242,15 @@ export class MockTransport implements Transport {
       s === "needs_password" ? "needs_password" : s === "locked" ? "locked" : s === "keyring_unavailable" ? "keyring_unavailable" : s === "key_lost" ? "key_lost" : "unlocked";
     this.#vault = { state: vaultState, source: s === "needs_password" || s === "locked" ? "password" : "os_keyring" };
     this.#locals = [
-      { vendor: "ollama", host: "127.0.0.1", port: 11434, running: s === "configured" || s === "local" || s === "key_lost", models: ["llama3.2:3b", "qwen2.5-coder:7b", "mistral:7b"] },
-      { vendor: "lmstudio", host: "127.0.0.1", port: 1234, running: s === "local_no_models", models: [] },
+      {
+        vendor: "ollama",
+        host: "127.0.0.1",
+        port: 11434,
+        running: ["configured", "local", "local_detected", "key_lost"].includes(s),
+        models: this.#o.ollamaModels,
+        otherUser: s === "local_detected",
+      },
+      { vendor: "lmstudio", host: "127.0.0.1", port: 1234, running: s === "local_no_models", models: [], otherUser: false },
     ];
     if (s === "configured" || s === "key_lost" || s === "locked" || s === "boot_fail") this.#seed(s === "key_lost");
   }
@@ -274,7 +293,7 @@ export class MockTransport implements Transport {
       base_url: null,
       key_hint: "9f3c",
       status: keyLost ? "key_lost" : "error",
-      status_detail: keyLost ? null : "A OpenRouter recusou esta chave.",
+      status_detail: keyLost ? null : "invalid_api_key",
     };
     this.#providers.push(anthropic, openrouter);
     this.#models.set(anthropic.id, API_MODELS.anthropic);
@@ -309,6 +328,19 @@ export class MockTransport implements Transport {
     thread("Plano de testes", daysAgo(0, 8), [["Monte um plano de testes para o login.", sonnet, "medium", reply("o plano de testes")]]);
     thread("Script de backup", daysAgo(1), [["Escreva um script de backup do meu banco.", haiku, null, reply("backup")]]);
     thread("Ideias de nome", daysAgo(4), [["Me dê ideias de nome para um app de notas.", llama, null, "- Nota Viva\n- Rascunho\n- Folha"]]);
+    // A turn the app closed in the middle of: the core marks it `failed` with `interrupted`.
+    const ideas = [...this.#threads.values()].find((x) => x.summary.title === "Ideias de nome");
+    ideas?.messages.push(
+      { id: this.#id("msg"), role: "user", text: "Mais curtos, por favor.", reasoning_text: null, turn: null, created_at: daysAgo(4) },
+      {
+        id: this.#id("msg"),
+        role: "agent",
+        text: "- Nota",
+        reasoning_text: null,
+        created_at: daysAgo(4),
+        turn: { task_id: this.#id("tsk"), model: llama, reasoning: null, status: "failed", error: err("interrupted", {}, false), usage: null, billing: "local", est_cost_musd: null, price_version: null, duration_ms: 900 },
+      },
+    );
     thread("Revisar contrato de API", daysAgo(0, 7), [
       ["Revise este contrato e aponte riscos.", sonnet, "medium", reply("o contrato")],
       [
@@ -340,19 +372,46 @@ export class MockTransport implements Transport {
     return { billing: "metered", cost: price ? turnCost(usage, price) : null, version: price ? PRICE_VERSION : null };
   }
 
+  /** A server that answered a probe: `connected` for the same OS user or once confirmed, else `detected`. */
   #upsertLocal(l: LocalServer): Provider {
     const id = `loc_${l.vendor}`;
     const base_url = `http://${l.host}:${l.port}`;
     let existing = this.#providers.find((x) => x.id === id);
-    const status: ProviderStatus = l.running ? "connected" : "error";
-    const detail = l.running ? null : `${VENDOR_NAME[l.vendor]} não respondeu em ${base_url}.`;
-    if (existing) Object.assign(existing, { base_url, status, status_detail: detail });
+    const status: ProviderStatus = !l.otherUser || this.#confirmed.has(id) ? "connected" : "detected";
+    const detail = null;
+    if (existing) {
+      if (existing.status !== status || existing.status_detail) {
+        Object.assign(existing, { base_url, status, status_detail: detail });
+        this.#status(existing);
+      }
+    }
     else {
       existing = { id, kind: "local", vendor: l.vendor, billing: "local", label: VENDOR_NAME[l.vendor], base_url, key_hint: null, status, status_detail: detail };
       this.#providers.push(existing);
+      this.#status(existing);
     }
     this.#models.set(id, l.models.map((name) => m(name, name, 8192, FREE)));
     return existing;
+  }
+
+  #status(p: Provider) {
+    this.emit("provider.status", { kind: "provider_status", provider_id: p.id, status: p.status, detail: p.status_detail });
+  }
+
+  /** Same as the core: a failed test or turn stores the error code in `status_detail`. */
+  #fail(p: Provider, code: string) {
+    Object.assign(p, { status: "error", status_detail: code });
+    this.#status(p);
+  }
+
+  #local(p: Provider) {
+    return this.#locals.find((x) => x.vendor === p.vendor);
+  }
+
+  /** Params the core puts on provider errors: `vendor` as shown, `host`, `status` when there is one. */
+  #perr(p: Provider, code: string, extra: Record<string, string> = {}, retryable = false) {
+    const host = p.base_url && URL.canParse(p.base_url) ? new URL(p.base_url).host : HOST[p.vendor];
+    return err(code, { vendor: VENDOR_NAME[p.vendor], host, ...extra }, retryable);
   }
 
   // Transport ---------------------------------------------------------------
@@ -382,7 +441,7 @@ export class MockTransport implements Transport {
       case "app.open_external": {
         const { url } = params as OpenExternalParams;
         const u = URL.canParse(url) ? new URL(url) : null;
-        if (!u || !["https:", "http:"].includes(u.protocol) || u.username || u.password) throw err("invalid_params", {}, false);
+        if (!u || !["https:", "http:"].includes(u.protocol) || u.username || u.password) throw err("invalid_params", { field: "url" }, false);
         this.opened.push(url);
         return {};
       }
@@ -393,9 +452,15 @@ export class MockTransport implements Transport {
         return this.#vault;
       case "vault.unlock": {
         const { password } = params as { password: string };
+        if (this.#vault.state !== "locked") throw err("vault_wrong_state", {}, false);
+        // Inside the wait even the right password is refused, as in the core.
+        const left = Math.ceil((this.#waitUntil - Date.now()) / 1000);
+        if (left > 0) throw err("wrong_password", { retry_after_seconds: String(left) }, true);
         if (password !== this.#password) {
           this.#wrong++;
-          throw err("wrong_password", { retry_after_seconds: String(Math.min(2 ** (this.#wrong - 1), 30)) });
+          const wait = Math.min(2 ** (this.#wrong - 1), 30);
+          this.#waitUntil = Date.now() + wait * 1000;
+          throw err("wrong_password", { retry_after_seconds: String(wait) }, true);
         }
         this.#wrong = 0;
         this.#vault = { state: "unlocked", source: "password" };
@@ -404,6 +469,7 @@ export class MockTransport implements Transport {
       }
       case "vault.set_password": {
         const { password } = params as { password: string };
+        if (this.#vault.state !== "needs_password") throw err("vault_wrong_state", {}, false);
         if ([...password].length < 12) throw err("weak_password", {}, false);
         this.#password = password;
         this.#vault = { state: "unlocked", source: "password" };
@@ -420,23 +486,35 @@ export class MockTransport implements Transport {
         const provider = this.#provider((params as { provider_id: string }).provider_id);
         if (this.#o.testMs) await new Promise((r) => setTimeout(r, this.#o.testMs));
         if (provider.kind === "local") {
-          const l = this.#locals.find((x) => x.vendor === provider.vendor);
-          if (l) this.#upsertLocal(l);
+          const l = this.#local(provider);
+          if (!l?.running) this.#fail(provider, "local_unreachable");
+          else if (!l.models.length) this.#fail(provider, "local_no_models");
+          else {
+            this.#confirmed.add(provider.id); // a passing test is the owner's confirmation (S-16)
+            Object.assign(provider, { status: "connected", status_detail: null });
+            this.#status(provider);
+          }
+        } else if (provider.status !== "key_lost" && provider.status_detail !== "invalid_api_key") {
+          Object.assign(provider, { status: "connected", status_detail: null });
+          this.#status(provider);
         } else if (provider.status !== "key_lost") {
-          provider.status = provider.status_detail ? "error" : "connected";
+          this.#status(provider);
         }
-        this.emit("provider.status", { kind: "provider_status", provider_id: provider.id, status: provider.status, detail: provider.status_detail });
         return provider;
       }
       case "provider.remove": {
         const { provider_id } = params as { provider_id: string };
         this.#provider(provider_id);
+        if (!this.answerConfirm) throw err("cancelled_by_user", {}, false);
         this.#providers = this.#providers.filter((x) => x.id !== provider_id);
         this.#models.delete(provider_id);
         return {};
       }
       case "model.list": {
         const provider = this.#provider((params as { provider_id: string }).provider_id);
+        const l = provider.kind === "local" ? this.#local(provider) : undefined;
+        if (l && !l.running) throw this.#perr(provider, "local_unreachable", {}, true);
+        if (l && !l.models.length) throw err("local_no_models", { host: `${l.host}:${l.port}` }, false);
         return { models: this.#models.get(provider.id) ?? [], prices_as_of: PRICES_AS_OF } satisfies ModelList;
       }
       case "thread.list": {
@@ -448,12 +526,12 @@ export class MockTransport implements Transport {
       }
       case "thread.rename": {
         const { thread_id, title } = params as { thread_id: string; title: string };
-        if (!title.trim() || [...title].length > 100) throw err("invalid_params", {}, false);
+        if (!title.trim() || [...title].length > 100) throw err("invalid_params", { field: "title" }, false);
         this.#thread(thread_id).summary.title = title;
         return {};
       }
       case "thread.delete":
-        this.#thread((params as { thread_id: string }).thread_id);
+        if (this.#thread((params as { thread_id: string }).thread_id).summary.busy) throw err("thread_busy", {}, false);
         this.#threads.delete((params as { thread_id: string }).thread_id);
         return {};
       case "chat.history": {
@@ -479,13 +557,13 @@ export class MockTransport implements Transport {
 
   #provider(id: string) {
     const provider = this.#providers.find((x) => x.id === id);
-    if (!provider) throw err("not_found", {}, false);
+    if (!provider) throw err("not_found", { kind: "provider" }, false);
     return provider;
   }
 
   #thread(id: string) {
     const t = this.#threads.get(id);
-    if (!t) throw err("not_found", {}, false);
+    if (!t) throw err("not_found", { kind: "thread" }, false);
     return t;
   }
 
@@ -494,22 +572,25 @@ export class MockTransport implements Transport {
     if (this.#vault.state === "locked") throw err("vault_locked");
     const vendor = VENDOR_NAME[a.vendor];
     const host = a.base_url ? (URL.canParse(a.base_url) ? new URL(a.base_url).host : a.base_url) : HOST[a.vendor];
+    const at = { vendor, host };
     if (a.vendor === "openai_compat" && !/^https?:\/\/[^/\s]+/.test(a.base_url ?? "")) throw err("invalid_base_url", {}, false);
     const k = a.key.toLowerCase();
     const trigger: [string, ApiError][] = [
-      ["invalid", err("invalid_api_key", { vendor }, false)],
-      ["denied", err("permission_denied", { vendor }, false)],
-      ["quota", err("insufficient_quota", { vendor })],
-      ["offline", err("network_unreachable", { host })],
-      ["slow", err("timeout", { host })],
-      ["vault", err("vault_unavailable")],
-      ["tls", err("tls_error", { host }, false)],
-      ["down", err("provider_unavailable", { vendor, status: "503" })],
-      ["compat", err("not_openai_compatible", { host }, false)],
+      ["invalid", err("invalid_api_key", { ...at, status: "401" }, false)],
+      ["denied", err("permission_denied", { ...at, status: "403" }, false)],
+      ["quota", err("insufficient_quota", { ...at, status: "429" }, false)],
+      ["offline", err("network_unreachable", at, true)],
+      ["slow", err("timeout", at, true)],
+      ["vault", err("vault_unavailable", {}, true)],
+      ["tls", err("tls_error", at, false)],
+      ["down", err("provider_unavailable", { ...at, status: "503" }, true)],
+      ["redirect", err("provider_redirect", { ...at, status: "302" }, false)],
+      ["compat", err("not_openai_compatible", { ...at, status: "404" }, false)],
       ["dup", err("duplicate_provider", { label: this.#providers[0]?.label ?? vendor }, false)],
     ];
     const hit = trigger.find(([word]) => k.includes(word));
     if (hit) throw hit[1];
+    this.#knownKeys.add(a.key);
     if (a.provider_id) {
       const existing = this.#provider(a.provider_id);
       if (existing.vendor !== a.vendor) throw err("invalid_params", {}, false);
@@ -540,26 +621,28 @@ export class MockTransport implements Transport {
       if (l && l.running && endpoint.port === l.port && ["127.0.0.1", "localhost", "::1"].includes(endpoint.host)) found.push(this.#upsertLocal(l));
       return { providers: found };
     }
-    for (const l of this.#locals) {
-      const known = this.#providers.some((x) => x.id === `loc_${l.vendor}`);
-      if (l.running || known) {
-        const provider = this.#upsertLocal(l);
-        if (l.running) found.push(provider);
-      }
-    }
+    // The core only adds or updates the servers that answered; a silent one keeps its state.
+    for (const l of this.#locals) if (l.running) found.push(this.#upsertLocal(l));
     return { providers: found };
   }
 
   #send(a: ChatSendParams): ChatSent {
-    if (!a.text.trim()) throw err("invalid_params", {}, false);
+    if (!a.text.trim()) throw err("invalid_params", { field: "text" }, false);
+    const p = this.#provider(a.model.provider_id);
+    if (p.status === "detected") throw err("local_unconfirmed", {}, false);
+    if (p.status === "key_lost") throw err("key_lost", {}, false);
     const now = new Date().toISOString();
     let thread = a.thread_id ? this.#thread(a.thread_id) : undefined;
+    if (thread?.summary.busy) throw err("thread_busy", {}, false);
+    // The core redacts known keys before saving and sending (threat model, b4).
+    let text = a.text;
+    for (const k of this.#knownKeys) text = text.split(k).join("[REDACTED]");
     if (!thread) {
       const id = this.#id("thr");
-      thread = { summary: { id, title: [...a.text.trim()].slice(0, 80).join(""), updated_at: now, last_model: a.model, busy: false }, messages: [] };
+      thread = { summary: { id, title: [...text.trim()].slice(0, 80).join(""), updated_at: now, last_model: a.model, busy: false }, messages: [] };
       this.#threads.set(id, thread);
     }
-    const user: Message = { id: this.#id("msg"), role: "user", text: a.text, reasoning_text: null, turn: null, created_at: now };
+    const user: Message = { id: this.#id("msg"), role: "user", text, reasoning_text: null, turn: null, created_at: now };
     thread.messages.push(user);
     Object.assign(thread.summary, { updated_at: now, last_model: a.model, busy: true });
     const task_id = this.#id("tsk");
@@ -574,14 +657,14 @@ export class MockTransport implements Transport {
     };
     thread.messages.push(message);
     this.#run(task_id, thread, message, a);
-    return { task_id, thread_id: thread.summary.id, message_id: user.id };
+    // As the core: the text as saved, with known keys already [REDACTED].
+    return { task_id, thread_id: thread.summary.id, message_id: user.id, text };
   }
 
   #run(task_id: string, thread: Thread, message: Message, a: ChatSendParams) {
     const topic = `task.stream:${task_id}`;
     const provider = this.#providers.find((x) => x.id === a.model.provider_id);
     const model = this.#models.get(a.model.provider_id)?.find((x) => x.id === a.model.model_id);
-    const vendor = provider ? VENDOR_NAME[provider.vendor] : "";
     // `#long`: a ~20 kB reply, to measure delta-to-paint when Markdown is re-parsed every frame.
     const text = a.text.includes("#long") ? Array.from({ length: 38 }, () => reply(a.text)).join("\n\n") : reply(a.text);
     const reasoningText = model?.reasoning_levels.length && a.reasoning !== "off" ? "Vou separar o pedido em partes e checar as premissas de cada uma antes de responder." : "";
@@ -655,28 +738,25 @@ export class MockTransport implements Transport {
       } else {
         this.emit(topic, { kind: "task_stream", task_id, deltas });
       }
-      if (pos >= failAt) return fail(err("stream_interrupted"));
+      if (pos >= failAt) return fail(provider ? this.#perr(provider, "stream_interrupted", {}, true) : err("stream_interrupted"));
       if (pos >= text.length) return turn.finish("done", null);
       turn.timer = setTimeout(batch, lo + Math.random() * (hi - lo));
     };
 
     const start = () => {
-      if (provider?.kind === "local") {
-        const l = this.#locals.find((x) => x.vendor === provider.vendor);
+      if (!provider || !model) return fail(err("model_not_found", { model: a.model.model_id }, false));
+      if (provider.kind === "local") {
+        const l = this.#local(provider);
         if (!l?.running) {
-          if (l) this.#upsertLocal(l);
-          this.emit("provider.status", { kind: "provider_status", provider_id: provider.id, status: provider.status, detail: provider.status_detail });
-          return fail(err("local_unreachable", { vendor, address: provider.base_url ?? "" }));
+          this.#fail(provider, "local_unreachable");
+          return fail(this.#perr(provider, "local_unreachable", {}, true));
         }
       }
-      if (!provider || !model) return fail(err("model_not_found", { model: a.model.model_id, vendor }, false));
-      if (tag("#fail-early")) return fail(err("network_unreachable", { host: HOST[provider.vendor] || provider.base_url || "" }));
-      if (tag("#quota")) return fail(err("insufficient_quota", { vendor }));
+      if (tag("#fail-early")) return fail(this.#perr(provider, "network_unreachable", {}, true));
+      if (tag("#quota")) return fail(this.#perr(provider, "insufficient_quota", { status: "429" }));
       if (tag("#bad-key")) {
-        provider.status = "error";
-        provider.status_detail = `A ${vendor} recusou esta chave.`;
-        this.emit("provider.status", { kind: "provider_status", provider_id: provider.id, status: "error", detail: provider.status_detail });
-        return fail(err("invalid_api_key", { vendor }, false));
+        this.#fail(provider, "invalid_api_key");
+        return fail(this.#perr(provider, "invalid_api_key", { status: "401" }));
       }
       batch();
     };

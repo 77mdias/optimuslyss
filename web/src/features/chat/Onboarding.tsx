@@ -2,7 +2,7 @@ import { KeyRound, Laptop } from "lucide-react";
 import type { Provider } from "../../api/bindings";
 import { useCore } from "../../core/core";
 import { useT } from "../../i18n";
-import { vendorName } from "../../lib/vendor";
+import { hasNoModels, hostOf, vendorName } from "../../lib/vendor";
 import { useShell, useTitle } from "../../app/shell-context";
 import { ExternalLink } from "../../components/external-link";
 import { Button } from "../../components/ui/button";
@@ -16,11 +16,12 @@ export function Onboarding() {
   const core = useCore();
   const shell = useShell();
   useTitle(t("onboarding.title"));
-  // A local server that answers but has no models (§5.1-A, last paragraph).
-  const empty = core.providers?.find((p) => {
-    const list = core.models[p.id];
-    return p.kind === "local" && p.status === "connected" && list && "models" in list && list.models.length === 0;
-  });
+  const locals = core.providers?.filter((p) => p.kind === "local") ?? [];
+  // Found but not confirmed as the owner's (D6): shown as found, with the confirmation.
+  const detected = locals.find((p) => p.status === "detected");
+  // Answers but has no models (§5.1-A, last paragraph).
+  const empty = locals.find((p) => hasNoModels(p, core.models[p.id]));
+  const testing = detected && core.testing.includes(detected.id);
 
   return (
     <main id="main" tabIndex={-1} data-region className="flex-1 overflow-y-auto p-8">
@@ -42,9 +43,20 @@ export function Onboarding() {
             <Laptop aria-hidden className="size-5 text-primary" />
             <h2 className="font-semibold">{t("onboarding.local.title")}</h2>
             <p role="status" className="text-muted">
-              {core.scanning ? t("onboarding.local.searching") : empty ? noModelsText(t, empty) : t("onboarding.local.none")}
+              {core.scanning
+                ? t("onboarding.local.searching")
+                : detected
+                  ? t("onboarding.local.detected", { vendor: vendorName(detected.vendor, t), host: hostOf(detected.base_url) })
+                  : empty
+                    ? noModelsText(t, empty)
+                    : t("onboarding.local.none")}
             </p>
-            {!core.scanning && (
+            {detected && !core.scanning && (
+              <Button loading={testing} onClick={() => void core.testProvider(detected.id)}>
+                {t("providers.detail.confirmLocal.cta")}
+              </Button>
+            )}
+            {!core.scanning && !detected && (
               <>
                 <div className="flex flex-wrap gap-2">
                   <Button onClick={() => void core.scanLocal()}>{t("onboarding.local.retry")}</Button>

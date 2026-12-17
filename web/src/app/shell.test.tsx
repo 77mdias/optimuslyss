@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import axe from "axe-core";
 import { screen, waitFor, within } from "@testing-library/react";
 import { MOCK_PASSWORD } from "../api/mock";
 import { expectAccessible, expectNoSecret, ready, renderApp } from "../test/render";
@@ -20,6 +21,15 @@ describe("boot", () => {
     await user.click(await within(await screen.findByRole("navigation", { name: "Conversas" })).findByRole("link", { name: /Script de backup/ }));
     expect(location.hash).toMatch(/^#\/chat\/thr_/);
     expect(JSON.parse(localStorage.getItem("oly.prefs") ?? "{}").lastRoute).toBe("/chat");
+  });
+
+  it("rail links are named by their visible text (label-content-name-mismatch)", async () => {
+    renderApp();
+    await ready();
+    const rail = screen.getByRole("navigation", { name: "Principal" });
+    const r = await axe.run(rail, { runOnly: { type: "rule", values: ["label-content-name-mismatch"] } });
+    expect(r.violations).toEqual([]);
+    expect(rail.querySelector("a[aria-label]")).toBeNull();
   });
 
   it("subscribes once to every M1 topic family", async () => {

@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from "react";
 
 /** One-shot banner handed from a dialog to the screen it navigates to ("Conectado. 3 modelos."). */
-export type Notice = { tone: "success" | "info"; text: string; providerId?: string };
+export type Notice = { tone: "success" | "info" | "danger"; text: string; providerId?: string };
 
 let current: Notice | undefined;
 const listeners = new Set<() => void>();

@@ -5,7 +5,7 @@ import { asApiError, findModel, isUsable, useCore, useCoreEvent, usableModels } 
 import { errorText, useT } from "../../i18n";
 import { setPrefs, usePrefs } from "../../lib/prefs";
 import { navigate } from "../../lib/router";
-import { vendorName } from "../../lib/vendor";
+import { hasNoModels, vendorName } from "../../lib/vendor";
 import { ContentHeader, ListLayout, ListToggle } from "../../app/layout";
 import { useShell, useTitle } from "../../app/shell-context";
 import { Button } from "../../components/ui/button";
@@ -144,9 +144,11 @@ function Conversation({ id }: { id?: string }) {
       setLastModel(ref);
       const now = new Date().toISOString();
       const provider = core.providers?.find((p) => p.id === ref.provider_id);
+      // The typed text is never kept: the user message shown is the one the core saved, with a
+      // known key already [REDACTED] (ChatSent.text, else chat.history right after).
       pendingTurns.set(r.task_id, {
         threadId: r.thread_id,
-        user: { id: r.message_id, role: "user", text, reasoning_text: null, turn: null, created_at: now },
+        user: typeof r.text === "string" ? { id: r.message_id, role: "user", text: r.text, reasoning_text: null, turn: null, created_at: now } : undefined,
         agent: {
           id: `pending:${r.task_id}`,
           role: "agent",
@@ -158,8 +160,10 @@ function Conversation({ id }: { id?: string }) {
       });
       stick.current = true;
       void core.reloadThreads();
-      if (id) bump();
-      else {
+      if (id) {
+        bump();
+        void load();
+      } else {
         navigate({ page: "chat", id: r.thread_id }, true);
         // The view remounts for the new thread; the caret stays in the composer (§5.6.4).
         setTimeout(() => document.getElementById("composer")?.focus(), 0);
@@ -270,6 +274,8 @@ function Conversation({ id }: { id?: string }) {
   function unavailableReason() {
     const p = found?.provider;
     if (!p) return t("chat.unavailable.removed");
+    if (p.status === "detected") return t("chat.unavailable.unconfirmed");
+    if (hasNoModels(p, core.models[p.id])) return t("chat.unavailable.noModels");
     if (p.kind === "local" && p.status === "error") return t("chat.unavailable.stopped");
     if (!isUsable(p)) return t("chat.unavailable.error");
     return t("chat.unavailable.gone");
