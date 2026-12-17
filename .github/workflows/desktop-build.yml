@@ -50,6 +50,10 @@ jobs:
         working-directory: web
       - name: tauri build
         working-directory: apps/desktop
+        # M1 only: the embedded catalog is dev-signed until the production
+        # signature is committed (crates/oly-catalog/keys/README.md). Remove then.
+        env:
+          OLY_CATALOG_DEV: "1"
         run: node ../../web/node_modules/@tauri-apps/cli/tauri.js build --bundles ${{ matrix.bundles }}
       - name: Sizes
         shell: bash

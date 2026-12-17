@@ -54,7 +54,7 @@ fn embedded_catalog_verifies() {
     let c = Catalog::embedded();
     assert_eq!(c.source(), Source::Embedded);
     assert!(c.seq() >= 1);
-    assert_eq!(Catalog::load(None).0.version(), c.version());
+    assert_eq!(Catalog::load(None, 0).0.version(), c.version());
 }
 
 #[test]
@@ -123,7 +123,7 @@ fn bad_stored_catalog_falls_back_to_the_embedded_one() {
     // Signed by a key this build does not trust, e.g. an edited `catalog_state`.
     let s = signer();
     let sig = s.sign(&json, &comment_for(&json));
-    let (c, err) = Catalog::load(Some((&json, &sig)));
+    let (c, err) = Catalog::load(Some((&json, &sig)), 0);
     assert_eq!(c.source(), Source::Embedded);
     assert_eq!(err, Some(CatalogError::Signature));
     assert_eq!(
@@ -266,4 +266,109 @@ fn cost_overflow_is_none() {
     };
     let all = usage(u32::MAX, u32::MAX, u32::MAX, u32::MAX);
     assert_eq!(cost_musd(&all, &max), None);
+}
+
+#[test]
+fn development_key_never_verifies_a_downloaded_catalog() {
+    if Catalog::embedded_is_dev_signed() {
+        assert_eq!(
+            Catalog::verify(EMBEDDED_JSON, EMBEDDED_SIG, 0).err(),
+            Some(CatalogError::Signature)
+        );
+    }
+}
+
+#[test]
+fn stored_catalog_below_the_highest_applied_seq_is_a_rollback() {
+    let s = signer();
+    let seq = Catalog::embedded().seq() + 2;
+    let json = catalog_with_seq(seq);
+    let sig = s.sign(&json, &comment_for(&json));
+    let keys = [s.pk.as_str()];
+    let (c, err) = load_with(Some((&json, &sig)), seq, &keys);
+    assert_eq!((c.seq(), err), (seq, None));
+    let (c, err) = load_with(Some((&json, &sig)), seq + 1, &keys);
+    assert_eq!(c.source(), Source::Embedded);
+    assert_eq!(
+        err,
+        Some(CatalogError::Rollback {
+            seq,
+            floor: seq + 1
+        })
+    );
+}
+
+#[test]
+fn legacy_signature_is_refused() {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    let s = signer();
+    let json = catalog_with_seq(5);
+    let sig = s.sign(&json, &comment_for(&json));
+    // Same bytes, algorithm id "ED" (pre-hashed) turned into legacy "Ed".
+    let mut lines: Vec<String> = sig.lines().map(str::to_owned).collect();
+    let mut raw = STANDARD.decode(&lines[1]).unwrap();
+    assert_eq!(&raw[..2], b"ED");
+    raw[..2].copy_from_slice(b"Ed");
+    lines[1] = STANDARD.encode(raw);
+    let legacy = lines.join("\n") + "\n";
+    assert_eq!(
+        check(&s, &json, &legacy, 0).err(),
+        Some(CatalogError::Signature)
+    );
+}
+
+#[test]
+fn unknown_levels_and_terms_states_do_not_reject_the_catalog() {
+    let s = signer();
+    let mut doc: serde_json::Value = serde_json::from_slice(&catalog_with_seq(2)).unwrap();
+    let opus = &mut doc["models"]["anthropic"][1];
+    opus["reasoning"]["default"] = "xhigh".into();
+    opus["reasoning"]["levels"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"effort": "max", "wire": {"output_config": {"effort": "max"}}}));
+    doc["terms"][0]["cases"]["server_routine"] = "needs_review".into();
+    let json = serde_json::to_vec(&doc).unwrap();
+    let c = check(&s, &json, &s.sign(&json, &comment_for(&json)), 0).unwrap();
+    let m = c.model_meta(Vendor::Anthropic, "claude-opus-5-5").unwrap();
+    assert_eq!(m.default_reasoning(), None);
+    assert_eq!(m.reasoning_levels().len(), 3);
+    assert_eq!(
+        c.terms("anthropic", "api_key", "server_routine"),
+        Some(TermsState::Unknown)
+    );
+}
+
+#[test]
+fn console_url_must_be_https() {
+    let s = signer();
+    for url in [
+        "http://evil.example/keys",
+        "javascript:alert(1)",
+        "https://a b",
+    ] {
+        let mut doc: serde_json::Value = serde_json::from_slice(&catalog_with_seq(2)).unwrap();
+        doc["vendors"]["openai"]["console_url"] = url.into();
+        let json = serde_json::to_vec(&doc).unwrap();
+        let sig = s.sign(&json, &comment_for(&json));
+        assert!(
+            matches!(check(&s, &json, &sig, 0), Err(CatalogError::Invalid(_))),
+            "{url}"
+        );
+    }
+}
+
+#[test]
+fn local_vendors_are_free_even_without_catalog_entry() {
+    let s = signer();
+    let mut doc: serde_json::Value = serde_json::from_slice(&catalog_with_seq(2)).unwrap();
+    doc["vendors"]["ollama"]["billing"] = "metered".into();
+    doc["vendors"].as_object_mut().unwrap().remove("lmstudio");
+    let json = serde_json::to_vec(&doc).unwrap();
+    let c = check(&s, &json, &s.sign(&json, &comment_for(&json)), 0).unwrap();
+    for vendor in [Vendor::Ollama, Vendor::Lmstudio] {
+        let p = c.price(vendor, "qwen3:8b").unwrap();
+        assert_eq!(cost_musd(&usage(10, 10, 10, 10), &p), Some(0));
+    }
 }

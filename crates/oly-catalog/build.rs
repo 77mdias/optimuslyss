@@ -3,9 +3,10 @@
 //! - `catalog/catalog.json.minisig` committed (release, signed offline by the
 //!   catalog key holder, D-4): used as is; only `keys/*.pub` are trusted.
 //! - No committed signature (development, M1): the build makes a throwaway
-//!   Ed25519 key, signs the JSON with it and trusts its public key for this
-//!   build only. The private key lives in this process and is dropped, so no
-//!   one can sign anything else with it. Release builds warn.
+//!   Ed25519 key, signs the JSON with it and trusts its public key for the
+//!   embedded copy only (never for a downloaded catalog). The private key
+//!   lives in this process and is dropped. A release build in this state
+//!   fails unless `OLY_CATALOG_DEV=1` says it on purpose.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -20,6 +21,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", json_path.display());
     println!("cargo:rerun-if-changed={}", sig_path.display());
     println!("cargo:rerun-if-changed={}", keys_dir.display());
+    println!("cargo:rerun-if-env-changed=OLY_CATALOG_DEV");
 
     let mut keys: Vec<String> = Vec::new();
     if let Ok(entries) = fs::read_dir(&keys_dir) {
@@ -40,18 +42,21 @@ fn main() {
         }
     }
 
-    let dev_signed = !sig_path.exists();
-    let minisig = if dev_signed {
-        if env::var("PROFILE").as_deref() == Ok("release") {
-            println!(
-                "cargo:warning=oly-catalog: catalog.json has no committed signature; signing with a throwaway development key"
+    let mut dev_key: Option<String> = None;
+    let minisig = if !sig_path.exists() {
+        let release = env::var("PROFILE").as_deref() == Ok("release");
+        let allowed = env::var("OLY_CATALOG_DEV").as_deref() == Ok("1");
+        if release && !allowed {
+            panic!(
+                "oly-catalog: catalog/catalog.json.minisig is missing. Sign the catalog with the \
+                 production key (keys/README.md) or set OLY_CATALOG_DEV=1 for a development build."
             );
         }
         let json = fs::read(&json_path).unwrap();
         let doc: serde_json::Value = serde_json::from_slice(&json).expect("catalog.json parses");
         let pair = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
             .unwrap();
-        keys.push(pair.pk.to_base64());
+        dev_key = Some(pair.pk.to_base64());
         let seq = doc["seq"].as_u64().expect("seq is an integer");
         let published_at = doc["published_at"].as_str().expect("published_at is text");
         let trusted = format!("seq:{seq} published_at:{published_at}");
@@ -73,6 +78,7 @@ fn main() {
     for k in &keys {
         writeln!(rs, "    {k:?},").unwrap();
     }
-    writeln!(rs, "];\npub(crate) const DEV_SIGNED: bool = {dev_signed};").unwrap();
+    writeln!(rs, "];\n/// Trusted for the embedded copy only.").unwrap();
+    writeln!(rs, "pub(crate) const DEV_KEY: Option<&str> = {dev_key:?};").unwrap();
     fs::write(out.join("keys.rs"), rs).unwrap();
 }
