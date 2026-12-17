@@ -71,6 +71,67 @@ pub fn harden_process() {
 
 static DUMPABLE_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// `OLY_MEMORY_REPORT=<path>` (Linux): every 30 s the core writes its own memory
+/// to `path` (0600). `PR_SET_DUMPABLE 0` makes `/proc/<core>/smaps_rollup`
+/// unreadable from outside, so `scripts/measure-rss.sh` reads this file instead.
+pub(crate) fn spawn_memory_report() {
+    #[cfg(target_os = "linux")]
+    if let Some(path) = std::env::var_os("OLY_MEMORY_REPORT").filter(|p| !p.is_empty()) {
+        let path = std::path::PathBuf::from(path);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+            loop {
+                tick.tick().await;
+                if let Err(e) = write_memory_report(&path) {
+                    tracing::warn!(error = %e, "memory report not written");
+                }
+            }
+        });
+    }
+}
+
+/// `key=value` lines, sizes in KiB: `Rss` (VmRSS), `Pss`, `SwapPss`, `RssAnon`
+/// and `USS` (Private_Clean + Private_Dirty), plus `pid` and `at`.
+#[cfg(target_os = "linux")]
+fn write_memory_report(path: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let sm = std::fs::read_to_string("/proc/self/smaps_rollup")?;
+    let st = std::fs::read_to_string("/proc/self/status")?;
+    let kib = |text: &str, key: &str| -> u64 {
+        text.lines()
+            .find_map(|l| {
+                l.strip_prefix(key)?
+                    .strip_prefix(':')?
+                    .split_whitespace()
+                    .next()?
+                    .parse()
+                    .ok()
+            })
+            .unwrap_or(0)
+    };
+    let body = format!(
+        "pid={}\nat={}\nRss={}\nPss={}\nSwapPss={}\nRssAnon={}\nUSS={}\n",
+        std::process::id(),
+        now_iso(),
+        kib(&st, "VmRSS"),
+        kib(&sm, "Pss"),
+        kib(&sm, "SwapPss"),
+        kib(&st, "RssAnon"),
+        kib(&sm, "Private_Clean") + kib(&sm, "Private_Dirty"),
+    );
+    // Written whole, then renamed: the script never reads half a report.
+    let tmp = path.with_extension("tmp");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?
+        .write_all(body.as_bytes())?;
+    std::fs::rename(tmp, path)
+}
+
 /// Logs go to stderr through the redactor, and so does a panic message (req. 8).
 /// Level from `OLY_LOG` (`info` by default).
 pub fn init_logging(redactor: &oly_secrets::Redactor) {
@@ -113,6 +174,25 @@ mod tests {
         let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
         let owner = oly_providers::socket_owner_of(&oly_providers::BaseUrl::parse(&url).unwrap());
         assert_eq!(owner, oly_providers::SocketOwner::SameUser);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memory_report_has_every_field_and_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(new_id("oly-mem"));
+        write_memory_report(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(mode, 0o600);
+        let get = |k: &str| -> u64 {
+            let line = text.lines().find_map(|l| l.strip_prefix(&format!("{k}="))).unwrap();
+            line.parse().unwrap_or_else(|_| panic!("{k}={line}"))
+        };
+        assert_eq!(get("pid"), u64::from(std::process::id()));
+        assert!(get("Rss") > 0 && get("Pss") > 0 && get("USS") > 0 && get("RssAnon") > 0);
+        let _ = get("SwapPss");
     }
 
     #[test]

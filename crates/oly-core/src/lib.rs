@@ -158,6 +158,7 @@ impl Core {
             session_confirmed: Mutex::default(),
         });
         core.sync_secrets().await;
+        util::spawn_memory_report();
         Ok(core)
     }
 
