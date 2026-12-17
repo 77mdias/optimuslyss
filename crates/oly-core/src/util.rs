@@ -187,7 +187,10 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert_eq!(mode, 0o600);
         let get = |k: &str| -> u64 {
-            let line = text.lines().find_map(|l| l.strip_prefix(&format!("{k}="))).unwrap();
+            let line = text
+                .lines()
+                .find_map(|l| l.strip_prefix(&format!("{k}=")))
+                .unwrap();
             line.parse().unwrap_or_else(|_| panic!("{k}={line}"))
         };
         assert_eq!(get("pid"), u64::from(std::process::id()));

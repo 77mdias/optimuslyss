@@ -371,12 +371,27 @@ async fn a_panicking_turn_fails_and_frees_the_thread() {
         .await
         .unwrap();
     let up = finished(&ev, &sent.task_id).await;
-    assert_eq!((up.status, up.error.unwrap().code.as_str()), (TaskStatus::Failed, "internal"));
-    let page = t.core.chat_history(sent.thread_id.clone(), None, None).await.unwrap();
-    assert_eq!(page.items[1].body.turn.as_ref().unwrap()["status"], "failed");
+    assert_eq!(
+        (up.status, up.error.unwrap().code.as_str()),
+        (TaskStatus::Failed, "internal")
+    );
+    let page = t
+        .core
+        .chat_history(sent.thread_id.clone(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        page.items[1].body.turn.as_ref().unwrap()["status"],
+        "failed"
+    );
     let again = t
         .core
-        .chat_send(Some(sent.thread_id), "de novo".into(), model(&pid, "m"), None)
+        .chat_send(
+            Some(sent.thread_id),
+            "de novo".into(),
+            model(&pid, "m"),
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(finished(&ev, &again.task_id).await.status, TaskStatus::Done);
@@ -425,7 +440,10 @@ async fn provider_failures_map_to_plan_codes() {
         .unwrap();
     let up = finished(&ev, &sent.task_id).await;
     let e = up.error.unwrap();
-    assert_eq!((e.code.as_str(), e.params["vendor"].as_str()), ("content_blocked", "Anthropic"));
+    assert_eq!(
+        (e.code.as_str(), e.params["vendor"].as_str()),
+        ("content_blocked", "Anthropic")
+    );
 }
 
 #[tokio::test]
@@ -796,12 +814,27 @@ async fn local_servers_of_other_users_need_a_confirmation() {
     t.connector.set_local_owner(SocketOwner::OtherUser(978));
     let sent = t
         .core
-        .chat_send(Some(sent.thread_id), "oi".into(), model(&p.row.id, "m"), None)
+        .chat_send(
+            Some(sent.thread_id),
+            "oi".into(),
+            model(&p.row.id, "m"),
+            None,
+        )
         .await
         .unwrap();
-    assert_eq!(finished(&ev, &sent.task_id).await.error.unwrap().code, "local_unconfirmed");
-    assert_eq!(t.core.provider_list().await.unwrap()[0].row.status, ProviderStatus::Detected);
-    assert_eq!(t.connector.requests().len(), 1, "the turn never reached the server");
+    assert_eq!(
+        finished(&ev, &sent.task_id).await.error.unwrap().code,
+        "local_unconfirmed"
+    );
+    assert_eq!(
+        t.core.provider_list().await.unwrap()[0].row.status,
+        ProviderStatus::Detected
+    );
+    assert_eq!(
+        t.connector.requests().len(),
+        1,
+        "the turn never reached the server"
+    );
 
     // Connected without asking (same user), then the socket changes hands.
     let t = TestCore::start().await;
@@ -832,16 +865,30 @@ async fn unverifiable_owners_are_confirmed_for_the_session_only() {
         t.connector.set_local_owner(SocketOwner::Unknown);
         let p = t.core.provider_detect_local(None).await.unwrap().remove(0);
         assert_eq!(p.row.status, ProviderStatus::Detected);
-        assert_eq!(t.core.provider_test(&p.row.id).await.unwrap().row.status, ProviderStatus::Connected);
-        let sent = t.core.chat_send(None, "oi".into(), model(&p.row.id, "m"), None).await.unwrap();
+        assert_eq!(
+            t.core.provider_test(&p.row.id).await.unwrap().row.status,
+            ProviderStatus::Connected
+        );
+        let sent = t
+            .core
+            .chat_send(None, "oi".into(), model(&p.row.id, "m"), None)
+            .await
+            .unwrap();
         assert_eq!(finished(&ev, &sent.task_id).await.status, TaskStatus::Done);
         p.row.id
     };
     let t = TestCore::start_in(dir.clone(), keys).await;
     let ev = subscribe(&t.core);
     t.connector.set_local_owner(SocketOwner::Unknown);
-    let sent = t.core.chat_send(None, "oi".into(), model(&pid, "m"), None).await.unwrap();
-    assert_eq!(finished(&ev, &sent.task_id).await.error.unwrap().code, "local_unconfirmed");
+    let sent = t
+        .core
+        .chat_send(None, "oi".into(), model(&pid, "m"), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        finished(&ev, &sent.task_id).await.error.unwrap().code,
+        "local_unconfirmed"
+    );
     drop(t);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -916,7 +963,10 @@ async fn canary_secret_never_leaves_the_core() {
         outputs.push((f, String::from_utf8_lossy(&bytes).into_owned()));
     }
     if let Ok(dir) = std::fs::read_dir(t.dir.join("backups")) {
-        for e in dir.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "db")) {
+        for e in dir
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "db"))
+        {
             let bytes = std::fs::read(e.path()).unwrap();
             outputs.push(("backup", String::from_utf8_lossy(&bytes).into_owned()));
         }

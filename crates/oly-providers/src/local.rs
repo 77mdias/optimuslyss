@@ -119,14 +119,16 @@ pub fn socket_owner_of(base_url: &BaseUrl) -> SocketOwner {
 pub(crate) fn socket_owner(ip: IpAddr, port: u16) -> SocketOwner {
     // Real UID from `/proc/self/status` (no libc, no unsafe). Not the owner of
     // `/proc/self`: after `PR_SET_DUMPABLE 0` (the hosts set it, req. 25) that is root.
-    let me = std::fs::read_to_string("/proc/self/status").ok().and_then(|st| {
-        st.lines()
-            .find_map(|l| l.strip_prefix("Uid:"))?
-            .split_whitespace()
-            .next()?
-            .parse::<u32>()
-            .ok()
-    });
+    let me = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|st| {
+            st.lines()
+                .find_map(|l| l.strip_prefix("Uid:"))?
+                .split_whitespace()
+                .next()?
+                .parse::<u32>()
+                .ok()
+        });
     let Some(me) = me else {
         return SocketOwner::Unknown;
     };

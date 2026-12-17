@@ -62,7 +62,6 @@ fn check_label(label: &str) -> Result<(), ApiError> {
     }
 }
 
-
 impl Core {
     pub async fn provider_list(&self) -> Result<Vec<ProviderView>, ApiError> {
         self.store
@@ -576,7 +575,6 @@ fn view(c: &rusqlite::Connection, row: providers::Provider) -> rusqlite::Result<
     };
     Ok(ProviderView { row, key_hint })
 }
-
 
 /// The address class pinned at the first connection (S-11).
 fn address_class(p: &providers::Provider) -> Option<AddrClass> {

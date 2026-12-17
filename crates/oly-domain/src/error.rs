@@ -47,6 +47,9 @@ impl std::error::Error for ApiError {}
 mod tests {
     #[test]
     fn message_key_is_errors_dot_code() {
-        assert_eq!(super::ApiError::new("thread_busy").message_key, "errors.thread_busy");
+        assert_eq!(
+            super::ApiError::new("thread_busy").message_key,
+            "errors.thread_busy"
+        );
     }
 }

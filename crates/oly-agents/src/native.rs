@@ -121,7 +121,12 @@ pub async fn run_turn(
     };
     drop(stream);
     acc.push(StreamKind::Text, text_r.finish(), arrived, &mut emit);
-    acc.push(StreamKind::Reasoning, reasoning_r.finish(), arrived, &mut emit);
+    acc.push(
+        StreamKind::Reasoning,
+        reasoning_r.finish(),
+        arrived,
+        &mut emit,
+    );
     acc.flush(&mut emit);
     TurnOutcome {
         text: acc.text,
@@ -310,7 +315,12 @@ mod tests {
         assert_eq!(batches[0].deltas.len(), 1);
         assert_eq!(batches[0].deltas[0].kind, StreamKind::Reasoning);
         assert_eq!(batches[0].deltas[0].text, r);
-        assert!(batches[1..].iter().flat_map(|b| &b.deltas).all(|d| d.kind == StreamKind::Text));
+        assert!(
+            batches[1..]
+                .iter()
+                .flat_map(|b| &b.deltas)
+                .all(|d| d.kind == StreamKind::Text)
+        );
     }
 
     #[tokio::test(start_paused = true)]

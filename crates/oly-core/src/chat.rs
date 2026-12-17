@@ -327,7 +327,10 @@ impl Core {
                     TurnEnd::Done => (TaskStatus::Done, None),
                     TurnEnd::Cancelled => (TaskStatus::Cancelled, None),
                     TurnEnd::ContentBlocked => {
-                        let vendor = p.as_ref().map(|p| vendor_label(p.vendor)).unwrap_or_default();
+                        let vendor = p
+                            .as_ref()
+                            .map(|p| vendor_label(p.vendor))
+                            .unwrap_or_default();
                         let e = ApiError::new("content_blocked").with_param("vendor", vendor);
                         (TaskStatus::Failed, Some(e))
                     }

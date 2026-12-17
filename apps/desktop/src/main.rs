@@ -59,10 +59,10 @@ fn allowed_navigation(url: &Url) -> bool {
     };
     target == app
         || cfg!(debug_assertions)
-        && matches!(
-            (url.scheme(), url.host_str(), url.port()),
-            ("http", Some("localhost"), Some(5173))
-        )
+            && matches!(
+                (url.scheme(), url.host_str(), url.port()),
+                ("http", Some("localhost"), Some(5173))
+            )
 }
 
 /// A reloaded page subscribes again; until then nothing goes to the old one (plan §3).

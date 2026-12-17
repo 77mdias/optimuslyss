@@ -197,5 +197,8 @@ async fn errors_go_out_redacted() {
     .unwrap();
     let err = call(&t, key, json!({})).await.unwrap_err();
     assert_eq!(err.code, "unknown_method");
-    assert!(!serde_json::to_string(&err).unwrap().contains("canary"), "{err:?}");
+    assert!(
+        !serde_json::to_string(&err).unwrap().contains("canary"),
+        "{err:?}"
+    );
 }
