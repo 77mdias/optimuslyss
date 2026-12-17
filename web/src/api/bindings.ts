@@ -81,6 +81,8 @@ export type ChatSent = {
 	thread_id: string,
 	/**  The user message just saved. */
 	message_id: string,
+	/**  Its text as saved: a known key pasted into it is already `[REDACTED]`. */
+	text: string,
 };
 
 /**  Envelope of every event: `{topic, seq, at, data}` (SRS §7.3). */

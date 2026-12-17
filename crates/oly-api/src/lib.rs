@@ -115,21 +115,26 @@ macro_rules! catalog {
             method: &str,
             params: serde_json::Value,
         ) -> Result<serde_json::Value, ApiError> {
-            match method {
-                $($method => {
-                    let params: $params =
-                        serde_json::from_value(params).map_err(invalid_params)?;
-                    let result = $name(ctx, params).await?;
-                    serde_json::to_value(result).map_err(|_| ApiError::new("internal"))
-                })*
-                $($smethod => {
-                    let params: $sparams =
-                        serde_json::from_value(params).map_err(invalid_params)?;
-                    let result = $sname(ctx, params).await?;
-                    serde_json::to_value(result).map_err(|_| ApiError::new("internal"))
-                })*
-                _ => Err(ApiError::new("unknown_method").with_param("method", method)),
+            // Req. 8: every error goes over the wire through the redactor.
+            let result = async {
+                match method {
+                    $($method => {
+                        let params: $params =
+                            serde_json::from_value(params).map_err(invalid_params)?;
+                        let result = $name(ctx, params).await?;
+                        serde_json::to_value(result).map_err(|_| ApiError::new("internal"))
+                    })*
+                    $($smethod => {
+                        let params: $sparams =
+                            serde_json::from_value(params).map_err(invalid_params)?;
+                        let result = $sname(ctx, params).await?;
+                        serde_json::to_value(result).map_err(|_| ApiError::new("internal"))
+                    })*
+                    _ => Err(ApiError::new("unknown_method").with_param("method", method)),
+                }
             }
+            .await;
+            result.map_err(|e| ctx.core.redactor().redact_error(e))
         }
 
         /// Every type that crosses the boundary, for the bindings generator.
@@ -155,7 +160,10 @@ macro_rules! catalog {
                         params: ::oly_api::$params,
                     ) -> ::std::result::Result<::oly_api::$result, ::oly_api::ApiError> {
                         let ctx = ::oly_api::CallContext::new(::std::sync::Arc::clone(&core));
-                        ::oly_api::$name(&ctx, params).await
+                        // Req. 8: the redactor on everything that goes over the wire.
+                        ::oly_api::$name(&ctx, params)
+                            .await
+                            .map_err(|e| core.redactor().redact_error(e))
                     }
                 )*
                 $(
@@ -170,7 +178,9 @@ macro_rules! catalog {
                         let key = ::std::format!("tauri:{}", webview.label());
                         let sink = ::oly_api::EventSink::new(key, move |e| on_event.send(e).is_ok());
                         let ctx = ::oly_api::CallContext::with_events(::std::sync::Arc::clone(&core), sink);
-                        ::oly_api::$sname(&ctx, params).await
+                        ::oly_api::$sname(&ctx, params)
+                            .await
+                            .map_err(|e| core.redactor().redact_error(e))
                     }
                 )*
 

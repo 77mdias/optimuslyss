@@ -25,6 +25,8 @@ pub struct ChatSent {
     pub thread_id: String,
     /// The user message just saved.
     pub message_id: String,
+    /// Its text as saved: a known key pasted into it is already `[REDACTED]`.
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -143,6 +145,7 @@ pub async fn chat_send(ctx: &CallContext, params: ChatSendParams) -> Result<Chat
         task_id: sent.task_id,
         thread_id: sent.thread_id,
         message_id: sent.message_id,
+        text: sent.text,
     })
 }
 

@@ -50,11 +50,15 @@ impl oly_core::Host for DesktopHost {
 /// The webview stays on the app's own origin (req. 16, S-15): links leave only
 /// through `app.open_external`. The Vite dev server is allowed in debug builds.
 fn allowed_navigation(url: &Url) -> bool {
-    let dev = cfg!(debug_assertions);
-    matches!(
-        (url.scheme(), url.host_str(), url.port()),
-        ("tauri", Some("localhost"), None) | ("http", Some("tauri.localhost"), None)
-    ) || dev
+    let target = (url.scheme(), url.host_str(), url.port());
+    // The app origin is `http://tauri.localhost` on Windows, `tauri://localhost` elsewhere.
+    let app = if cfg!(windows) {
+        ("http", Some("tauri.localhost"), None)
+    } else {
+        ("tauri", Some("localhost"), None)
+    };
+    target == app
+        || cfg!(debug_assertions)
         && matches!(
             (url.scheme(), url.host_str(), url.port()),
             ("http", Some("localhost"), Some(5173))
@@ -349,8 +353,8 @@ mod tests {
     #[test]
     fn navigation_stays_on_the_app_origin() {
         let ok = |u: &str| allowed_navigation(&u.parse().unwrap());
-        assert!(ok("tauri://localhost/index.html"));
-        assert!(ok("http://tauri.localhost/#/threads"));
+        assert_eq!(ok("tauri://localhost/index.html"), !cfg!(windows));
+        assert_eq!(ok("http://tauri.localhost/#/threads"), cfg!(windows));
         assert!(ok("http://localhost:5173/"), "dev server in debug builds");
         for bad in [
             "https://evil.example/",

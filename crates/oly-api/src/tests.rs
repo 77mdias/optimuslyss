@@ -132,6 +132,7 @@ async fn subscribe_send_and_read_back_the_turn() {
     .await
     .unwrap();
     let thread_id = sent["thread_id"].clone();
+    assert_eq!(sent["text"], "oi");
     tokio::time::timeout(Duration::from_secs(10), async {
         while events.lock().unwrap().len() < 2 {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -181,4 +182,20 @@ async fn provider_errors_carry_vendor_and_host_but_never_the_key() {
     assert_eq!(err.params["vendor"], "OpenAI");
     assert_eq!(err.params["host"], "api.openai.com");
     assert!(!serde_json::to_string(&err).unwrap().contains("canary"));
+}
+
+#[tokio::test]
+async fn errors_go_out_redacted() {
+    let t = TestCore::start().await;
+    let key = "sk-wire-canary-0123456789";
+    call(
+        &t,
+        "provider.add_api_key",
+        json!({"provider_id": null, "vendor": "openai", "label": "", "base_url": null, "key": key}),
+    )
+    .await
+    .unwrap();
+    let err = call(&t, key, json!({})).await.unwrap_err();
+    assert_eq!(err.code, "unknown_method");
+    assert!(!serde_json::to_string(&err).unwrap().contains("canary"), "{err:?}");
 }

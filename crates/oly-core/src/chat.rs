@@ -23,6 +23,8 @@ pub struct Sent {
     pub message_id: String,
     /// The agent message, saved now with status `running` and filled at the end.
     pub agent_message_id: String,
+    /// The user text as saved (redacted).
+    pub text: String,
 }
 
 /// A turn in flight: its thread, its cancel token and what was sent so far
@@ -54,6 +56,7 @@ impl Core {
         }
         // A known key pasted into the chat is neither stored nor sent to a model (req. 8).
         let text = self.redactor.redact(&text);
+        let saved_text = text.clone();
         let p = self.provider(&model.provider_id).await?;
         match p.status {
             ProviderStatus::Detected => return Err(ApiError::new("local_unconfirmed")),
@@ -111,7 +114,7 @@ impl Core {
                             id: msg,
                             thread_id: thr.clone(),
                             role: messages::Role::User,
-                            body: messages::MessageBody::text(text),
+                            body: messages::MessageBody::text(saved_text),
                         },
                     )?;
                     messages::insert(
@@ -157,6 +160,7 @@ impl Core {
             thread_id,
             message_id,
             agent_message_id,
+            text,
         };
         let s = sent.clone();
         let turn = tokio::spawn(async move { core.run(s, model, reasoning, token).await });
