@@ -58,7 +58,8 @@ impl MessagesDecoder {
             .pointer("/output_tokens_details/thinking_tokens")
             .and_then(Value::as_u64)
         {
-            self.usage.reasoning = count(x);
+            // Informational only, never above the output it is part of (plan §4).
+            self.usage.reasoning = count(x).min(self.usage.output);
         }
     }
 }
@@ -143,4 +144,19 @@ pub(crate) fn models(v: &Value) -> (Vec<RemoteModel>, Option<String>) {
         .then(|| v["last_id"].as_str().map(str::to_owned))
         .flatten();
     (list, next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reasoning_never_exceeds_output() {
+        let mut d = MessagesDecoder::default();
+        d.merge_usage(&serde_json::json!({
+            "output_tokens": 40,
+            "output_tokens_details": { "thinking_tokens": 90 }
+        }));
+        assert_eq!((d.usage.output, d.usage.reasoning), (40, 40));
+    }
 }
