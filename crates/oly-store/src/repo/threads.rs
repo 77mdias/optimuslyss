@@ -1,0 +1,97 @@
+//! `threads` (conversations).
+
+use oly_domain::ModelRef;
+use rusqlite::{Connection, params};
+
+use super::{Page, bad_cursor, from_json};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThreadRow {
+    pub id: String,
+    /// Set by `rename`, else the first user message cut to 80 characters.
+    pub title: String,
+    /// Time of the last message.
+    pub updated_at: String,
+    /// `turn.model` of the newest message that has one.
+    pub last_model: Option<ModelRef>,
+    /// A task of this thread is queued or running.
+    pub busy: bool,
+}
+
+/// New `app` thread with no title.
+pub fn create(conn: &Connection, id: &str, agent_id: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        concat!(
+            "INSERT INTO threads (id, agent_id, channel, created_at, updated_at) VALUES (?1, ?2, 'app', ",
+            now!(),
+            ", ",
+            now!(),
+            ")"
+        ),
+        [id, agent_id],
+    )?;
+    Ok(())
+}
+
+/// Most recently updated first. `limit` is clamped by [`super::page_limit`] rules.
+pub fn list_page(
+    conn: &Connection,
+    cursor: Option<&str>,
+    limit: u32,
+) -> rusqlite::Result<Page<ThreadRow>> {
+    let limit = super::page_limit(Some(limit));
+    // Cursor = "<updated_at>|<id>" of the last row of the previous page.
+    let (after_at, after_id) = match cursor {
+        None => ("9999", ""),
+        Some(c) => c.split_once('|').ok_or_else(bad_cursor)?,
+    };
+    let mut stmt = conn.prepare_cached(
+        "SELECT t.id,
+                COALESCE(t.title,
+                  (SELECT substr(json_extract(m.body, '$.text'), 1, 80) FROM messages m
+                   WHERE m.thread_id = t.id AND m.role = 'user' ORDER BY m.rowid LIMIT 1), ''),
+                t.updated_at,
+                (SELECT json_extract(m.body, '$.turn.model') FROM messages m
+                 WHERE m.thread_id = t.id AND json_extract(m.body, '$.turn.model') IS NOT NULL
+                 ORDER BY m.rowid DESC LIMIT 1),
+                EXISTS (SELECT 1 FROM tasks k WHERE k.thread_id = t.id AND k.status IN ('queued', 'running'))
+         FROM threads t
+         WHERE (t.updated_at, t.id) < (?1, ?2)
+         ORDER BY t.updated_at DESC, t.id DESC
+         LIMIT ?3",
+    )?;
+    let mut items = stmt
+        .query_map(params![after_at, after_id, limit + 1], |r| {
+            let model: Option<String> = r.get(3)?;
+            Ok(ThreadRow {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                updated_at: r.get(2)?,
+                last_model: model.map(|m| from_json(3, &m)).transpose()?,
+                busy: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let next_cursor = if items.len() > limit as usize {
+        items.truncate(limit as usize);
+        items.last().map(|t| [&t.updated_at, "|", &t.id].concat())
+    } else {
+        None
+    };
+    Ok(Page { items, next_cursor })
+}
+
+/// `title` is 1 to 100 characters (checked by the database too). `false` if the id does not exist.
+pub fn rename(conn: &Connection, id: &str, title: &str) -> rusqlite::Result<bool> {
+    Ok(conn.execute(
+        "UPDATE threads SET title = ?2 WHERE id = ?1",
+        params![id, title],
+    )? == 1)
+}
+
+/// Deletes the thread, its messages and its tasks; `usage_events` stay (CUS-01).
+/// Refusing a busy thread is the caller's job (`thread_busy`). `false` if the id does not exist.
+pub fn delete(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
+    conn.execute("DELETE FROM tasks WHERE thread_id = ?1", [id])?;
+    Ok(conn.execute("DELETE FROM threads WHERE id = ?1", [id])? == 1)
+}
