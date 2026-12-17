@@ -2646,8 +2646,14 @@ dependencies = [
 name = "oly-agents"
 version = "0.0.0"
 dependencies = [
+ "futures-util",
+ "oly-domain",
+ "oly-providers",
  "oly-sandbox",
+ "oly-secrets",
  "serde_json",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
