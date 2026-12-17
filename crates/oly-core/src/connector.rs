@@ -69,7 +69,8 @@ pub trait Connector: Send + Sync + 'static {
 /// The connector a host uses: [`HttpConnector`], or the offline fake endpoint
 /// when `OLY_FAKE_PROVIDER=1` in a debug build (dev demo).
 pub fn default_connector() -> Arc<dyn Connector> {
-    if cfg!(debug_assertions) && std::env::var("OLY_FAKE_PROVIDER").is_ok_and(|v| v == "1") {
+    #[cfg(debug_assertions)]
+    if std::env::var("OLY_FAKE_PROVIDER").is_ok_and(|v| v == "1") {
         tracing::warn!("OLY_FAKE_PROVIDER=1: model calls go to the offline fake endpoint");
         return Arc::new(crate::fake::FakeConnector::new());
     }
@@ -170,7 +171,7 @@ pub struct ErrorContext {
 /// carry `vendor`, `host`, `status` and `seconds`.
 pub fn provider_error(e: &ProviderError, cx: &ErrorContext) -> ApiError {
     use ProviderErrorKind as K;
-    let vendor = vendor_name(cx.vendor);
+    let vendor = vendor_label(cx.vendor);
     let mut retryable = false;
     let mut err = match e.kind {
         K::Network | K::Timeout if cx.after_first_byte => {
@@ -225,6 +226,19 @@ pub fn provider_error(e: &ProviderError, cx: &ErrorContext) -> ApiError {
 }
 
 /// The serde name, e.g. `openai_compat`.
+/// The name the user sees, for error `params.vendor`.
+pub fn vendor_label(v: Vendor) -> &'static str {
+    match v {
+        Vendor::Anthropic => "Anthropic",
+        Vendor::Openai => "OpenAI",
+        Vendor::Gemini => "Gemini",
+        Vendor::Openrouter => "OpenRouter",
+        Vendor::Ollama => "Ollama",
+        Vendor::Lmstudio => "LM Studio",
+        _ => "OpenAI-compatível",
+    }
+}
+
 pub fn vendor_name(v: Vendor) -> String {
     match serde_json::to_value(v) {
         Ok(serde_json::Value::String(s)) => s,

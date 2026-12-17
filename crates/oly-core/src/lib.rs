@@ -17,6 +17,8 @@ use oly_store::{Store, StoreError};
 
 mod chat;
 pub mod connector;
+// Never in a release build: tests (`test-util`) and the dev demo only.
+#[cfg(any(debug_assertions, test, feature = "test-util"))]
 pub mod fake;
 mod hub;
 mod providers;

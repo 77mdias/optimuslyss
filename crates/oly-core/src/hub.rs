@@ -48,6 +48,10 @@ impl EventHub {
 
     /// Sends to every matching subscriber, in `seq` order (sinks never block), and
     /// drops the ones whose other end is gone.
+    ///
+    /// Back-pressure differs per transport: the WebSocket sink drops past 256
+    /// queued events (a `seq` gap), but the Tauri `Channel` has no queue limit
+    /// (each send schedules a webview eval), so a stalled webview buffers there.
     pub fn publish(&self, topic: &str, at: String, data: EventData) {
         let mut inner = self.lock();
         let seq = inner.seq.entry(topic.to_owned()).or_insert(0);

@@ -55,6 +55,7 @@ pub fn now_iso() -> String {
 /// Call first thing in `main`, before any thread or file: new files are private
 /// to the user (`umask 077`, req. 21) and the process cannot be dumped or
 /// ptrace-attached by other processes of the same user (`PR_SET_DUMPABLE 0`, req. 25).
+/// Runs before the logger exists: a failure is logged by [`init_logging`].
 pub fn harden_process() {
     #[cfg(unix)]
     {
@@ -64,9 +65,11 @@ pub fn harden_process() {
     if rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
         .is_err()
     {
-        tracing::warn!("could not set PR_SET_DUMPABLE to 0");
+        DUMPABLE_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
+
+static DUMPABLE_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Logs go to stderr through the redactor, and so does a panic message (req. 8).
 /// Level from `OLY_LOG` (`info` by default).
@@ -79,12 +82,38 @@ pub fn init_logging(redactor: &oly_secrets::Redactor) {
         .with_writer(move || r.writer(std::io::stderr()))
         .try_init();
     redactor.install_panic_hook();
+    if DUMPABLE_FAILED.load(std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!("could not set PR_SET_DUMPABLE to 0");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// Req. 21 and 25: after hardening, new files are 0600 and the process is not dumpable.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hardening_sets_umask_and_dumpable() {
+        use std::os::unix::fs::PermissionsExt;
+        harden_process();
+        assert_eq!(
+            rustix::process::dumpable_behavior().unwrap(),
+            rustix::process::DumpableBehavior::NotDumpable
+        );
+        let f = std::env::temp_dir().join(new_id("oly-umask"));
+        std::fs::write(&f, b"x").unwrap();
+        let mode = std::fs::metadata(&f).unwrap().permissions().mode() & 0o777;
+        std::fs::remove_file(&f).unwrap();
+        assert_eq!(mode, 0o600);
+        // A non-dumpable process still recognises its own listener (D6): `/proc/self`
+        // is root's now, so the UID must come from elsewhere.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        let owner = oly_providers::socket_owner_of(&oly_providers::BaseUrl::parse(&url).unwrap());
+        assert_eq!(owner, oly_providers::SocketOwner::SameUser);
+    }
 
     #[test]
     fn iso_matches_known_instants() {

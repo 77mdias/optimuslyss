@@ -11,7 +11,7 @@ use oly_store::repo::{Page, agents, messages, tasks, threads, usage};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use crate::connector::provider_error;
+use crate::connector::{provider_error, vendor_label};
 use crate::{Core, iso, new_id, now_iso, store_err};
 
 /// What `chat.send` returns.
@@ -142,7 +142,14 @@ impl Core {
         };
         if let Err(e) = saved {
             self.turns.lock().unwrap().remove(&task_id);
-            return Err(store_err(e));
+            return Err(match e {
+                oly_store::StoreError::Sqlite(rusqlite::Error::InvalidParameterName(f))
+                    if f == "thread_id" =>
+                {
+                    thread_not_found()
+                }
+                e => store_err(e),
+            });
         }
         let core = self.clone();
         let sent = Sent {
@@ -316,7 +323,9 @@ impl Core {
                     TurnEnd::Done => (TaskStatus::Done, None),
                     TurnEnd::Cancelled => (TaskStatus::Cancelled, None),
                     TurnEnd::ContentBlocked => {
-                        (TaskStatus::Failed, Some(ApiError::new("content_blocked")))
+                        let vendor = p.as_ref().map(|p| vendor_label(p.vendor)).unwrap_or_default();
+                        let e = ApiError::new("content_blocked").with_param("vendor", vendor);
+                        (TaskStatus::Failed, Some(e))
                     }
                     TurnEnd::Failed {
                         error,

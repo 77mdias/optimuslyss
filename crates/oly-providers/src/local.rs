@@ -117,9 +117,17 @@ pub fn socket_owner_of(base_url: &BaseUrl) -> SocketOwner {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn socket_owner(ip: IpAddr, port: u16) -> SocketOwner {
-    use std::os::unix::fs::MetadataExt;
-    // `/proc/self` belongs to this process's effective UID: no libc, no unsafe.
-    let Ok(me) = std::fs::metadata("/proc/self").map(|m| m.uid()) else {
+    // Real UID from `/proc/self/status` (no libc, no unsafe). Not the owner of
+    // `/proc/self`: after `PR_SET_DUMPABLE 0` (the hosts set it, req. 25) that is root.
+    let me = std::fs::read_to_string("/proc/self/status").ok().and_then(|st| {
+        st.lines()
+            .find_map(|l| l.strip_prefix("Uid:"))?
+            .split_whitespace()
+            .next()?
+            .parse::<u32>()
+            .ok()
+    });
+    let Some(me) = me else {
         return SocketOwner::Unknown;
     };
     let mut uids = Vec::new();

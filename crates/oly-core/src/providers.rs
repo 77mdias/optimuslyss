@@ -10,7 +10,9 @@ use oly_secrets::{SecretAad, SecretValue, dedup_mac};
 use oly_store::repo::{providers, secrets};
 use serde_json::json;
 
-use crate::connector::{Client, ConnectRequest, ErrorContext, provider_error, vendor_name};
+use crate::connector::{
+    Client, ConnectRequest, ErrorContext, provider_error, vendor_label, vendor_name,
+};
 use crate::{Core, is_constraint, new_id, now_iso, store_err};
 
 const SECRET_KIND: &str = "api_key";
@@ -168,7 +170,7 @@ impl Core {
             .map_err(|_| ApiError::new("internal"))?;
         let chars: Vec<char> = key.expose().chars().collect();
         let label = match label.trim() {
-            "" => default_label(vendor).to_owned(),
+            "" => vendor_label(vendor).to_owned(),
             l => l.to_owned(),
         };
         let secret = secrets::NewSecret {
@@ -262,7 +264,7 @@ impl Core {
                         kind: ProviderKind::Local,
                         vendor: f.vendor,
                         billing: Billing::Local,
-                        label: default_label(f.vendor).into(),
+                        label: vendor_label(f.vendor).into(),
                         base_url: Some(f.base_url),
                         secret_id: None,
                         status: if auto {
@@ -575,17 +577,6 @@ fn view(c: &rusqlite::Connection, row: providers::Provider) -> rusqlite::Result<
     Ok(ProviderView { row, key_hint })
 }
 
-fn default_label(v: Vendor) -> &'static str {
-    match v {
-        Vendor::Anthropic => "Anthropic",
-        Vendor::Openai => "OpenAI",
-        Vendor::Gemini => "Gemini",
-        Vendor::Openrouter => "OpenRouter",
-        Vendor::Ollama => "Ollama",
-        Vendor::Lmstudio => "LM Studio",
-        _ => "OpenAI-compatível",
-    }
-}
 
 /// The address class pinned at the first connection (S-11).
 fn address_class(p: &providers::Provider) -> Option<AddrClass> {

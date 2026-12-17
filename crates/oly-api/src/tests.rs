@@ -178,7 +178,7 @@ async fn provider_errors_carry_vendor_and_host_but_never_the_key() {
     .await
     .unwrap_err();
     assert_eq!(err.code, "invalid_api_key");
-    assert_eq!(err.params["vendor"], "openai");
+    assert_eq!(err.params["vendor"], "OpenAI");
     assert_eq!(err.params["host"], "api.openai.com");
     assert!(!serde_json::to_string(&err).unwrap().contains("canary"));
 }

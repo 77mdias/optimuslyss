@@ -407,7 +407,7 @@ async fn provider_failures_map_to_plan_codes() {
         (up.status, e.code.as_str()),
         (TaskStatus::Failed, "stream_interrupted")
     );
-    assert_eq!(e.params["vendor"], "anthropic");
+    assert_eq!(e.params["vendor"], "Anthropic");
     assert_eq!(e.params["host"], "api.anthropic.com");
     t.connector
         .push_turn(vec![Step::Event(ProviderEvent::Finish(
@@ -424,7 +424,8 @@ async fn provider_failures_map_to_plan_codes() {
         .await
         .unwrap();
     let up = finished(&ev, &sent.task_id).await;
-    assert_eq!(up.error.unwrap().code, "content_blocked");
+    let e = up.error.unwrap();
+    assert_eq!((e.code.as_str(), e.params["vendor"].as_str()), ("content_blocked", "Anthropic"));
 }
 
 #[tokio::test]
@@ -493,7 +494,7 @@ async fn bad_input_is_refused_at_the_core() {
         .core
         .chat_send(Some("thr_nope".into()), "oi".into(), model(&pid, "m"), None)
         .await;
-    assert_eq!(unknown.unwrap_err().params["field"], "thread_id");
+    assert_eq!(unknown.unwrap_err().params["kind"], "thread");
     let bad_day = t
         .core
         .usage_summary(vec![], "2026-13-01".into(), "x".into(), 0)
