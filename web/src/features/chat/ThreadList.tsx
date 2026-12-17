@@ -11,7 +11,7 @@ import { cn } from "../../lib/utils";
 import { Button } from "../../components/ui/button";
 import { ConfirmDialog } from "../../components/ui/dialog";
 import { IconButton, menuItemClass, popoverClass, Skeleton } from "../../components/ui/misc";
-import { arrowNav } from "../providers/ProvidersPage";
+import { arrowNav } from "../../lib/keys";
 
 type Group = "today" | "yesterday" | "week" | "month" | "older";
 

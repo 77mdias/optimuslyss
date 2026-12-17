@@ -1,8 +1,8 @@
-import { memo, useRef, useState, type ComponentProps, type ReactElement } from "react";
+import { memo, useMemo, useRef, useState, type ComponentProps, type ReactElement } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Check, Copy } from "lucide-react";
-import { useT } from "../../i18n";
+import { useT, type T } from "../../i18n";
 import { ExternalLink, safeUrl } from "../../components/external-link";
 import { IconButton } from "../../components/ui/misc";
 
@@ -54,8 +54,7 @@ const heading =
   (Tag: "h4" | "h5" | "h6") =>
   ({ children }: ComponentProps<"h1">) => <Tag>{children}</Tag>;
 
-function useComponents(): Components {
-  const t = useT();
+function makeComponents(t: T): Components {
   return {
     // The message heading is h3, so the model's headings start at h4 (design §5.6.7).
     h1: heading("h4"),
@@ -81,14 +80,50 @@ function useComponents(): Components {
   };
 }
 
-/** Model content as Markdown, with no HTML, no remote images and only http(s) links. */
-export const Markdown = memo(function Markdown({ text }: { text: string }) {
-  const components = useComponents();
+/**
+ * Splits at blank lines outside code fences. A streaming reply then re-parses only its last
+ * block each frame instead of the whole text (measured: 20 kB went past the 100 ms target).
+ * shortcut: reference-style link definitions only resolve inside their own block; parse the
+ * whole text at once if models start using them.
+ */
+export function splitBlocks(text: string): string[] {
+  const blocks: string[] = [];
+  let current: string[] = [];
+  let fence: string | undefined;
+  for (const line of text.split("\n")) {
+    const open = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (open && (!fence || (open[0] === fence[0] && open.length >= fence.length))) fence = fence ? undefined : open;
+    if (!fence && line.trim() === "" && current.length) {
+      blocks.push(current.join("\n"));
+      current = [];
+    } else if (fence || line.trim() !== "") {
+      current.push(line);
+    }
+  }
+  if (current.length) blocks.push(current.join("\n"));
+  return blocks;
+}
+
+const Block = memo(function Block({ text, components }: { text: string; components: Components }) {
   return (
     <div className="md">
       <ReactMarkdown remarkPlugins={[remarkGfm, remarkHtmlAsText]} urlTransform={urlTransform} components={components}>
         {text}
       </ReactMarkdown>
+    </div>
+  );
+});
+
+/** Model content as Markdown, with no HTML, no remote images and only http(s) links. */
+export const Markdown = memo(function Markdown({ text }: { text: string }) {
+  const t = useT();
+  // Stable per language, so finished blocks keep their memoized render.
+  const components = useMemo(() => makeComponents(t), [t]);
+  return (
+    <div className="flex flex-col gap-3">
+      {splitBlocks(text).map((block, i) => (
+        <Block key={i} text={block} components={components} />
+      ))}
     </div>
   );
 });

@@ -4,7 +4,7 @@ import { commands } from "../../api/bindings";
 import { MockTransport } from "../../api/mock";
 import { CoreProvider } from "../../core/core";
 import { TooltipProvider } from "../../components/ui/misc";
-import { Markdown, urlTransform } from "./Markdown";
+import { Markdown, splitBlocks, urlTransform } from "./Markdown";
 import { resetPrefs, setPrefs } from "../../lib/prefs";
 
 function md(text: string) {
@@ -40,7 +40,10 @@ describe("Markdown (threat model req. 16)", () => {
   it("turns javascript:, data: and file: links into text", () => {
     md("[a](javascript:alert(1)) [b](data:text/html,x) [c](file:///etc/passwd) [d](https://example.com)");
     expect(screen.getAllByRole("link")).toHaveLength(1);
-    expect(screen.getByRole("link").getAttribute("href")).toBe("https://example.com/");
+    const link = screen.getByRole("link");
+    // No real href: the webview can never navigate to it (middle click, context menu, drag).
+    expect(link.hasAttribute("href")).toBe(false);
+    expect(link.getAttribute("title")).toBe("https://example.com/");
     expect(screen.getByText("a").tagName).toBe("SPAN");
     expect(urlTransform("javascript:alert(1)")).toBe("");
     expect(urlTransform("https://user:pw@example.com")).toBe("");
@@ -69,5 +72,13 @@ describe("Markdown (threat model req. 16)", () => {
     md("- [x] feito\n- [ ] aberto");
     const boxes = screen.getAllByRole("checkbox");
     expect(boxes.every((b) => b.hasAttribute("disabled"))).toBe(true);
+  });
+});
+
+describe("splitBlocks", () => {
+  it("splits at blank lines but never inside a code fence", () => {
+    expect(splitBlocks("a\n\nb\n\n\n```ts\nx\n\ny\n```\n\nc")).toEqual(["a", "b", "```ts\nx\n\ny\n```", "c"]);
+    expect(splitBlocks("```\nopen fence\n\nstill code")).toEqual(["```\nopen fence\n\nstill code"]);
+    expect(splitBlocks("~~~\n```\n\n~~~\n\nz")).toEqual(["~~~\n```\n\n~~~", "z"]);
   });
 });

@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 import { Coins, Hexagon, MessagesSquare, PlugZap, Settings, TriangleAlert } from "lucide-react";
 import { useCore } from "../core/core";
 import { useT, type MessageKey } from "../i18n";
@@ -9,12 +9,14 @@ import { Dialog } from "../components/ui/dialog";
 import { Skeleton } from "../components/ui/misc";
 import { ShellCtx, useTitle } from "./shell-context";
 import { VaultScreen } from "./VaultScreen";
-import { AddProviderDialog } from "../features/providers/AddProviderDialog";
 import { LocalAddressDialog } from "../features/providers/LocalAddressDialog";
 import { ChatPage } from "../features/chat/ChatPage";
-import { ProvidersPage } from "../features/providers/ProvidersPage";
-import { CostsPage } from "../features/costs/CostsPage";
-import { SettingsPage } from "../features/settings/SettingsPage";
+
+// Chat is the landing screen; the rest loads on first use (route chunks).
+const ProvidersPage = lazy(() => import("../features/providers/ProvidersPage").then((m) => ({ default: m.ProvidersPage })));
+const CostsPage = lazy(() => import("../features/costs/CostsPage").then((m) => ({ default: m.CostsPage })));
+const SettingsPage = lazy(() => import("../features/settings/SettingsPage").then((m) => ({ default: m.SettingsPage })));
+const AddProviderDialog = lazy(() => import("../features/providers/AddProviderDialog").then((m) => ({ default: m.AddProviderDialog })));
 
 /** Moves focus to the next (or previous) landmark marked `data-region` (F6, design §4.4). */
 export function cycleRegion(back: boolean) {
@@ -31,7 +33,7 @@ export function cycleRegion(back: boolean) {
 export function Shell() {
   const core = useCore();
   const t = useT();
-  const [add, setAdd] = useState<{ open: boolean; providerId?: string }>({ open: false });
+  const [add, setAdd] = useState<{ open: boolean; providerId?: string; loaded?: boolean }>({ open: false });
   const [local, setLocal] = useState(false);
   const [shortcuts, setShortcuts] = useState(false);
 
@@ -64,7 +66,7 @@ export function Shell() {
   return (
     <ShellCtx.Provider
       value={{
-        openAddProvider: (providerId) => setAdd({ open: true, providerId }),
+        openAddProvider: (providerId) => setAdd({ open: true, providerId, loaded: true }),
         openLocalAddress: () => setLocal(true),
         openShortcuts: () => setShortcuts(true),
       }}
@@ -83,11 +85,11 @@ export function Shell() {
         <Rail />
         {!core.providers ? <ContentSkeleton /> : <Page />}
       </div>
-      <AddProviderDialog
-        open={add.open}
-        providerId={add.providerId}
-        onOpenChange={(open) => setAdd((a) => ({ ...a, open }))}
-      />
+      {add.loaded && (
+        <Suspense>
+          <AddProviderDialog open={add.open} providerId={add.providerId} onOpenChange={(open) => setAdd((a) => ({ ...a, open }))} />
+        </Suspense>
+      )}
       <LocalAddressDialog open={local} onOpenChange={setLocal} />
       <ShortcutsDialog open={shortcuts} onOpenChange={setShortcuts} />
     </ShellCtx.Provider>
@@ -96,10 +98,12 @@ export function Shell() {
 
 function Page() {
   const route = useRoute();
-  if (route.page === "providers") return <ProvidersPage id={route.id} />;
-  if (route.page === "costs") return <CostsPage />;
-  if (route.page === "settings") return <SettingsPage />;
-  return <ChatPage id={route.id} />;
+  if (route.page === "chat") return <ChatPage id={route.id} />;
+  return (
+    <Suspense fallback={<ContentSkeleton />}>
+      {route.page === "providers" ? <ProvidersPage id={route.id} /> : route.page === "costs" ? <CostsPage /> : <SettingsPage />}
+    </Suspense>
+  );
 }
 
 const railItems: { route: Route; icon: typeof MessagesSquare; label: "nav.chat" | "nav.providers" | "nav.costs" | "nav.settings" }[] = [
