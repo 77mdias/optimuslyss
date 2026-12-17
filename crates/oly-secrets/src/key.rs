@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use oly_domain::events::VaultState;
 use secrecy::{ExposeSecret, SecretBox};
+
+use crate::error::VaultError;
 use zeroize::Zeroizing;
 
 /// Service name of every entry this app writes to the OS vault (S-02).
@@ -122,6 +124,36 @@ fn map_err(err: keyring_core::Error) -> KeyStoreError {
     }
 }
 
+/// What the host does at start, before any key is opened (S-01, D-1). Pure:
+/// the host gathers the three facts, then follows the answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultStart {
+    /// Run [`open_master_key`] on the connected [`OsKeyring`].
+    OpenOsKeyring,
+    /// Show this state; `Locked` waits for `vault.unlock`, `NeedsPassword` for
+    /// `vault.set_password`, `KeyringUnavailable` for a retry.
+    State(VaultState),
+}
+
+/// - a password record in `instance_meta` → `Locked` (password mode stays,
+///   whatever the OS vault says);
+/// - else the OS vault connected → open the key there;
+/// - else no secret stored yet → `NeedsPassword`;
+/// - else `KeyringUnavailable`: secrets were sealed under an OS-vault key, so
+///   falling back to a password would orphan them; retry instead.
+pub fn initial_state(
+    has_password_record: bool,
+    os_vault_connected: bool,
+    has_secrets: bool,
+) -> VaultStart {
+    match (has_password_record, os_vault_connected, has_secrets) {
+        (true, _, _) => VaultStart::State(VaultState::Locked),
+        (false, true, _) => VaultStart::OpenOsKeyring,
+        (false, false, false) => VaultStart::State(VaultState::NeedsPassword),
+        (false, false, true) => VaultStart::State(VaultState::KeyringUnavailable),
+    }
+}
+
 /// Opens the master key from an OS vault (S-01, S-04). Blocking.
 ///
 /// - entry found with 32 bytes: the key;
@@ -129,28 +161,29 @@ fn map_err(err: keyring_core::Error) -> KeyStoreError {
 ///   written and read back before it is used;
 /// - `NoEntry` with secrets stored, or an entry of the wrong size: `KeyLost`,
 ///   nothing written (pasting the keys again fixes it; nothing is deleted here);
-/// - vault unavailable or locked: `KeyringUnavailable`, never a new key.
+/// - vault unavailable or locked: `KeyringUnavailable`, never a new key;
+/// - no randomness: `Internal`.
 pub fn open_master_key(
     store: &dyn KeyStore,
     instance_id: &str,
     key_version: u32,
     has_secrets: bool,
-) -> Result<MasterKey, VaultState> {
+) -> Result<MasterKey, VaultError> {
     let account = master_key_account(instance_id, key_version);
     match store.get(&account) {
-        Ok(bytes) => key_from_slice(&bytes).ok_or(VaultState::KeyLost),
-        Err(KeyStoreError::Unavailable) => Err(VaultState::KeyringUnavailable),
-        Err(KeyStoreError::NoEntry) if has_secrets => Err(VaultState::KeyLost),
+        Ok(bytes) => key_from_slice(&bytes).ok_or(VaultError::KeyLost),
+        Err(KeyStoreError::Unavailable) => Err(VaultError::KeyringUnavailable),
+        Err(KeyStoreError::NoEntry) if has_secrets => Err(VaultError::KeyLost),
         Err(KeyStoreError::NoEntry) => {
-            let key = MasterKey::generate().map_err(|_| VaultState::KeyringUnavailable)?;
+            let key = MasterKey::generate().map_err(|_| VaultError::Internal)?;
             store
                 .set(&account, key.expose())
-                .map_err(|_| VaultState::KeyringUnavailable)?;
+                .map_err(|_| VaultError::KeyringUnavailable)?;
             // Read back: a vault that accepts writes but forgets them must not
             // get secrets sealed under a key that is gone at the next start.
             match store.get(&account) {
                 Ok(back) if back.as_slice() == key.expose() => Ok(key),
-                _ => Err(VaultState::KeyringUnavailable),
+                _ => Err(VaultError::KeyringUnavailable),
             }
         }
     }
@@ -229,7 +262,7 @@ pub(crate) mod tests {
             };
             assert_eq!(
                 open_master_key(&store, "ins_1", 1, has_secrets).err(),
-                Some(VaultState::KeyringUnavailable)
+                Some(VaultError::KeyringUnavailable)
             );
             assert_eq!(count(&store), 0);
         }
@@ -240,7 +273,7 @@ pub(crate) mod tests {
         let store = FakeStore::default();
         assert_eq!(
             open_master_key(&store, "ins_1", 1, true).err(),
-            Some(VaultState::KeyLost)
+            Some(VaultError::KeyLost)
         );
         assert_eq!(count(&store), 0);
     }
@@ -255,7 +288,7 @@ pub(crate) mod tests {
             .insert("master-key:v1:ins_1".into(), vec![7; 5]);
         assert_eq!(
             open_master_key(&store, "ins_1", 1, false).err(),
-            Some(VaultState::KeyLost)
+            Some(VaultError::KeyLost)
         );
         assert_eq!(
             store.entries.lock().unwrap()["master-key:v1:ins_1"],
@@ -271,7 +304,7 @@ pub(crate) mod tests {
         };
         assert_eq!(
             open_master_key(&failing, "ins_1", 1, false).err(),
-            Some(VaultState::KeyringUnavailable)
+            Some(VaultError::KeyringUnavailable)
         );
         let forgetful = FakeStore {
             forget_writes: true,
@@ -279,8 +312,27 @@ pub(crate) mod tests {
         };
         assert_eq!(
             open_master_key(&forgetful, "ins_1", 1, false).err(),
-            Some(VaultState::KeyringUnavailable)
+            Some(VaultError::KeyringUnavailable)
         );
+    }
+
+    #[test]
+    fn initial_state_follows_every_rule() {
+        use VaultStart::*;
+        for (record, vault, secrets, want) in [
+            (true, true, true, State(VaultState::Locked)),
+            (true, false, false, State(VaultState::Locked)),
+            (false, true, false, OpenOsKeyring),
+            (false, true, true, OpenOsKeyring),
+            (false, false, false, State(VaultState::NeedsPassword)),
+            (false, false, true, State(VaultState::KeyringUnavailable)),
+        ] {
+            assert_eq!(
+                initial_state(record, vault, secrets),
+                want,
+                "{record} {vault} {secrets}"
+            );
+        }
     }
 
     /// Real OS vault round trip. Needs an unlocked Secret Service or Credential
