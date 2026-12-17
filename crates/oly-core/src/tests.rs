@@ -919,7 +919,23 @@ async fn unverifiable_owners_are_confirmed_for_the_session_only() {
 async fn canary_secret_never_leaves_the_core() {
     const CANARY: &str = "sk-canary-0123456789abcdef";
     const BAD: &str = "sk-invalid-canary-0123456789";
-    let t = TestCore::start().await;
+    // A database that exists with the migration pending: the store backs it up
+    // first, so `backups/` exists and is checked too.
+    let dir = temp_dir();
+    std::fs::create_dir(&dir).unwrap();
+    {
+        let db = rusqlite::Connection::open(dir.join("oly.db")).unwrap();
+        db.execute_batch("CREATE TABLE seed (x); INSERT INTO seed VALUES (1);").unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(dir.join("oly.db"), std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+    }
+    let mut t = TestCore::start_in(dir, Arc::default()).await;
+    t.cleanup = true;
     let logs = Arc::new(Mutex::new(Vec::<u8>::new()));
     let (l, r) = (logs.clone(), t.core.redactor().clone());
     let subscriber = tracing_subscriber::fmt()
@@ -982,14 +998,15 @@ async fn canary_secret_never_leaves_the_core() {
         let bytes = std::fs::read(t.dir.join(f)).unwrap_or_else(|e| panic!("{f}: {e}"));
         outputs.push((f, String::from_utf8_lossy(&bytes).into_owned()));
     }
-    if let Ok(dir) = std::fs::read_dir(t.dir.join("backups")) {
-        for e in dir
-            .flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x == "db"))
-        {
-            let bytes = std::fs::read(e.path()).unwrap();
-            outputs.push(("backup", String::from_utf8_lossy(&bytes).into_owned()));
-        }
+    let backups: Vec<_> = std::fs::read_dir(t.dir.join("backups"))
+        .expect("backups/ exists after the migration")
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "db"))
+        .collect();
+    assert!(!backups.is_empty(), "a backup was taken before migrating");
+    for e in backups {
+        let bytes = std::fs::read(e.path()).unwrap();
+        outputs.push(("backup", String::from_utf8_lossy(&bytes).into_owned()));
     }
     assert!(
         outputs[3].1.contains("[REDACTED]"),
