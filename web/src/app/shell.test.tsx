@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { screen, waitFor, within } from "@testing-library/react";
 import { MOCK_PASSWORD } from "../api/mock";
-import { expectAccessible, ready, renderApp } from "../test/render";
+import { expectAccessible, expectNoSecret, ready, renderApp } from "../test/render";
 
 describe("boot", () => {
   it("shows the core failure with its code, and retry opens the app", async () => {
@@ -12,6 +12,14 @@ describe("boot", () => {
     expect(document.activeElement).toBe(retry);
     await user.click(retry);
     await ready();
+  });
+
+  it("remembers the last page, never a chat or provider id", async () => {
+    const { user } = renderApp();
+    await ready();
+    await user.click(await within(await screen.findByRole("navigation", { name: "Conversas" })).findByRole("link", { name: /Script de backup/ }));
+    expect(location.hash).toMatch(/^#\/chat\/thr_/);
+    expect(JSON.parse(localStorage.getItem("oly.prefs") ?? "{}").lastRoute).toBe("/chat");
   });
 
   it("subscribes once to every M1 topic family", async () => {
@@ -91,5 +99,6 @@ describe("vault", () => {
     const add = mock.calls.find((c) => c.method === "provider.add_api_key");
     expect(add?.params).toMatchObject({ provider_id: "prv_anthropic", vendor: "anthropic" });
     expect(await screen.findByText("••••zz99")).toBeTruthy();
+    expectNoSecret("sk-ant-new-key-zz99");
   });
 });

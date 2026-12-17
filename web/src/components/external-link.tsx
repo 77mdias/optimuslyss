@@ -15,23 +15,30 @@ export function safeUrl(url: string | undefined, schemes = ["https:", "http:"]) 
 }
 
 /**
- * Opens in the system browser through `app.open_external` (native confirmation in the core);
- * the webview itself never navigates. `title` shows the full URL (design §5.6.7).
+ * Opens in the system browser through `app.open_external` (native confirmation in the core).
+ * No real `href`: a middle click, the WebKitGTK context menu or a drag would otherwise
+ * navigate the webview itself to the remote page. `title` shows the full URL (§5.6.7).
  */
 export function ExternalLink({ href, children, className }: { href: string; children: ReactNode; className?: string }) {
   const { api } = useCore();
   const t = useT();
   const url = safeUrl(href);
   if (!url) return <>{children}</>;
+  const open = () => void api.appOpenExternal({ url }).catch(() => {});
   return (
     <a
-      href={url}
+      role="link"
+      tabIndex={0}
       title={url}
-      rel="noreferrer noopener"
-      className={className ?? "inline-flex items-center gap-1 text-primary underline underline-offset-2"}
+      className={className ?? "inline-flex cursor-pointer items-center gap-1 text-primary underline underline-offset-2"}
       onClick={(e) => {
         e.preventDefault();
-        void api.appOpenExternal({ url }).catch(() => {});
+        open();
+      }}
+      onKeyDown={(e) => {
+        if (e.key !== "Enter" && e.key !== " ") return;
+        e.preventDefault();
+        open();
       }}
     >
       {children}

@@ -1,20 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { expectAccessible, ready, renderApp } from "../../test/render";
+import { expectAccessible, expectNoSecret, ready, renderApp } from "../../test/render";
 
 const SECRET = "sk-ant-api03-SECRETVALUE-9xQ7";
-
-/** Design §16 "Segredo": after saving, the key is nowhere but `••••` + 4 characters. */
-function expectNoSecret(secret: string) {
-  const html = document.documentElement.outerHTML;
-  expect(html.includes(secret)).toBe(false);
-  expect(html.includes(secret.slice(0, -4))).toBe(false);
-  expect(document.title.includes(secret)).toBe(false);
-  expect(location.href.includes(secret)).toBe(false);
-  for (const store of [localStorage, sessionStorage]) {
-    for (let i = 0; i < store.length; i++) expect(store.getItem(store.key(i) ?? "")?.includes(secret)).toBe(false);
-  }
-}
 
 async function openAdd(user: ReturnType<typeof renderApp>["user"]) {
   await user.click(await screen.findByRole("button", { name: "Adicionar provedor" }));
@@ -62,6 +50,23 @@ describe("add provider", () => {
     await waitFor(() => expect(document.activeElement).toBe(key));
     expect((await mock.call<{ providers: unknown[] }>("provider.list", "", {})).providers).toHaveLength(0);
     expect(document.getElementById(errorId)?.textContent?.includes("sk-invalid")).toBe(false);
+  });
+
+  it("a validation error then Cancel leaves no trace of the key", async () => {
+    const { user, mock } = renderApp({ scenario: "empty", route: "/providers" });
+    await ready();
+    const dialog = await openAdd(user);
+    const secret = "sk-ant-api03 HALF-SECRET-x1y2";
+    await user.type(within(dialog).getByLabelText("API key"), secret);
+    await user.click(within(dialog).getByRole("button", { name: "Testar e salvar" }));
+    expect(await within(dialog).findByText(/espaços no meio/)).toBeTruthy();
+    await user.click(within(dialog).getByRole("button", { name: "Cancelar" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expectNoSecret(secret);
+    expect(mock.calls.some((c) => c.method === "provider.add_api_key")).toBe(false);
+    // Reopening starts empty: the value lived only in the closed form.
+    const again = await openAdd(user);
+    expect((within(again).getByLabelText("API key") as HTMLInputElement).value).toBe("");
   });
 
   it("network error: alert above the buttons, focus stays on submit", async () => {

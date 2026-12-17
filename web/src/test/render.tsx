@@ -1,3 +1,4 @@
+import { StrictMode } from "react";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import axe from "axe-core";
@@ -19,7 +20,12 @@ export function renderApp(options: MockOptions & { route?: string } = {}) {
   history.replaceState(null, "", `#${route}`);
   const mock = new MockTransport({ firstDeltaMs: 5, batchMs: [1, 3], ...mockOptions });
   const user = userEvent.setup();
-  const utils = render(<App core={commands(mock)} />);
+  // StrictMode as in main.tsx: effects run twice, so double subscriptions and loads show up here.
+  const utils = render(
+    <StrictMode>
+      <App core={commands(mock)} />
+    </StrictMode>,
+  );
   return { mock, user, ...utils };
 }
 
@@ -35,4 +41,16 @@ export async function expectAccessible(node: Element = document.body) {
 /** Waits for the shell to be past boot (rail visible). */
 export async function ready() {
   await screen.findByRole("navigation", { name: /Principal|Main/ });
+}
+
+/** Design §16 "Segredo": the key is nowhere but `••••` + 4 characters (DOM, title, URL, storage). */
+export function expectNoSecret(secret: string) {
+  const html = document.documentElement.outerHTML;
+  expect(html.includes(secret)).toBe(false);
+  expect(html.includes(secret.slice(0, -4))).toBe(false);
+  expect(document.title.includes(secret)).toBe(false);
+  expect(location.href.includes(secret)).toBe(false);
+  for (const store of [localStorage, sessionStorage]) {
+    for (let i = 0; i < store.length; i++) expect(store.getItem(store.key(i) ?? "")?.includes(secret)).toBe(false);
+  }
 }

@@ -12,7 +12,13 @@ export type Route =
   | { page: "settings" };
 
 export function parseRoute(hash: string): Route {
-  const [page, id] = hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
+  let page: string | undefined;
+  let id: string | undefined;
+  try {
+    [page, id] = hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
+  } catch {
+    return { page: "chat" }; // malformed percent-encoding
+  }
   if (page === "providers") return { page, id: id || undefined };
   if (page === "costs" || page === "settings") return { page };
   return { page: "chat", id: id || undefined };
@@ -33,7 +39,7 @@ export function useRoute(): Route {
 
 export function navigate(r: Route, replace = false) {
   const path = routePath(r);
-  setPrefs({ lastRoute: path });
+  setPrefs({ lastRoute: `/${r.page}` });
   if (replace) {
     history.replaceState(null, "", `#${path}`);
     dispatchEvent(new HashChangeEvent("hashchange"));

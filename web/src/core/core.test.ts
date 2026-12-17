@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { CoreEvent } from "../api/bindings";
 import { MockTransport, turnCost } from "../api/mock";
 import { translate } from "../i18n";
+import { parseRoute } from "../lib/router";
 import { fmtMoney as fmtMoneyRaw, fmtTokens as fmtTokensRaw } from "../lib/format";
 import { EventBus } from "./events";
 import { StreamStore } from "./stream";
@@ -107,5 +108,12 @@ describe("format and i18n", () => {
     expect(translate("pt-BR", "providers.add.success", { count: 1 })).toBe("Conectado. 1 modelo disponível.");
     expect(translate("en", "providers.add.success", { count: 3 })).toBe("Connected. 3 models available.");
     expect(translate("pt-BR", "chat.model.price", { input: "3,00", output: "15,00" })).toBe("US$ 3,00/15,00 por 1M");
+  });
+});
+
+describe("router", () => {
+  it("falls back to chat on a malformed hash", () => {
+    expect(parseRoute("#/chat/%E0%A4%A")).toEqual({ page: "chat" });
+    expect(parseRoute("#/providers/prv_1")).toEqual({ page: "providers", id: "prv_1" });
   });
 });

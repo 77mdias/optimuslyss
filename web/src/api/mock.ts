@@ -43,7 +43,7 @@ import type {
  * - API key containing `invalid`, `denied`, `quota`, `offline`, `slow`, `vault`, `tls`, `down`
  *   or `dup` fails `provider.add_api_key` with the matching error;
  * - message containing `#fail-early`, `#fail-mid`, `#quota`, `#bad-key`, `#slow` or `#gap`
- *   fails or delays the turn, or drops one `seq` of its stream;
+ *   fails or delays the turn, or drops one `seq` of its stream; `#long` answers ~20 kB;
  * - a turn on a stopped local server fails with `local_unreachable`.
  */
 export type MockScenario =
@@ -69,6 +69,8 @@ export type MockOptions = {
   slowMs?: number;
   /** Interval between stream batches, ms (min, max). */
   batchMs?: [number, number];
+  /** Seed the configured scenarios with chats (false: providers but no chats, design 5.1-C). */
+  seedThreads?: boolean;
 };
 
 export const MOCK_PASSWORD = "correct horse battery";
@@ -219,6 +221,7 @@ export class MockTransport implements Transport {
       firstDeltaMs: 300,
       slowMs: 31_000,
       batchMs: [16, 33],
+      seedThreads: true,
       ...options,
     };
     const s = this.#o.scenario;
@@ -284,6 +287,7 @@ export class MockTransport implements Transport {
     const preview = { provider_id: openrouter.id, model_id: "x/preview-model" };
 
     const thread = (title: string, at: string, turns: [string, ModelRef, ReasoningEffort | null, string][]) => {
+      if (!this.#o.seedThreads) return;
       const id = this.#id("thr");
       const t: Thread = { summary: { id, title, updated_at: at, last_model: null, busy: false }, messages: [] };
       for (const [q, model, reasoning, a] of turns) {
@@ -391,7 +395,7 @@ export class MockTransport implements Transport {
         const { password } = params as { password: string };
         if (password !== this.#password) {
           this.#wrong++;
-          throw err("wrong_password", { seconds: String(Math.min(2 ** (this.#wrong - 1), 30)) });
+          throw err("wrong_password", { retry_after_seconds: String(Math.min(2 ** (this.#wrong - 1), 30)) });
         }
         this.#wrong = 0;
         this.#vault = { state: "unlocked", source: "password" };
@@ -578,7 +582,8 @@ export class MockTransport implements Transport {
     const provider = this.#providers.find((x) => x.id === a.model.provider_id);
     const model = this.#models.get(a.model.provider_id)?.find((x) => x.id === a.model.model_id);
     const vendor = provider ? VENDOR_NAME[provider.vendor] : "";
-    const text = reply(a.text);
+    // `#long`: a ~20 kB reply, to measure delta-to-paint when Markdown is re-parsed every frame.
+    const text = a.text.includes("#long") ? Array.from({ length: 38 }, () => reply(a.text)).join("\n\n") : reply(a.text);
     const reasoningText = model?.reasoning_levels.length && a.reasoning !== "off" ? "Vou separar o pedido em partes e checar as premissas de cada uma antes de responder." : "";
     const tag = (t: string) => a.text.includes(t);
     let pos = 0;

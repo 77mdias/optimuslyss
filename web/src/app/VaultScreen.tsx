@@ -138,7 +138,7 @@ function Unlock() {
     } catch (err) {
       const apiErr = asApiError(err);
       setError(apiErr);
-      const seconds = Number(apiErr.params.seconds ?? 0);
+      const seconds = Number(apiErr.params.retry_after_seconds ?? 0);
       setNow(Date.now());
       setUntil(Date.now() + seconds * 1000);
     } finally {
