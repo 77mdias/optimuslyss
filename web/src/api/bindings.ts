@@ -24,7 +24,7 @@ export type AddApiKeyParams = {
 export type ApiError = {
 	/**  Stable snake_case code, e.g. `permission_denied`. */
 	code: string,
-	/**  i18n key the interface translates. */
+	/**  i18n key the interface translates: `errors.<code>`. */
 	message_key: string,
 	params: { [key in string]: string },
 	retryable: boolean,
