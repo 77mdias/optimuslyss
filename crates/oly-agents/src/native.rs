@@ -61,7 +61,19 @@ pub async fn run_turn(
     req: TurnRequest,
     cancel: &CancellationToken,
     redactor: &Redactor,
+    emit: impl FnMut(Batch),
+) -> TurnOutcome {
+    run_turn_with_clock(provider, req, cancel, redactor, emit, SystemTime::now).await
+}
+
+/// [`run_turn`] with the wall clock injected (tests).
+async fn run_turn_with_clock(
+    provider: &dyn ModelProvider,
+    req: TurnRequest,
+    cancel: &CancellationToken,
+    redactor: &Redactor,
     mut emit: impl FnMut(Batch),
+    clock: impl Fn() -> SystemTime,
 ) -> TurnOutcome {
     let start = Instant::now();
     let mut stream = provider.stream(req);
@@ -69,7 +81,7 @@ pub async fn run_turn(
     let mut acc = Acc::default();
     let mut usage = None;
     let mut got_any = false;
-    let mut arrived = SystemTime::now();
+    let mut arrived = clock();
     let mut in_reasoning = false;
     let end = loop {
         let deadline = acc.deadline;
@@ -96,7 +108,10 @@ pub async fn run_turn(
                 Some(Err(error)) => break TurnEnd::Failed { error, after_first_byte: got_any },
                 Some(Ok(ev)) => {
                     got_any = true;
-                    arrived = SystemTime::now();
+                    arrived = clock();
+                    if matches!(ev, ProviderEvent::TextDelta(_) | ProviderEvent::ReasoningDelta(_)) {
+                        acc.held_since.get_or_insert(arrived);
+                    }
                     match ev {
                         ProviderEvent::TextDelta(t) => {
                             // The answer starts: the whole reasoning goes out now, not at the end.
@@ -144,11 +159,14 @@ struct Acc {
     batch: Vec<StreamDelta>,
     bytes: usize,
     first_at: Option<SystemTime>,
+    /// Arrival of the first delta not yet sent (the redactor may hold it back).
+    held_since: Option<SystemTime>,
     deadline: Option<tokio::time::Instant>,
 }
 
 impl Acc {
-    /// `arrived`: when the provider delta that released `text` arrived (`CoreEvent.at`).
+    /// The batch's `at` is the arrival of the first delta held since the last
+    /// batch (`held_since`), else `arrived` (`CoreEvent.at`, delta-to-paint).
     fn push(
         &mut self,
         kind: StreamKind,
@@ -160,7 +178,7 @@ impl Acc {
             return;
         }
         if self.first_at.is_none() {
-            self.first_at = Some(arrived);
+            self.first_at = Some(self.held_since.unwrap_or(arrived));
             self.deadline = Some(tokio::time::Instant::now() + BATCH_WINDOW);
         }
         match kind {
@@ -183,6 +201,7 @@ impl Acc {
         if let Some(first_at) = self.first_at.take()
             && !self.batch.is_empty()
         {
+            self.held_since = None;
             emit(Batch {
                 deltas: std::mem::take(&mut self.batch),
                 first_at,
@@ -321,6 +340,31 @@ mod tests {
                 .flat_map(|b| &b.deltas)
                 .all(|d| d.kind == StreamKind::Text)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn batch_at_is_the_arrival_of_the_first_held_delta() {
+        // 4-byte deltas: the redactor holds them back until 127 bytes pile up.
+        let mut events: Vec<_> = (0..64).map(|_| text("abcd")).collect();
+        events.push(Some(Ok(ProviderEvent::Finish(FinishReason::EndTurn))));
+        let n = std::sync::atomic::AtomicU64::new(0);
+        let clock = || {
+            let i = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::time::UNIX_EPOCH + Duration::from_secs(1000 + i)
+        };
+        let mut batches = Vec::new();
+        let p = Script(Mutex::new(events));
+        run_turn_with_clock(
+            &p,
+            req(),
+            &CancellationToken::new(),
+            &Redactor::new(),
+            |b| batches.push(b),
+            clock,
+        )
+        .await;
+        // Call 0 is the start; call 1 is the first delta.
+        assert_eq!(batches[0].first_at, std::time::UNIX_EPOCH + Duration::from_secs(1001));
     }
 
     #[tokio::test(start_paused = true)]
