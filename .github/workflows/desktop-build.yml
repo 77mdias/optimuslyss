@@ -55,6 +55,13 @@ jobs:
         env:
           OLY_CATALOG_DEV: "1"
         run: node ../../web/node_modules/@tauri-apps/cli/tauri.js build --bundles ${{ matrix.bundles }}
+      # S-20 / req. 22: the server host is never shipped in the desktop packages.
+      - name: oly-server is not packaged
+        if: runner.os == 'Linux'
+        run: |
+          for f in target/release/bundle/deb/*.deb; do
+            if dpkg-deb -c "$f" | grep -q 'oly-server'; then echo "::error::$f contains oly-server"; exit 1; fi
+          done
       - name: Sizes
         shell: bash
         run: |

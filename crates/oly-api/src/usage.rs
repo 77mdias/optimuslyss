@@ -1,4 +1,4 @@
-//! Usage, cost (CUS-01, CUS-02) and catalog status (HUB-05). Contracts only.
+//! Usage, cost (CUS-01, CUS-02) and catalog status (HUB-05).
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -79,13 +79,57 @@ pub struct CatalogStatus {
 
 /// `usage.summary`.
 pub async fn usage_summary(
-    _ctx: &CallContext,
-    _params: UsageSummaryParams,
+    ctx: &CallContext,
+    params: UsageSummaryParams,
 ) -> Result<UsageSummary, ApiError> {
-    Err(ApiError::not_implemented())
+    use oly_core::repo::usage::Group;
+    let group_by = params
+        .group_by
+        .iter()
+        .map(|g| match g {
+            UsageGroup::Day => Group::Day,
+            UsageGroup::Provider => Group::Provider,
+            UsageGroup::Model => Group::Model,
+        })
+        .collect();
+    let s = ctx
+        .core
+        .usage_summary(group_by, params.from, params.to, params.utc_offset_minutes)
+        .await?;
+    Ok(UsageSummary {
+        rows: s
+            .rows
+            .into_iter()
+            .map(|r| UsageRow {
+                day: r.day,
+                provider_id: r.provider_id,
+                model_id: r.model_id,
+                turns: r.turns,
+                input_tokens: r.input_tokens,
+                output_tokens: r.output_tokens,
+                cache_read_tokens: r.cache_read_tokens,
+                cache_write_tokens: r.cache_write_tokens,
+                reasoning_tokens: r.reasoning_tokens,
+                est_cost_musd: r.est_cost_musd,
+                unpriced_turns: r.unpriced_turns,
+            })
+            .collect(),
+        currency: "USD".into(),
+        prices_as_of: Some(ctx.core.catalog().prices_as_of().to_owned()),
+        price_versions: s.price_versions,
+    })
 }
 
 /// `catalog.status`.
-pub async fn catalog_status(_ctx: &CallContext, _params: Empty) -> Result<CatalogStatus, ApiError> {
-    Err(ApiError::not_implemented())
+pub async fn catalog_status(ctx: &CallContext, _params: Empty) -> Result<CatalogStatus, ApiError> {
+    let c = ctx.core.catalog();
+    Ok(CatalogStatus {
+        version: c.version().to_owned(),
+        published_at: c.published_at().to_owned(),
+        source: match c.source() {
+            oly_core::oly_catalog::Source::Downloaded => CatalogSource::Downloaded,
+            _ => CatalogSource::Embedded,
+        },
+        prices_as_of: c.prices_as_of().to_owned(),
+    })
 }
