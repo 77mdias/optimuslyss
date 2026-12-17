@@ -1,0 +1,46 @@
+import { useCallback } from "react";
+import { usePrefs, type Lang } from "../lib/prefs";
+import { en } from "./en";
+import { ptBR, type MessageKey } from "./pt-BR";
+
+export type { MessageKey };
+export type Params = Record<string, string | number>;
+/** Plural keys are called by their base: `t("providers.add.success", { count })`. */
+type PluralBase<K> = K extends `${infer B}_other` ? B : never;
+export type Key = MessageKey | PluralBase<MessageKey>;
+export type T = (key: Key, params?: Params) => string;
+
+const dicts: Record<Lang, Record<string, string>> = { "pt-BR": ptBR, en };
+
+/**
+ * `{{name}}` interpolation and `_one`/`_other` plurals on `count`, the same key format as
+ * i18next (design §5), so swapping in i18next later needs no key change.
+ */
+export function translate(lang: Lang, key: string, params?: Params): string {
+  const dict = dicts[lang];
+  let k = key;
+  if (typeof params?.count === "number") {
+    const plural = `${key}_${new Intl.PluralRules(lang).select(params.count)}`;
+    k = plural in dict ? plural : `${key}_other` in dict ? `${key}_other` : key;
+  }
+  const text = dict[k] ?? key;
+  return text.replace(/\{\{(\w+)\}\}/g, (_, name: string) => {
+    const v = params?.[name];
+    return typeof v === "number" ? new Intl.NumberFormat(lang).format(v) : (v ?? "");
+  });
+}
+
+/** Translated text for a key the core sent (`message_key`), if this build knows it. */
+export function hasKey(key: string): key is MessageKey {
+  return key in ptBR;
+}
+
+/** Text of a core error (design §9). `context` fills params the core left out (vendor, host). */
+export function errorText(t: T, e: { code: string; message_key: string; params: Record<string, string> }, context: Params = {}) {
+  return t(hasKey(e.message_key) ? e.message_key : "errors.unknown", { code: e.code, ...context, ...e.params });
+}
+
+export function useT(): T {
+  const { lang } = usePrefs();
+  return useCallback<T>((key, params) => translate(lang, key, params), [lang]);
+}

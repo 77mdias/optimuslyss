@@ -1,0 +1,67 @@
+import { useSyncExternalStore } from "react";
+
+/** Display preferences, kept in the interface's localStorage (plan D15). Never holds a secret. */
+export type Theme = "system" | "light" | "dark";
+export type Lang = "pt-BR" | "en";
+/** `lastRoute` is a page only (`/chat`), never a thread or provider id: nothing about content on disk. */
+export type Prefs = { theme: Theme; lang: Lang; dismissedLocalFound: boolean; lastRoute: string };
+const PAGES = ["/chat", "/providers", "/costs", "/settings"];
+
+const KEY = "oly.prefs";
+
+function systemLang(): Lang {
+  const l = navigator.language.toLowerCase();
+  if (l.startsWith("pt")) return "pt-BR";
+  return "en";
+}
+
+function load(): Prefs {
+  const base: Prefs = { theme: "system", lang: systemLang(), dismissedLocalFound: false, lastRoute: "/chat" };
+  try {
+    const p = { ...base, ...(JSON.parse(localStorage.getItem(KEY) ?? "{}") as Partial<Prefs>) };
+    return PAGES.includes(p.lastRoute) ? p : { ...p, lastRoute: base.lastRoute };
+  } catch {
+    return base;
+  }
+}
+
+let prefs = load();
+const listeners = new Set<() => void>();
+
+export function getPrefs() {
+  return prefs;
+}
+
+export function setPrefs(patch: Partial<Prefs>) {
+  prefs = { ...prefs, ...patch };
+  localStorage.setItem(KEY, JSON.stringify(prefs));
+  apply();
+  for (const l of listeners) l();
+}
+
+/** Tests start each case from a clean slate. */
+export function resetPrefs() {
+  localStorage.removeItem(KEY);
+  prefs = load();
+  apply();
+}
+
+function subscribe(l: () => void) {
+  listeners.add(l);
+  return () => listeners.delete(l);
+}
+
+export function usePrefs() {
+  return useSyncExternalStore(subscribe, getPrefs);
+}
+
+const dark = typeof matchMedia === "function" ? matchMedia("(prefers-color-scheme: dark)") : undefined;
+
+/** Theme class and `<html lang>`; index.html runs the same theme rule before first paint. */
+export function apply() {
+  const isDark = prefs.theme === "dark" || (prefs.theme === "system" && !!dark?.matches);
+  document.documentElement.classList.toggle("dark", isDark);
+  document.documentElement.lang = prefs.lang;
+}
+
+dark?.addEventListener?.("change", apply);
