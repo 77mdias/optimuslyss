@@ -1,0 +1,13 @@
+# Threat model M1, req. 1: the master key goes only to the platform vault
+# pinned in oly-secrets (`Entry::new_in_store` on an explicit store). The
+# default store and the in-memory mock must not be reachable, not even by mistake.
+disallowed-methods = [
+    { path = "keyring_core::Entry::new", reason = "uses the default store; use OsKeyring (Entry::new_in_store)" },
+    { path = "keyring_core::Entry::new_with_modifiers", reason = "uses the default store; use OsKeyring" },
+    { path = "keyring_core::set_default_store", reason = "the default store is never set (req. 1)" },
+    { path = "keyring_core::mock::Store::new", reason = "in-memory mock: the key would vanish at exit (req. 1)" },
+]
+disallowed-types = [
+    { path = "keyring_core::mock::Store", reason = "in-memory mock: the key would vanish at exit (req. 1)" },
+    { path = "keyring_core::mock::Cred", reason = "in-memory mock: the key would vanish at exit (req. 1)" },
+]
