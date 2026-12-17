@@ -103,7 +103,9 @@ fn write_token_file(dir: &std::path::Path, token: &str) -> std::io::Result<()> {
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(dir.join("server-token"))?.write_all(token.as_bytes())
+    options
+        .open(dir.join("server-token"))?
+        .write_all(token.as_bytes())
 }
 
 /// No native dialogs here: ★ commands and external links wait for M7 (sessions).
@@ -380,13 +382,17 @@ mod tests {
         for (url, protocols) in [
             (url.clone(), None),
             (url.clone(), Some("oly.v1, oly.token.nope".to_owned())),
-            (url.clone(), Some(format!("oly.v1, oly.token.{}", &TOKEN[..31]))),
+            (
+                url.clone(),
+                Some(format!("oly.v1, oly.token.{}", &TOKEN[..31])),
+            ),
             // In the URL it does not count.
             (format!("{url}?token={TOKEN}"), Some("oly.v1".to_owned())),
         ] {
             let mut req = url.clone().into_client_request().unwrap();
             if let Some(p) = &protocols {
-                req.headers_mut().insert("sec-websocket-protocol", p.parse().unwrap());
+                req.headers_mut()
+                    .insert("sec-websocket-protocol", p.parse().unwrap());
             }
             match tokio_tungstenite::connect_async(req).await {
                 Err(WsError::Http(resp)) => assert_eq!(resp.status(), 401, "{url} {protocols:?}"),
