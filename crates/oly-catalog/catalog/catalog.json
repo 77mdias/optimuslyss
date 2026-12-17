@@ -1,0 +1,685 @@
+{
+  "schema": 1,
+  "seq": 1,
+  "version": "2026.12.16-1",
+  "published_at": "2026-12-16T00:00:00Z",
+  "prices_as_of": "2026-12-16",
+  "vendors": {
+    "anthropic": {
+      "billing": "metered",
+      "console_url": "https://platform.claude.com/keys/api-keys"
+    },
+    "openai": {
+      "billing": "metered",
+      "console_url": "https://platform.openai.com/api-keys"
+    },
+    "gemini": {
+      "billing": "metered",
+      "console_url": "https://aistudio.google.com/apikey"
+    },
+    "openrouter": {
+      "billing": "metered",
+      "console_url": "https://openrouter.ai/keys"
+    },
+    "openai_compat": {
+      "billing": "metered"
+    },
+    "ollama": {
+      "billing": "local"
+    },
+    "lmstudio": {
+      "billing": "local"
+    }
+  },
+  "models": {
+    "anthropic": [
+      {
+        "id": "claude-fable-5-2",
+        "label": "Claude Fable 5.2",
+        "context_window": 1000000,
+        "max_output": 128000,
+        "reasoning": {
+          "default": "high",
+          "levels": [
+            {
+              "effort": "low",
+              "wire": {
+                "thinking": {
+                  "type": "adaptive",
+                  "display": "summarized"
+                },
+                "output_config": {
+                  "effort": "low"
+                }
+              }
+            },
+            {
+              "effort": "medium",
+              "wire": {
+                "thinking": {
+                  "type": "adaptive",
+                  "display": "summarized"
+                },
+                "output_config": {
+                  "effort": "medium"
+                }
+              }
+            },
+            {
+              "effort": "high",
+              "wire": {
+                "thinking": {
+                  "type": "adaptive",
+                  "display": "summarized"
+                },
+                "output_config": {
+                  "effort": "high"
+                }
+              }
+            }
+          ]
+        },
+        "price": {
+          "input": 8000000,
+          "output": 40000000,
+          "cache_read": 200000,
+          "cache_write": 10000000,
+          "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+          "as_of": "2026-12-16"
+        }
+      },
+      {
+        "id": "claude-opus-5-5",
+        "label": "Claude Opus 5.5",
+        "context_window": 1000000,
+        "max_output": 128000,
+        "reasoning": {
+          "default": "medium",
+          "levels": [
+            {
+              "effort": "low",
+              "wire": {
+                "thinking": {
+                  "type": "adaptive",
+                  "display": "summarized"
+                },
+                "output_config": {
+                  "effort": "low"
+                }
+              }
+            },
+            {
+              "effort": "medium",
+              "wire": {
+                "thinking": {
+                  "type": "adaptive",
+                  "display": "summarized"
+                },
+                "output_config": {
+                  "effort": "medium"
+                }
+              }
+            },
+            {
+              "effort": "high",
+              "wire": {
+                "thinking": {
+                  "type": "adaptive",
+                  "display": "summarized"
+                },
+                "output_config": {
+                  "effort": "high"
+                }
+              }
+            }
+          ]
+        },
+        "price": {
+          "input": 4000000,
+          "output": 20000000,
+          "cache_read": 200000,
+          "cache_write": 5000000,
+          "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+          "as_of": "2026-12-16"
+        }
+      },
+      {
+        "id": "claude-sonnet-5-5",
+        "label": "Claude Sonnet 5.5",
+        "context_window": 1000000,
+        "max_output": 128000,
+        "reasoning": {
+          "default": "high",
+          "levels": [
+            {
+              "effort": "off",
+              "wire": {
+                "thinking": {
+                  "type": "between_tools"
+                }
+              }
+            },
+            {
+              "effort": "low",
+              "wire": {
+                "thinking": {
+                  "type": "adaptive",
+                  "display": "summarized"
+                },
+                "output_config": {
+                  "effort": "low"
+                }
+              }
+            },
+            {
+              "effort": "medium",
+              "wire": {
+                "thinking": {
+                  "type": "adaptive",
+                  "display": "summarized"
+                },
+                "output_config": {
+                  "effort": "medium"
+                }
+              }
+            },
+            {
+              "effort": "high",
+              "wire": {
+                "thinking": {
+                  "type": "adaptive",
+                  "display": "summarized"
+                },
+                "output_config": {
+                  "effort": "high"
+                }
+              }
+            }
+          ]
+        },
+        "price": {
+          "input": 2000000,
+          "output": 10000000,
+          "cache_read": 100000,
+          "cache_write": 2500000,
+          "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+          "as_of": "2026-12-16"
+        }
+      },
+      {
+        "id": "claude-haiku-5-5",
+        "label": "Claude Haiku 5.5",
+        "context_window": 1000000,
+        "max_output": 128000,
+        "reasoning": {
+          "default": "medium",
+          "levels": [
+            {
+              "effort": "off",
+              "wire": {
+                "thinking": {
+                  "type": "disabled"
+                }
+              }
+            },
+            {
+              "effort": "low",
+              "wire": {
+                "thinking": {
+                  "type": "adaptive",
+                  "display": "summarized"
+                },
+                "output_config": {
+                  "effort": "low"
+                }
+              }
+            },
+            {
+              "effort": "medium",
+              "wire": {
+                "thinking": {
+                  "type": "adaptive",
+                  "display": "summarized"
+                },
+                "output_config": {
+                  "effort": "medium"
+                }
+              }
+            },
+            {
+              "effort": "high",
+              "wire": {
+                "thinking": {
+                  "type": "adaptive",
+                  "display": "summarized"
+                },
+                "output_config": {
+                  "effort": "high"
+                }
+              }
+            }
+          ]
+        },
+        "price": {
+          "input": 100000,
+          "output": 500000,
+          "cache_read": 10000,
+          "cache_write": 125000,
+          "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+          "as_of": "2026-12-16"
+        }
+      }
+    ],
+    "openai": [
+      {
+        "id": "gpt-6.3-astra",
+        "label": "GPT-6.3 Astra",
+        "context_window": 1050000,
+        "max_output": 128000,
+        "reasoning": {
+          "levels": [
+            {
+              "effort": "low",
+              "wire": {
+                "reasoning_effort": "low"
+              }
+            },
+            {
+              "effort": "medium",
+              "wire": {
+                "reasoning_effort": "medium"
+              }
+            },
+            {
+              "effort": "high",
+              "wire": {
+                "reasoning_effort": "high"
+              }
+            }
+          ]
+        },
+        "price": {
+          "input": 8000000,
+          "output": 40000000,
+          "cache_read": 400000,
+          "cache_write": 10000000,
+          "source": "https://developers.openai.com/api/docs/pricing",
+          "as_of": "2026-12-16"
+        }
+      },
+      {
+        "id": "gpt-6.2-sol",
+        "label": "GPT-6.2 Sol",
+        "context_window": 1050000,
+        "max_output": 128000,
+        "reasoning": {
+          "levels": [
+            {
+              "effort": "low",
+              "wire": {
+                "reasoning_effort": "low"
+              }
+            },
+            {
+              "effort": "medium",
+              "wire": {
+                "reasoning_effort": "medium"
+              }
+            },
+            {
+              "effort": "high",
+              "wire": {
+                "reasoning_effort": "high"
+              }
+            }
+          ]
+        },
+        "price": {
+          "input": 2000000,
+          "output": 10000000,
+          "cache_read": 100000,
+          "cache_write": 2500000,
+          "source": "https://developers.openai.com/api/docs/pricing",
+          "as_of": "2026-12-16"
+        }
+      },
+      {
+        "id": "gpt-6.1-terra",
+        "label": "GPT-6.1 Terra",
+        "context_window": 1050000,
+        "max_output": 128000,
+        "reasoning": {
+          "default": "medium",
+          "levels": [
+            {
+              "effort": "off",
+              "wire": {
+                "reasoning_effort": "none"
+              }
+            },
+            {
+              "effort": "low",
+              "wire": {
+                "reasoning_effort": "low"
+              }
+            },
+            {
+              "effort": "medium",
+              "wire": {
+                "reasoning_effort": "medium"
+              }
+            },
+            {
+              "effort": "high",
+              "wire": {
+                "reasoning_effort": "high"
+              }
+            }
+          ]
+        },
+        "price": {
+          "input": 1000000,
+          "output": 5000000,
+          "cache_read": 50000,
+          "cache_write": 1250000,
+          "source": "https://developers.openai.com/api/docs/pricing",
+          "as_of": "2026-12-16"
+        }
+      },
+      {
+        "id": "gpt-6-luna",
+        "label": "GPT-6 Luna",
+        "context_window": 1050000,
+        "max_output": 128000,
+        "reasoning": {
+          "default": "medium",
+          "levels": [
+            {
+              "effort": "off",
+              "wire": {
+                "reasoning_effort": "none"
+              }
+            },
+            {
+              "effort": "low",
+              "wire": {
+                "reasoning_effort": "low"
+              }
+            },
+            {
+              "effort": "medium",
+              "wire": {
+                "reasoning_effort": "medium"
+              }
+            },
+            {
+              "effort": "high",
+              "wire": {
+                "reasoning_effort": "high"
+              }
+            }
+          ]
+        },
+        "price": {
+          "input": 100000,
+          "output": 500000,
+          "cache_read": 10000,
+          "cache_write": 125000,
+          "source": "https://developers.openai.com/api/docs/pricing",
+          "as_of": "2026-12-16"
+        }
+      }
+    ],
+    "gemini": [
+      {
+        "id": "gemini-4-carbon",
+        "label": "Gemini 4 Carbon",
+        "context_window": 1048576,
+        "max_output": 65536,
+        "reasoning": {
+          "default": "medium",
+          "levels": [
+            {
+              "effort": "low",
+              "wire": {
+                "generationConfig": {
+                  "thinkingConfig": {
+                    "thinkingLevel": "low",
+                    "includeThoughts": true
+                  }
+                }
+              }
+            },
+            {
+              "effort": "medium",
+              "wire": {
+                "generationConfig": {
+                  "thinkingConfig": {
+                    "thinkingLevel": "medium",
+                    "includeThoughts": true
+                  }
+                }
+              }
+            },
+            {
+              "effort": "high",
+              "wire": {
+                "generationConfig": {
+                  "thinkingConfig": {
+                    "thinkingLevel": "high",
+                    "includeThoughts": true
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "price": {
+          "input": 4000000,
+          "output": 20000000,
+          "cache_read": 200000,
+          "source": "https://ai.google.dev/gemini-api/docs/pricing",
+          "as_of": "2026-12-16"
+        }
+      },
+      {
+        "id": "gemini-4-neon",
+        "label": "Gemini 4 Neon",
+        "context_window": 1048576,
+        "max_output": 65536,
+        "reasoning": {
+          "default": "high",
+          "levels": [
+            {
+              "effort": "low",
+              "wire": {
+                "generationConfig": {
+                  "thinkingConfig": {
+                    "thinkingLevel": "low",
+                    "includeThoughts": true
+                  }
+                }
+              }
+            },
+            {
+              "effort": "medium",
+              "wire": {
+                "generationConfig": {
+                  "thinkingConfig": {
+                    "thinkingLevel": "medium",
+                    "includeThoughts": true
+                  }
+                }
+              }
+            },
+            {
+              "effort": "high",
+              "wire": {
+                "generationConfig": {
+                  "thinkingConfig": {
+                    "thinkingLevel": "high",
+                    "includeThoughts": true
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "price": {
+          "input": 3000000,
+          "output": 15000000,
+          "cache_read": 150000,
+          "source": "https://ai.google.dev/gemini-api/docs/pricing",
+          "as_of": "2026-12-16"
+        }
+      },
+      {
+        "id": "gemini-4-hydrogen",
+        "label": "Gemini 4 Hydrogen",
+        "context_window": 1048576,
+        "max_output": 65536,
+        "reasoning": {
+          "default": "high",
+          "levels": [
+            {
+              "effort": "low",
+              "wire": {
+                "generationConfig": {
+                  "thinkingConfig": {
+                    "thinkingLevel": "low",
+                    "includeThoughts": true
+                  }
+                }
+              }
+            },
+            {
+              "effort": "medium",
+              "wire": {
+                "generationConfig": {
+                  "thinkingConfig": {
+                    "thinkingLevel": "medium",
+                    "includeThoughts": true
+                  }
+                }
+              }
+            },
+            {
+              "effort": "high",
+              "wire": {
+                "generationConfig": {
+                  "thinkingConfig": {
+                    "thinkingLevel": "high",
+                    "includeThoughts": true
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "price": {
+          "input": 1500000,
+          "output": 7500000,
+          "cache_read": 75000,
+          "source": "https://ai.google.dev/gemini-api/docs/pricing",
+          "as_of": "2026-12-16"
+        }
+      },
+      {
+        "id": "gemini-3.5-flash-lite",
+        "label": "Gemini 3.5 Flash-Lite",
+        "context_window": 1048576,
+        "max_output": 65536,
+        "reasoning": {
+          "levels": [
+            {
+              "effort": "low",
+              "wire": {
+                "generationConfig": {
+                  "thinkingConfig": {
+                    "thinkingLevel": "low",
+                    "includeThoughts": true
+                  }
+                }
+              }
+            },
+            {
+              "effort": "medium",
+              "wire": {
+                "generationConfig": {
+                  "thinkingConfig": {
+                    "thinkingLevel": "medium",
+                    "includeThoughts": true
+                  }
+                }
+              }
+            },
+            {
+              "effort": "high",
+              "wire": {
+                "generationConfig": {
+                  "thinkingConfig": {
+                    "thinkingLevel": "high",
+                    "includeThoughts": true
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "price": {
+          "input": 300000,
+          "output": 2500000,
+          "cache_read": 30000,
+          "source": "https://ai.google.dev/gemini-api/docs/pricing",
+          "as_of": "2026-12-16"
+        }
+      }
+    ]
+  },
+  "terms": [
+    {
+      "vendor": "anthropic",
+      "auth": "api_key",
+      "read_at": "2026-12-03",
+      "source": "docs/05-PARECER-POLITICAS.md",
+      "summary_key": "terms.anthropic.api_key",
+      "cases": {
+        "desktop_interactive": "allowed"
+      },
+      "server_requires_ack": false
+    },
+    {
+      "vendor": "openai",
+      "auth": "api_key",
+      "read_at": "2026-12-03",
+      "source": "docs/05-PARECER-POLITICAS.md",
+      "summary_key": "terms.openai.api_key",
+      "cases": {
+        "desktop_interactive": "allowed"
+      },
+      "server_requires_ack": false
+    },
+    {
+      "vendor": "gemini",
+      "auth": "api_key",
+      "read_at": "2026-12-03",
+      "source": "docs/05-PARECER-POLITICAS.md",
+      "summary_key": "terms.gemini.api_key",
+      "cases": {
+        "desktop_interactive": "allowed"
+      },
+      "server_requires_ack": false
+    },
+    {
+      "vendor": "openrouter",
+      "auth": "api_key",
+      "read_at": "2026-12-03",
+      "source": "docs/05-PARECER-POLITICAS.md",
+      "summary_key": "terms.openrouter.api_key",
+      "cases": {
+        "desktop_interactive": "allowed"
+      },
+      "server_requires_ack": false
+    }
+  ]
+}
