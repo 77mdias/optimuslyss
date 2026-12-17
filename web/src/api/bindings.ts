@@ -81,8 +81,12 @@ export type ChatSent = {
 	thread_id: string,
 	/**  The user message just saved. */
 	message_id: string,
-	/**  Its text as saved: a known key pasted into it is already `[REDACTED]`. */
-	text: string,
+	/**
+	 *  Its text as saved: a known key pasted into it is already `[REDACTED]`.
+	 *  Always sent by the core; optional in the type so older clients and the
+	 *  interface's mock keep compiling (additive change).
+	 */
+	text?: string | null,
 };
 
 /**  Envelope of every event: `{topic, seq, at, data}` (SRS §7.3). */

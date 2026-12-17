@@ -26,7 +26,11 @@ pub struct ChatSent {
     /// The user message just saved.
     pub message_id: String,
     /// Its text as saved: a known key pasted into it is already `[REDACTED]`.
-    pub text: String,
+    /// Always sent by the core; optional in the type so older clients and the
+    /// interface's mock keep compiling (additive change).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(optional)]
+    pub text: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -145,7 +149,7 @@ pub async fn chat_send(ctx: &CallContext, params: ChatSendParams) -> Result<Chat
         task_id: sent.task_id,
         thread_id: sent.thread_id,
         message_id: sent.message_id,
-        text: sent.text,
+        text: Some(sent.text),
     })
 }
 
