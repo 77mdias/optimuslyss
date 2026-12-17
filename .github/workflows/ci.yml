@@ -116,6 +116,36 @@ jobs:
       - run: pnpm run check-licenses
       - run: pnpm build
 
+  # The M1 demo end to end (web/e2e, Playwright): the UI on the Vite dev server against a
+  # debug oly-server with the offline fake provider; the token goes as a WebSocket subprotocol.
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (no release tags; toolchain via input)
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build -p oly-server --locked
+        working-directory: .
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: web/package.json
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      # Google Chrome comes with the runner image (playwright.config.ts: channel "chrome").
+      - run: pnpm e2e
+        env:
+          OLY_SERVER_BIN: ../target/debug/oly-server
+
   # RNF-OSS-02: every commit in a PR carries a Signed-off-by matching its author.
   dco:
     if: github.event_name == 'pull_request'
