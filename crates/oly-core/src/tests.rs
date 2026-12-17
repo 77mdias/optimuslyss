@@ -910,9 +910,15 @@ async fn canary_secret_never_leaves_the_core() {
         ),
         ("agent message", history.items[1].body.text.clone()),
     ];
-    for f in ["oly.db", "oly.db-wal"] {
-        if let Ok(bytes) = std::fs::read(t.dir.join(f)) {
-            outputs.push((f, String::from_utf8_lossy(&bytes).into_owned()));
+    // Every database file must be there and checked; a missing one fails.
+    for f in ["oly.db", "oly.db-wal", "oly.db-shm"] {
+        let bytes = std::fs::read(t.dir.join(f)).unwrap_or_else(|e| panic!("{f}: {e}"));
+        outputs.push((f, String::from_utf8_lossy(&bytes).into_owned()));
+    }
+    if let Ok(dir) = std::fs::read_dir(t.dir.join("backups")) {
+        for e in dir.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "db")) {
+            let bytes = std::fs::read(e.path()).unwrap();
+            outputs.push(("backup", String::from_utf8_lossy(&bytes).into_owned()));
         }
     }
     assert!(
