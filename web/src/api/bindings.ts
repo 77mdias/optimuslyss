@@ -88,8 +88,9 @@ export type CoreEvent = {
 	/**  `task.stream:<task_id>`, `task.updated`, `usage.recorded`, `provider.status`. */
 	topic: string,
 	/**
-	 *  Grows by one per topic; a gap means events were dropped and the interface
-	 *  reloads the state with the matching `get`/`history` command.
+	 *  Per topic (each `task.stream:<id>` is its own topic): the first event of a
+	 *  topic has `seq == 1` and each next one adds 1. A gap means events were
+	 *  dropped and the interface reloads the state with the matching command.
 	 */
 	seq: number,
 	/**
@@ -375,7 +376,10 @@ export type Turn = {
 	task_id: string,
 	model: ModelRef,
 	reasoning: ReasoningEffort | null,
-	/**  `done`, `failed` or `cancelled` ("parada por você"). */
+	/**
+	 *  `running` while the turn runs (its message is already in `chat.history`),
+	 *  then `done`, `failed` or `cancelled` ("parada por você").
+	 */
 	status: TaskStatus,
 	/**  Already redacted. */
 	error: ApiError | null,

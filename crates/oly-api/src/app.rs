@@ -53,10 +53,16 @@ pub struct Subscription {
 /// `app.subscribe`: sends the events of `topics` to `ctx.events` until the sink
 /// closes (webview reload, socket closed). Stream command: the host supplies the sink.
 pub async fn app_subscribe(
-    _ctx: &CallContext,
-    _params: SubscribeParams,
+    ctx: &CallContext,
+    params: SubscribeParams,
 ) -> Result<Subscription, ApiError> {
-    Err(ApiError::not_implemented())
+    let sink = ctx
+        .events
+        .clone()
+        .ok_or_else(|| ApiError::new("invalid_request"))?;
+    Ok(Subscription {
+        topics: ctx.core.subscribe(sink, &params.topics),
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -69,8 +75,9 @@ pub struct OpenExternalParams {
 /// confirmation showing the host in punycode (no look-alike Unicode); the webview
 /// itself never navigates away.
 pub async fn app_open_external(
-    _ctx: &CallContext,
-    _params: OpenExternalParams,
+    ctx: &CallContext,
+    params: OpenExternalParams,
 ) -> Result<Empty, ApiError> {
-    Err(ApiError::not_implemented())
+    ctx.core.open_external(&params.url).await?;
+    Ok(Empty {})
 }

@@ -1,5 +1,4 @@
 //! Master key state and the desktop password mode (ADR-08, decision D-1).
-//! Contracts only.
 
 use oly_domain::events::VaultStatus;
 use serde::{Deserialize, Serialize};
@@ -21,24 +20,25 @@ impl std::fmt::Debug for VaultPasswordParams {
 }
 
 /// `vault.status`.
-pub async fn vault_status(_ctx: &CallContext, _params: Empty) -> Result<VaultStatus, ApiError> {
-    Err(ApiError::not_implemented())
+/// In `keyring_unavailable` it asks the OS vault again ("Tentar de novo").
+pub async fn vault_status(ctx: &CallContext, _params: Empty) -> Result<VaultStatus, ApiError> {
+    ctx.core.vault_refresh().await
 }
 
 /// `vault.unlock`: only in `locked`. A wrong password gets `wrong_password`
 /// with `params.retry_after_seconds` (the wait doubles after each miss).
 pub async fn vault_unlock(
-    _ctx: &CallContext,
-    _params: VaultPasswordParams,
+    ctx: &CallContext,
+    params: VaultPasswordParams,
 ) -> Result<VaultStatus, ApiError> {
-    Err(ApiError::not_implemented())
+    ctx.core.vault_unlock(params.password).await
 }
 
 /// `vault.set_password`: only in `needs_password`; creates the master key from
 /// the password (at least 12 characters, else `weak_password`).
 pub async fn vault_set_password(
-    _ctx: &CallContext,
-    _params: VaultPasswordParams,
+    ctx: &CallContext,
+    params: VaultPasswordParams,
 ) -> Result<VaultStatus, ApiError> {
-    Err(ApiError::not_implemented())
+    ctx.core.vault_set_password(params.password).await
 }

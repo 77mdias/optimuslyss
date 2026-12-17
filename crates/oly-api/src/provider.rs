@@ -1,5 +1,4 @@
-//! Provider hub and models (HUB-01, HUB-02, HUB-05). Contracts for M1; the
-//! bodies return `not_implemented` until the core slice lands.
+//! Provider hub and models (HUB-01, HUB-02, HUB-05).
 
 use oly_domain::{Billing, Price, ProviderKind, ProviderStatus, ReasoningEffort, Vendor};
 use serde::{Deserialize, Serialize};
@@ -96,40 +95,97 @@ pub struct ModelList {
     pub prices_as_of: Option<String>,
 }
 
+fn provider(v: oly_core::ProviderView) -> Provider {
+    let p = v.row;
+    Provider {
+        id: p.id,
+        kind: p.kind,
+        vendor: p.vendor,
+        billing: p.billing,
+        label: p.label,
+        base_url: p.base_url,
+        key_hint: v.key_hint,
+        status: p.status,
+        status_detail: p.status_detail,
+    }
+}
+
 /// `provider.list`.
-pub async fn provider_list(_ctx: &CallContext, _params: Empty) -> Result<ProviderList, ApiError> {
-    Err(ApiError::not_implemented())
+pub async fn provider_list(ctx: &CallContext, _params: Empty) -> Result<ProviderList, ApiError> {
+    let providers = ctx.core.provider_list().await?;
+    Ok(ProviderList {
+        providers: providers.into_iter().map(provider).collect(),
+    })
 }
 
 /// `provider.add_api_key`: tests the key with a free call (model list); saves
-/// only if it works (HUB-01). A bad key gets `provider_auth` and saves nothing.
+/// only if it works (HUB-01). A bad key gets `invalid_api_key` and saves nothing.
 pub async fn provider_add_api_key(
-    _ctx: &CallContext,
-    _params: AddApiKeyParams,
+    ctx: &CallContext,
+    params: AddApiKeyParams,
 ) -> Result<Provider, ApiError> {
-    Err(ApiError::not_implemented())
+    let AddApiKeyParams {
+        provider_id,
+        vendor,
+        label,
+        base_url,
+        key,
+    } = params;
+    ctx.core
+        .provider_add_api_key(provider_id, vendor, label, base_url, key)
+        .await
+        .map(provider)
 }
 
 /// `provider.detect_local`: probes loopback (or the given endpoint) and upserts
 /// what answers; returns the local providers found (HUB-02).
 pub async fn provider_detect_local(
-    _ctx: &CallContext,
-    _params: DetectLocalParams,
+    ctx: &CallContext,
+    params: DetectLocalParams,
 ) -> Result<ProviderList, ApiError> {
-    Err(ApiError::not_implemented())
+    let endpoint = params.endpoint.map(|e| (e.vendor, e.host, e.port));
+    let providers = ctx.core.provider_detect_local(endpoint).await?;
+    Ok(ProviderList {
+        providers: providers.into_iter().map(provider).collect(),
+    })
 }
 
 /// `provider.test`: runs the same free call again and updates the status.
-pub async fn provider_test(_ctx: &CallContext, _params: ProviderRef) -> Result<Provider, ApiError> {
-    Err(ApiError::not_implemented())
+pub async fn provider_test(ctx: &CallContext, params: ProviderRef) -> Result<Provider, ApiError> {
+    ctx.core.provider_test(&params.provider_id).await.map(provider)
 }
 
-/// `provider.remove`: deletes the provider and its secret. Usage history stays.
-pub async fn provider_remove(_ctx: &CallContext, _params: ProviderRef) -> Result<Empty, ApiError> {
-    Err(ApiError::not_implemented())
+/// `provider.remove` ★: native confirmation, then deletes the provider and its
+/// secret. Usage history stays.
+pub async fn provider_remove(ctx: &CallContext, params: ProviderRef) -> Result<Empty, ApiError> {
+    ctx.core.provider_remove(&params.provider_id).await?;
+    Ok(Empty {})
 }
 
 /// `model.list`: the endpoint's live list joined with the catalog.
-pub async fn model_list(_ctx: &CallContext, _params: ProviderRef) -> Result<ModelList, ApiError> {
-    Err(ApiError::not_implemented())
+pub async fn model_list(ctx: &CallContext, params: ProviderRef) -> Result<ModelList, ApiError> {
+    let (vendor, remote) = ctx.core.models(&params.provider_id).await?;
+    let catalog = ctx.core.catalog();
+    let models = remote
+        .into_iter()
+        .map(|r| {
+            let meta = catalog.model_meta(vendor, &r.id);
+            Model {
+                label: meta
+                    .map(|m| m.label.clone())
+                    .or(r.label)
+                    .unwrap_or_else(|| r.id.clone()),
+                context_window: meta.and_then(|m| m.context_window).or(r.context_window),
+                max_output_tokens: meta.and_then(|m| m.max_output),
+                price: catalog.price(vendor, &r.id),
+                reasoning_levels: meta.map(|m| m.reasoning_levels()).unwrap_or_default(),
+                default_reasoning: meta.and_then(|m| m.default_reasoning()),
+                id: r.id,
+            }
+        })
+        .collect();
+    Ok(ModelList {
+        models,
+        prices_as_of: Some(catalog.prices_as_of().to_owned()),
+    })
 }

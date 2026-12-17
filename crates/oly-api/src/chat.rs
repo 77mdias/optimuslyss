@@ -1,4 +1,4 @@
-//! Conversation with the native agent runtime (M1). Contracts only.
+//! Conversation with the native agent runtime (M1).
 
 use oly_domain::{Billing, ModelRef, ReasoningEffort, TokenUsage};
 use serde::{Deserialize, Serialize};
@@ -62,7 +62,8 @@ pub struct Turn {
     pub task_id: String,
     pub model: ModelRef,
     pub reasoning: Option<ReasoningEffort>,
-    /// `done`, `failed` or `cancelled` ("parada por você").
+    /// `running` while the turn runs (its message is already in `chat.history`),
+    /// then `done`, `failed` or `cancelled` ("parada por você").
     pub status: TaskStatus,
     /// Already redacted.
     pub error: Option<ApiError>,
@@ -128,42 +129,98 @@ pub struct TaskRef {
 }
 
 /// `chat.send`: saves the user message and starts a turn (SRS §7.2).
-pub async fn chat_send(_ctx: &CallContext, _params: ChatSendParams) -> Result<ChatSent, ApiError> {
-    Err(ApiError::not_implemented())
+pub async fn chat_send(ctx: &CallContext, params: ChatSendParams) -> Result<ChatSent, ApiError> {
+    let sent = ctx
+        .core
+        .chat_send(params.thread_id, params.text, params.model, params.reasoning)
+        .await?;
+    Ok(ChatSent {
+        task_id: sent.task_id,
+        thread_id: sent.thread_id,
+        message_id: sent.message_id,
+    })
 }
 
-/// `chat.history`.
+/// `chat.history`. The agent message of a running turn comes with `turn.status`
+/// `running` and the text sent so far.
 pub async fn chat_history(
-    _ctx: &CallContext,
-    _params: ChatHistoryParams,
+    ctx: &CallContext,
+    params: ChatHistoryParams,
 ) -> Result<MessagePage, ApiError> {
-    Err(ApiError::not_implemented())
+    use oly_core::repo::messages::Role;
+    let page = ctx
+        .core
+        .chat_history(params.thread_id, params.cursor, params.limit)
+        .await?;
+    let messages = page
+        .items
+        .into_iter()
+        .map(|m| {
+            Ok(Message {
+                id: m.id,
+                role: match m.role {
+                    Role::User => MessageRole::User,
+                    Role::Agent => MessageRole::Agent,
+                },
+                text: m.body.text,
+                reasoning_text: m.body.reasoning_text,
+                turn: m
+                    .body
+                    .turn
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|_| ApiError::new("internal"))?,
+                created_at: m.created_at,
+            })
+        })
+        .collect::<Result<_, ApiError>>()?;
+    Ok(MessagePage {
+        messages,
+        next_cursor: page.next_cursor,
+    })
 }
 
 /// `thread.list`.
 pub async fn thread_list(
-    _ctx: &CallContext,
-    _params: ThreadListParams,
+    ctx: &CallContext,
+    params: ThreadListParams,
 ) -> Result<ThreadPage, ApiError> {
-    Err(ApiError::not_implemented())
+    let page = ctx.core.thread_list(params.cursor, params.limit).await?;
+    Ok(ThreadPage {
+        threads: page
+            .items
+            .into_iter()
+            .map(|t| ThreadSummary {
+                id: t.id,
+                title: t.title,
+                updated_at: t.updated_at,
+                last_model: t.last_model,
+                busy: t.busy,
+            })
+            .collect(),
+        next_cursor: page.next_cursor,
+    })
 }
 
 /// `thread.rename`.
 pub async fn thread_rename(
-    _ctx: &CallContext,
-    _params: ThreadRenameParams,
+    ctx: &CallContext,
+    params: ThreadRenameParams,
 ) -> Result<Empty, ApiError> {
-    Err(ApiError::not_implemented())
+    ctx.core.thread_rename(params.thread_id, params.title).await?;
+    Ok(Empty {})
 }
 
 /// `thread.delete`: deletes the thread, its messages and tasks; usage records stay
 /// (CUS-01). Refused with `thread_busy` while a turn runs.
-pub async fn thread_delete(_ctx: &CallContext, _params: ThreadRef) -> Result<Empty, ApiError> {
-    Err(ApiError::not_implemented())
+pub async fn thread_delete(ctx: &CallContext, params: ThreadRef) -> Result<Empty, ApiError> {
+    ctx.core.thread_delete(params.thread_id).await?;
+    Ok(Empty {})
 }
 
 /// `task.cancel`: stops the turn (the HTTP stream is dropped) and saves the
 /// partial answer. Cancelling a finished task is a no-op.
-pub async fn task_cancel(_ctx: &CallContext, _params: TaskRef) -> Result<Empty, ApiError> {
-    Err(ApiError::not_implemented())
+pub async fn task_cancel(ctx: &CallContext, params: TaskRef) -> Result<Empty, ApiError> {
+    ctx.core.task_cancel(&params.task_id);
+    Ok(Empty {})
 }
