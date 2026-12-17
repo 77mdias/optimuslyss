@@ -1,0 +1,11 @@
+# Source: https://aistudio.google.com/api-reference/generate-content/stream-generate-content.md and
+# https://aistudio.google.com/docs/text-generation.md?generate-content=true, fetched 2026-12-16.
+# The last chunk is verbatim (the doc pretty-prints it; here on one line). The first two chunks are constructed
+# from the documented intermediate shape (no finishReason) and the Part schema (`thought: true` summaries,
+# with generationConfig.thinkingConfig.includeThoughts); the doc elides their usage values, filled here.
+data: {"candidates":[{"content":{"parts":[{"text":"**Planning the story**","thought":true}],"role":"model"},"index":0}],"usageMetadata":{"promptTokenCount":8,"thoughtsTokenCount":398,"totalTokenCount":406},"modelVersion":"gemini-3.8-flash","responseId":"7xH5aO2bKoGqz7IPv9fx-AQ"}
+
+data: {"candidates":[{"content":{"parts":[{"text":"She opened the old book."}],"role":"model"},"index":0}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":10,"thoughtsTokenCount":398,"totalTokenCount":416},"modelVersion":"gemini-3.8-flash","responseId":"7xH5aO2bKoGqz7IPv9fx-AQ"}
+
+data: {"candidates":[{"content":{"parts":[{"text":" At the bottom was a note in her own handwriting: \"Don't forget to bring it back.\""}],"role":"model"},"finishReason":"STOP","index":0}],"modelVersion":"gemini-3.8-flash","responseId":"7xH5aO2bKoGqz7IPv9fx-AQ","usageMetadata":{"candidatesTokenCount":62,"promptTokenCount":8,"promptTokensDetails":[{"modality":"TEXT","tokenCount":8}],"thoughtsTokenCount":398,"totalTokenCount":468}}
+

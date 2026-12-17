@@ -5,6 +5,22 @@
 //! do (SRS §8.1, type rule against the "model proxy"). Timeouts, retries and the
 //! reasoning mapping are specified in `docs/arquitetura/m1-plano.md`.
 
+mod anthropic;
+mod base_url;
+mod gemini;
+mod http;
+mod local;
+mod openai;
+mod provider;
+mod sse;
+
+pub use base_url::{AddrClass, BaseUrl, BaseUrlError};
+pub use http::Limits;
+pub use local::{LocalServer, SocketOwner, detect_local, probe_local, socket_owner_of};
+pub use provider::{
+    DEFAULT_MAX_OUTPUT_TOKENS, HttpProvider, ProviderConfig, ReasoningWire, default_base_url,
+};
+
 use futures_core::future::BoxFuture;
 use futures_core::stream::BoxStream;
 use oly_domain::{ReasoningEffort, TokenUsage};
@@ -82,9 +98,9 @@ pub struct ProviderError {
     pub kind: ProviderErrorKind,
     /// HTTP status, when there was a response.
     pub status: Option<u16>,
-    /// Vendor's own message. May echo part of a key (OpenAI does): it must go
-    /// through the redactor (`oly-secrets`) before any log, UI or export.
-    pub detail: String,
+    /// Vendor's own message. May echo part of a key (OpenAI does), so it only
+    /// comes out through the redactor: [`UntrustedDetail::redact_with`].
+    pub detail: UntrustedDetail,
     /// From `Retry-After`, when the vendor sent it.
     pub retry_after_ms: Option<u32>,
 }
@@ -122,12 +138,40 @@ pub enum ProviderErrorKind {
 }
 
 impl ProviderErrorKind {
-    /// Worth retrying before the first byte (never after: it would duplicate output and cost).
+    /// Worth retrying (the `retryable` flag of the error). The provider itself retries
+    /// only when the request surely did not run (plan §4), never after it went out.
     pub fn retryable(self) -> bool {
         matches!(
             self,
             Self::RateLimited | Self::Overloaded | Self::Timeout | Self::Network | Self::Server
         )
+    }
+}
+
+/// Text from the vendor or the network, cut at 300 characters, with the provider's
+/// own key already removed. No `Display`, `Deref` or `Serialize`, and `Debug` shows
+/// only the length: the one way out is through the redactor (`oly-secrets`).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct UntrustedDetail(String);
+
+impl UntrustedDetail {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self(text.into())
+    }
+
+    /// Passes the text to `redact` (e.g. `|t| redactor.redact(t)`) and returns its output.
+    pub fn redact_with(&self, redact: impl FnOnce(&str) -> String) -> String {
+        redact(&self.0)
+    }
+
+    pub(crate) fn inner_mut(&mut self) -> &mut String {
+        &mut self.0
+    }
+}
+
+impl std::fmt::Debug for UntrustedDetail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "UntrustedDetail({} bytes)", self.0.len())
     }
 }
 
@@ -161,9 +205,13 @@ mod tests {
         let e = ProviderError {
             kind: ProviderErrorKind::Auth,
             status: Some(401),
-            detail: "Incorrect API key provided: sk-canary".into(),
+            detail: UntrustedDetail::new("Incorrect API key provided: sk-canary"),
             retry_after_ms: None,
         };
-        assert!(!format!("{e:?} {e}").contains("canary"));
+        assert!(!format!("{e:?} {e} {:?}", e.detail).contains("canary"));
+        assert_eq!(
+            e.detail.redact_with(|t| t.replace("sk-canary", "[k]")),
+            "Incorrect API key provided: [k]"
+        );
     }
 }

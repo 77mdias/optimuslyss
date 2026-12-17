@@ -1,0 +1,6 @@
+# Threat model S-13 (req. 14): certificate and host-name checks are never turned off.
+disallowed-methods = [
+    { path = "reqwest::ClientBuilder::danger_accept_invalid_certs", reason = "S-13: never skip certificate checks" },
+    { path = "reqwest::ClientBuilder::danger_accept_invalid_hostnames", reason = "S-13: never skip host-name checks" },
+    { path = "rustls::ConfigBuilder::dangerous", reason = "S-13: no custom certificate verifier" },
+]

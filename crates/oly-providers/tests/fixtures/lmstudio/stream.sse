@@ -1,0 +1,11 @@
+# Constructed: lmstudio.ai/docs has no verbatim SSE sample (checked 2026-12-16). Built from the documented
+# facts: `reasoning_content` (legacy, DeepSeek R1 setting) and, since 0.3.23, `delta.reasoning`; usage with
+# stream_options.include_usage since 0.3.18. Uses the legacy field to cover both names.
+data: {"id":"chatcmpl-7","object":"chat.completion.chunk","created":1734000000,"model":"deepseek-r1-distill-qwen-7b","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"Short answer."},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-7","object":"chat.completion.chunk","created":1734000000,"model":"deepseek-r1-distill-qwen-7b","choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":"stop"}]}
+
+data: {"id":"chatcmpl-7","object":"chat.completion.chunk","created":1734000000,"model":"deepseek-r1-distill-qwen-7b","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":7,"total_tokens":12}}
+
+data: [DONE]
+

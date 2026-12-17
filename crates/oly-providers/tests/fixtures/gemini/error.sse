@@ -1,0 +1,7 @@
+# Constructed: the Gemini docs do not show an error inside a streamGenerateContent body (checked 2026-12-16).
+# The error object follows the documented error shape ({error:{code,message,status}}, aistudio.google.com
+# api-reference, 503 UNAVAILABLE); the chunk before it follows the documented GenerateContentResponse.
+data: {"candidates":[{"content":{"parts":[{"text":"Once"}],"role":"model"},"index":0}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":1,"totalTokenCount":5},"modelVersion":"gemini-3.8-flash"}
+
+data: {"error":{"code":503,"message":"The model is overloaded. Please try again later.","status":"UNAVAILABLE"}}
+

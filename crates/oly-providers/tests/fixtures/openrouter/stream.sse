@@ -1,0 +1,16 @@
+# Source: https://openrouter.ai/docs/api-reference/streaming.md, .../guides/usage-accounting.md and the ChatStreamDelta
+# schema of .../api/api-reference/chat/send-chat-completion-request.md, fetched 2026-12-16.
+# The keep-alive comment is verbatim and the usage object is the documented one; the chunks around them are
+# constructed from the documented shapes (`delta.reasoning`, final chunk with ONE choice repeating finish_reason).
+: OPENROUTER PROCESSING
+
+data: {"id":"gen-abc123","object":"chat.completion.chunk","created":1734000000,"model":"anthropic/claude-opus-5-5","choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning":"Let me think about this step by step..."},"finish_reason":null}]}
+
+data: {"id":"gen-abc123","object":"chat.completion.chunk","created":1734000000,"model":"anthropic/claude-opus-5-5","choices":[{"index":0,"delta":{"content":"Hi!"},"finish_reason":null}]}
+
+data: {"id":"gen-abc123","object":"chat.completion.chunk","created":1734000000,"model":"anthropic/claude-opus-5-5","choices":[{"index":0,"delta":{"content":""},"finish_reason":"length","native_finish_reason":"max_tokens"}]}
+
+data: {"id":"gen-abc123","object":"chat.completion.chunk","created":1734000000,"model":"anthropic/claude-opus-5-5","choices":[{"index":0,"delta":{"content":"","role":"assistant"},"finish_reason":"length","native_finish_reason":"max_tokens"}],"usage":{"completion_tokens":2,"completion_tokens_details":{"reasoning_tokens":0},"cost":0.95,"cost_details":{"upstream_inference_cost":19},"prompt_tokens":194,"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":100,"audio_tokens":0},"total_tokens":196}}
+
+data: [DONE]
+
