@@ -124,12 +124,28 @@ impl Core {
         let vault = vault::Vault::open(store.clone(), &config.master_key, config.key_store)
             .await
             .map_err(StartError::Other)?;
+        // M1 has no download (D4): nothing is stored, so this is the embedded copy;
+        // the highest `seq` applied is kept so a later stored copy cannot roll back.
+        let floor = vault::meta_get(&store, vault::META_CATALOG_SEQ)
+            .await
+            .map_err(StartError::Other)?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let (catalog, refused) = Catalog::load(None, floor);
+        if let Some(e) = refused {
+            tracing::warn!(error = %e, "stored catalog refused");
+        }
+        if catalog.seq() > floor {
+            vault::meta_set(&store, vault::META_CATALOG_SEQ, &catalog.seq().to_string())
+                .await
+                .map_err(StartError::Other)?;
+        }
         let core = Arc::new(Core {
             store,
             hub: EventHub::default(),
             vault,
             // M1: the embedded copy only (D4); the download arrives in M2.
-            catalog: Arc::new(Catalog::embedded()),
+            catalog: Arc::new(catalog),
             connector: config.connector,
             host: config.host,
             redactor: config.redactor,
