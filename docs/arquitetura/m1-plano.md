@@ -176,8 +176,8 @@ Contrato em `crates/oly-providers/src/lib.rs`: `ModelProvider { list_models(), s
 
 | Fornecedor | input | cache_read | cache_write | output | reasoning |
 |---|---|---|---|---|---|
-| Anthropic | `input_tokens` (já exclui cache) | `cache_read_input_tokens` | `cache_creation_input_tokens` | `output_tokens` (inclui raciocínio) | não informado: 0 |
-| OpenAI/compat | `prompt_tokens − cached_tokens` | `prompt_tokens_details.cached_tokens` | 0 | `completion_tokens` | `completion_tokens_details.reasoning_tokens` |
+| Anthropic | `input_tokens` (já exclui cache) | `cache_read_input_tokens` | `cache_creation_input_tokens` | `output_tokens` (inclui raciocínio) | `min(output_tokens_details.thinking_tokens, output_tokens)`, só informativo; 0 se ausente |
+| OpenAI/compat | `prompt_tokens − cached_tokens − cache_write_tokens` | `prompt_tokens_details.cached_tokens` | `prompt_tokens_details.cache_write_tokens` (a OpenAI cobra a escrita de cache; 0 se ausente) | `completion_tokens` | `completion_tokens_details.reasoning_tokens` |
 | Gemini | `promptTokenCount − cachedContentTokenCount` | `cachedContentTokenCount` | 0 | `candidatesTokenCount + thoughtsTokenCount` | `thoughtsTokenCount` |
 | Ollama/LM Studio | como OpenAI, quando informam | 0 | 0 | idem | idem |
 
@@ -213,10 +213,11 @@ Os nomes de campo são conferidos contra as fixtures gravadas no b3; o que diver
 
 ## 5. Catálogo assinado no M1 (HUB-05, §8.4)
 
-- **Formato:** `catalog/catalog.json` (fonte no repositório, SRS §4) com `schema: 1`, `seq` (inteiro monotônico), `version` (`2026.12.16-1`), `published_at` e as seções `vendors` (`console_url`, L8), `models` (por vendor: id, rótulo, janela, `max_output`, níveis de raciocínio e o mapeamento no fio, preço em micro-USD por milhão de tokens com fonte e data) e `terms` (formato do §8.4). As seções de CLI entram no M3.
+- **Formato:** `crates/oly-catalog/catalog/catalog.json` (fonte no repositório; fica dentro do crate, não no `catalog/` da raiz que o SRS §4 desenha, para o `include_bytes!` e o `build.rs` ficarem no próprio crate) com `schema: 1`, `seq` (inteiro monotônico), `version` (`2026.12.16-1`), `published_at` e as seções `vendors` (`console_url`, L8), `models` (por vendor: id, rótulo, janela, `max_output`, níveis de raciocínio e o mapeamento no fio, preço em micro-USD por milhão de tokens com fonte e data) e `terms` (formato do §8.4). As seções de CLI entram no M3.
 - **Assinatura:** minisign (Ed25519) sobre os **bytes** do arquivo, `catalog.json.minisig`, verificada com `minisign-verify` (MIT) **antes** do `serde_json`; o comentário confiável carrega `seq` e `published_at`, que precisam bater com o JSON (req. 18).
 - **Chave pública:** constante no binário (`crates/oly-catalog/keys/`), duas chaves (atual e reserva) para rotação. A privada fica com o Jean, fora do CI, cifrada com senha, com a reserva já gerada; o CI só tem as públicas (D-4, aceita pelo Jean). O Jean assina o `catalog.json` embutido antes de cada release que mude preços.
-- **Cópia embutida:** `include_bytes!` do `catalog.json` e da assinatura no `oly-catalog`, verificada na carga como qualquer outra; o CI verifica a assinatura da cópia embutida. É a base e o piso de `seq`.
+- **Cópia embutida:** `include_bytes!` do `catalog.json` e da assinatura no `oly-catalog`, verificada na carga como qualquer outra; o CI verifica a assinatura da cópia embutida. É a base e o piso de `seq`; o piso de um catálogo guardado também é o maior `seq` já aplicado (persistido à parte).
+- **Até a assinatura de produção (M1):** sem `catalog.json.minisig` commitado, o `build.rs` assina com uma chave descartável, válida só para a cópia embutida (nunca para catálogo baixado). Build `release` nesse estado falha, salvo com `OLY_CATALOG_DEV=1` (usado no `desktop-build` até o Jean assinar). Detalhes em `crates/oly-catalog/keys/README.md`.
 - **Sem catálogo válido:** nunca fica sem catálogo. Ordem: o último baixado válido em `catalog_state` (verificado de novo a cada carga), senão o embutido. Um embutido que não verifica é erro de build (teste no CI), não estado de execução.
 - **Busca na rede fica fora do M1** (D4): `catalog.refresh`, o interruptor "uma vez por dia" e a linha na política de privacidade entram no M2. No M1 a tela de configurações mostra só `catalog.status` e o aviso de catálogo com mais de 30 dias.
 - **Preços:** só do catálogo; `0 ≤ preço ≤ teto`; a conta usa `checked_mul` em micro-USD; o `price_version` (= `version` do catálogo) vai em cada `usage_event`. Faixas por tamanho de prompt (Gemini e outros acima de 200 mil tokens) ficam fora do M1: o custo usa a faixa base e pode sair abaixo do real em prompts enormes (risco aceito, anotado no painel).
@@ -265,7 +266,7 @@ Os nomes de campo são conferidos contra as fixtures gravadas no b3; o que diver
 
 Busca do catálogo na rede e `catalog.refresh` (M2); conversão de moeda e `fx_rates`; `app.unsubscribe` e `since` (M7); ferramentas do agente, permissões e `tool_call`/`tool_result` no stream (M2); estúdio de agentes e `agent.*` (M2); compactação de contexto (M2); anexos e referências da biblioteca no `chat.send` (M4); busca nas conversas (`messages_fts`); faixas de preço por tamanho de prompt; Responses API da OpenAI; CLIs por assinatura (M3); OAuth (pós-MVP); rotação da chave mestra pela interface (o formato já entra); modo servidor ligado (M7); orçamentos e alertas (M6).
 
-| D16 | Custo de um turno: soma exata de `tokens × preço` (preço em µUSD por milhão, `3_000_000` = US$ 3/Mtok) nos cinco baldes, dividida por 1.000.000 uma vez, arredondada para cima a partir de meio | Arredondar por balde somaria erro; uma regra só para todos |
+| D16 | Custo de um turno: soma exata de `tokens × preço` (preço em µUSD por milhão, `3_000_000` = US$ 3/Mtok) nos quatro baldes cobrados (`input`, `output`, `cache_read`, `cache_write`; `reasoning` já está em `output` e não soma), dividida por 1.000.000 uma vez, arredondada para cima a partir de meio | Arredondar por balde somaria erro; uma regra só para todos |
 
 ## 10. Decisões do Jean já aplicadas (2026-12-16)
 
