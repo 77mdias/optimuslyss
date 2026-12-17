@@ -54,12 +54,40 @@ type Origins = Arc<[String]>;
 struct AppState {
     origins: Origins,
     core: Arc<Core>,
+    /// Required as `/rpc?token=…` (debug builds only; no sessions until M7).
+    token: Arc<str>,
 }
 
-fn router(origins: Origins, core: Arc<Core>) -> Router {
+fn router(origins: Origins, core: Arc<Core>, token: Arc<str>) -> Router {
     Router::new()
         .route("/rpc", get(upgrade))
-        .with_state(AppState { origins, core })
+        .with_state(AppState {
+            origins,
+            core,
+            token,
+        })
+}
+
+/// 128 random bits, hex.
+fn new_token() -> String {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).expect("OS random source");
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Constant-time comparison of the `token` query parameter.
+fn token_ok(query: Option<&str>, token: &str) -> bool {
+    let given = query
+        .into_iter()
+        .flat_map(|q| q.split('&'))
+        .find_map(|kv| kv.strip_prefix("token="))
+        .unwrap_or("");
+    given.len() == token.len()
+        && given
+            .bytes()
+            .zip(token.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
 }
 
 /// No native dialogs here: ★ commands and external links wait for M7 (sessions).
@@ -85,9 +113,15 @@ impl oly_core::Host for ServerHost {
 // sessions (SRV-01) land in M7.
 async fn upgrade(
     State(state): State<AppState>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
+    // The real core sits behind this socket: no token, no connection, even
+    // without an `Origin` (a local non-browser client).
+    if !token_ok(uri.query(), &state.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     if let Some(origin) = headers.get(ORIGIN)
         && !state
             .origins
@@ -263,6 +297,13 @@ fn data_dir() -> std::io::Result<std::path::PathBuf> {
 fn main() -> std::io::Result<()> {
     // Before any thread or file (req. 21, 25).
     oly_core::harden_process();
+    // M1 does not ship the server (S-20): without sessions (M7) a release build
+    // would expose the core to every local process.
+    if !cfg!(debug_assertions) {
+        return Err(std::io::Error::other(
+            "oly-server is a development host in M1; build it in debug (sessions arrive in M7)",
+        ));
+    }
     let redactor = oly_core::oly_secrets::Redactor::new();
     oly_core::init_logging(&redactor);
     tokio::runtime::Builder::new_multi_thread()
@@ -291,11 +332,12 @@ async fn run(redactor: oly_core::oly_secrets::Redactor) -> std::io::Result<()> {
     .await
     .map_err(std::io::Error::other)?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    let token = new_token();
     println!(
-        "oly-server {} on ws://{addr}/rpc",
+        "oly-server {} on ws://{addr}/rpc?token={token}",
         env!("CARGO_PKG_VERSION")
     );
-    axum::serve(listener, router(origins, core)).await
+    axum::serve(listener, router(origins, core, token.into())).await
 }
 
 #[cfg(test)]
@@ -310,13 +352,35 @@ mod tests {
         Error as WsError, Message as WsMessage, client::IntoClientRequest,
     };
 
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    #[tokio::test]
+    async fn no_token_no_socket() {
+        let (addr, _t) = server().await;
+        for url in [
+            format!("ws://{addr}/rpc"),
+            format!("ws://{addr}/rpc?token=nope"),
+            format!("ws://{addr}/rpc?token={}", &TOKEN[..31]),
+        ] {
+            let req = url.clone().into_client_request().unwrap();
+            match tokio_tungstenite::connect_async(req).await {
+                Err(WsError::Http(resp)) => assert_eq!(resp.status(), 401, "{url}"),
+                other => panic!("{url}: expected 401, got {:?}", other.map(|_| ())),
+            }
+        }
+        assert_eq!(new_token().len(), 32);
+        assert_ne!(new_token(), new_token());
+    }
+
     async fn server() -> (SocketAddr, TestCore) {
         let t = TestCore::start().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let origins = allowed_origins(addr, None);
         let core = t.core.clone();
-        tokio::spawn(async move { axum::serve(listener, router(origins, core)).await });
+        tokio::spawn(
+            async move { axum::serve(listener, router(origins, core, TOKEN.into())).await },
+        );
         (addr, t)
     }
 
@@ -392,7 +456,9 @@ mod tests {
         >,
         WsError,
     > {
-        let mut req = format!("ws://{addr}/rpc").into_client_request().unwrap();
+        let mut req = format!("ws://{addr}/rpc?token={TOKEN}")
+            .into_client_request()
+            .unwrap();
         if let Some(o) = origin {
             req.headers_mut().insert("origin", o.parse().unwrap());
         }
