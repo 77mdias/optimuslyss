@@ -94,8 +94,6 @@ pub(crate) fn spawn_memory_report() {
 /// and `USS` (Private_Clean + Private_Dirty), plus `pid` and `at`.
 #[cfg(target_os = "linux")]
 fn write_memory_report(path: &std::path::Path) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let sm = std::fs::read_to_string("/proc/self/smaps_rollup")?;
     let st = std::fs::read_to_string("/proc/self/status")?;
     let kib = |text: &str, key: &str| -> u64 {
@@ -120,16 +118,43 @@ fn write_memory_report(path: &std::path::Path) -> std::io::Result<()> {
         kib(&st, "RssAnon"),
         kib(&sm, "Private_Clean") + kib(&sm, "Private_Dirty"),
     );
-    // Written whole, then renamed: the script never reads half a report.
-    let tmp = path.with_extension("tmp");
-    std::fs::OpenOptions::new()
+    write_private(path, body.as_bytes())
+}
+
+/// Writes `bytes` to `path` without following links planted there (it also runs
+/// in release builds, often under `/tmp`): a destination owned by another user is
+/// refused; the data goes to a new file with an unpredictable name in the same
+/// directory (`create_new` + `O_NOFOLLOW`, 0600) and is renamed over `path`
+/// (a rename replaces a symlink, never writes through it).
+#[cfg(target_os = "linux")]
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    if let Ok(m) = std::fs::symlink_metadata(path)
+        && m.uid() != rustix::process::getuid().as_raw()
+    {
+        return Err(std::io::Error::other("the report path belongs to another user"));
+    }
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("the report path has no file name"))?;
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let tmp = dir.join(format!(".{}.{}.tmp", name.to_string_lossy(), new_id("w")));
+    let written = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
-        .open(&tmp)?
-        .write_all(body.as_bytes())?;
-    std::fs::rename(tmp, path)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(bytes))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// Logs go to stderr through the redactor, and so does a panic message (req. 8).
@@ -196,6 +221,24 @@ mod tests {
         assert_eq!(get("pid"), u64::from(std::process::id()));
         assert!(get("Rss") > 0 && get("Pss") > 0 && get("USS") > 0 && get("RssAnon") > 0);
         let _ = get("SwapPss");
+    }
+
+    /// A symlink planted at the report path is replaced, never written through.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memory_report_does_not_follow_links() {
+        let dir = std::env::temp_dir().join(new_id("oly-mem-link"));
+        std::fs::create_dir(&dir).unwrap();
+        let victim = dir.join("victim");
+        std::fs::write(&victim, b"keep").unwrap();
+        let path = dir.join("report");
+        std::os::unix::fs::symlink(&victim, &path).unwrap();
+        write_memory_report(&path).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+        let leftovers = std::fs::read_dir(&dir).unwrap().count();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(leftovers, 2, "no temporary file left behind");
     }
 
     #[test]
