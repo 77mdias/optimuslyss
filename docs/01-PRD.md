@@ -198,7 +198,7 @@ IDs: `PRJ` (estúdio de projetos), `HUB` (provedores), `EST` (estúdio de agente
 **CUS-02 (M) Custo estimado.** Como P1, quero ver quanto gastei por dia, provedor, modelo, agente e workflow.
 - O custo usa a tabela de preços do catálogo (HUB-05) com a data da tabela visível.
 - Uso por assinatura (CLI logado) aparece em tokens e, quando o próprio CLI informar, em "% da cota"; senão "não disponível". Nunca inventa valor em dinheiro (SRS D5).
-- Moeda configurável (BRL, USD), com a cotação e a data da cotação visíveis.
+- Moeda configurável (BRL, USD), com a cotação e a data da cotação visíveis. *(M1 mostra só USD; BRL com cotação fica para depois do M1, porque exige um serviço externo de câmbio. Decisão de 2026-12-17.)*
 
 **CUS-03 (M) Orçamentos e alertas.** Como P3, quero definir um limite de gasto por agente, workflow ou mês e ser avisado.
 - Avisos em 80% e 100%; ao chegar a 100%, pausar ou só avisar, por escolha do usuário.

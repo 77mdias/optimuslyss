@@ -108,6 +108,19 @@ Escopo: `oly-store` (escritor único, migrations, backup antes de migrar), `oly-
 
 **Critério de saída (demo):** colar uma API key, ver o teste passar e a lista de modelos; conversar com streaming; trocar de modelo no meio da conversa; o painel mostra tokens e custo por dia e por modelo, com a data da tabela de preços; o Ollama local aparece sozinho com custo zero; nenhum segredo aparece em log, export ou erro (teste automatizado do redator); memória ociosa medida de novo com `scripts/measure-rss.sh` em ambiente limpo (PSS da árvore ≤ 250 MB, USS do núcleo ≤ 80 MB, somando o `SwapPss`), resultado registrado no S-02.
 
+**Status: concluído em 2026-12-17** (PRs #22–#29, #31, #32), com uma ressalva: a demo com API key real e com modelo baixado no Ollama ficou pendente do Jean. Todo o resto do critério foi verificado no app real (WebKitGTK) com o provedor falso e por E2E no CI contra o núcleo real.
+
+| Medição | Resultado | Meta |
+|---|---|---|
+| Memória ociosa, PSS da árvore com `SwapPss` | 230–233 MiB (até 244 MB) | ≤ 250 MB |
+| USS do núcleo | 60–67 MiB | ≤ 80 MB |
+| Atraso delta → pintura, WebKitGTK, build debug | p95 69 ms | ≤ 100 ms |
+| Abertura até a tela utilizável (cache quente) | p95 795 ms | ≤ 2 s |
+
+Detalhes da memória no S-02. **A folga da memória é de ~6 MB:** medir de novo a cada tela nova do M2 e antes do canvas (M5); passou da meta, parar e decidir.
+
+**Adiado do M1 (decisão do Atlas):** moeda em BRL com cotação (CUS-02; o M1 mostra só USD, porque a cotação exige um serviço externo de câmbio); rotação da chave mestra (req. 4 do modelo de ameaças); apagar todos os dados da instância (`instance.wipe`, req. 24, junto da política de privacidade no M8); assinatura de produção do catálogo (D-4: o build de release usa `OLY_CATALOG_DEV=1` até o Jean assinar; obrigatório antes do download de catálogo no M2); mover o SQL do núcleo para `oly_store::repo` (issue #30).
+
 ## M2. Estúdio de agentes e permissões
 
 **Objetivo:** agentes com identidade, instruções, memória isolada, pastas permitidas checadas no núcleo e servidores MCP.
