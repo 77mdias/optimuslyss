@@ -360,6 +360,29 @@ async fn cancel_saves_the_partial_answer_and_the_usage_reported() {
 }
 
 #[tokio::test]
+async fn a_panicking_turn_fails_and_frees_the_thread() {
+    let t = TestCore::start().await;
+    let ev = subscribe(&t.core);
+    let pid = local(&t).await;
+    t.connector.push_turn(vec![Step::Panic]);
+    let sent = t
+        .core
+        .chat_send(None, "oi".into(), model(&pid, "m"), None)
+        .await
+        .unwrap();
+    let up = finished(&ev, &sent.task_id).await;
+    assert_eq!((up.status, up.error.unwrap().code.as_str()), (TaskStatus::Failed, "internal"));
+    let page = t.core.chat_history(sent.thread_id.clone(), None, None).await.unwrap();
+    assert_eq!(page.items[1].body.turn.as_ref().unwrap()["status"], "failed");
+    let again = t
+        .core
+        .chat_send(Some(sent.thread_id), "de novo".into(), model(&pid, "m"), None)
+        .await
+        .unwrap();
+    assert_eq!(finished(&ev, &again.task_id).await.status, TaskStatus::Done);
+}
+
+#[tokio::test]
 async fn provider_failures_map_to_plan_codes() {
     let t = TestCore::start().await;
     let ev = subscribe(&t.core);
@@ -751,7 +774,7 @@ async fn password_mode_creates_locks_backs_off_and_unlocks() {
 async fn local_servers_of_other_users_need_a_confirmation() {
     let t = TestCore::start().await;
     let ev = subscribe(&t.core);
-    t.connector.set_local_owner(SocketOwner::OtherUser);
+    t.connector.set_local_owner(SocketOwner::OtherUser(977));
     let p = t.core.provider_detect_local(None).await.unwrap().remove(0);
     assert_eq!(p.row.status, ProviderStatus::Detected);
     let err = t
@@ -768,12 +791,22 @@ async fn local_servers_of_other_users_need_a_confirmation() {
         .await
         .unwrap();
     assert_eq!(finished(&ev, &sent.task_id).await.status, TaskStatus::Done);
+    // The confirmation holds for UID 977 only: another user takes the port.
+    t.connector.set_local_owner(SocketOwner::OtherUser(978));
+    let sent = t
+        .core
+        .chat_send(Some(sent.thread_id), "oi".into(), model(&p.row.id, "m"), None)
+        .await
+        .unwrap();
+    assert_eq!(finished(&ev, &sent.task_id).await.error.unwrap().code, "local_unconfirmed");
+    assert_eq!(t.core.provider_list().await.unwrap()[0].row.status, ProviderStatus::Detected);
+    assert_eq!(t.connector.requests().len(), 1, "the turn never reached the server");
 
     // Connected without asking (same user), then the socket changes hands.
     let t = TestCore::start().await;
     let ev = subscribe(&t.core);
     let pid = local(&t).await;
-    t.connector.set_local_owner(SocketOwner::OtherUser);
+    t.connector.set_local_owner(SocketOwner::OtherUser(977));
     let sent = t
         .core
         .chat_send(None, "oi".into(), model(&pid, "m"), None)
@@ -785,6 +818,31 @@ async fn local_servers_of_other_users_need_a_confirmation() {
         t.core.provider_list().await.unwrap()[0].row.status,
         ProviderStatus::Detected
     );
+}
+
+/// D6 where the owner cannot be checked (Windows): the confirmation lasts one session.
+#[tokio::test]
+async fn unverifiable_owners_are_confirmed_for_the_session_only() {
+    let keys = Arc::new(MemoryKeyStore::default());
+    let dir = temp_dir();
+    let pid = {
+        let t = TestCore::start_in(dir.clone(), keys.clone()).await;
+        let ev = subscribe(&t.core);
+        t.connector.set_local_owner(SocketOwner::Unknown);
+        let p = t.core.provider_detect_local(None).await.unwrap().remove(0);
+        assert_eq!(p.row.status, ProviderStatus::Detected);
+        assert_eq!(t.core.provider_test(&p.row.id).await.unwrap().row.status, ProviderStatus::Connected);
+        let sent = t.core.chat_send(None, "oi".into(), model(&p.row.id, "m"), None).await.unwrap();
+        assert_eq!(finished(&ev, &sent.task_id).await.status, TaskStatus::Done);
+        p.row.id
+    };
+    let t = TestCore::start_in(dir.clone(), keys).await;
+    let ev = subscribe(&t.core);
+    t.connector.set_local_owner(SocketOwner::Unknown);
+    let sent = t.core.chat_send(None, "oi".into(), model(&pid, "m"), None).await.unwrap();
+    assert_eq!(finished(&ev, &sent.task_id).await.error.unwrap().code, "local_unconfirmed");
+    drop(t);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Req. 10: a key that reaches the logs, an error, an event and the database

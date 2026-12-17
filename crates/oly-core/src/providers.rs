@@ -60,10 +60,6 @@ fn check_label(label: &str) -> Result<(), ApiError> {
     }
 }
 
-/// Local provider confirmed by the owner (`provider.test`), not only by the socket UID.
-fn confirmed_by_user(p: &providers::Provider) -> bool {
-    p.config["confirmed"] == "user"
-}
 
 impl Core {
     pub async fn provider_list(&self) -> Result<Vec<ProviderView>, ApiError> {
@@ -243,11 +239,18 @@ impl Core {
                 .find(|p| p.vendor == f.vendor && p.base_url.as_deref() == Some(&f.base_url))
             {
                 Some(p) => {
-                    let status = if auto || confirmed_by_user(p) {
+                    let status = if self.owner_ok(p, f.owner, false) {
                         ProviderStatus::Connected
                     } else {
                         ProviderStatus::Detected
                     };
+                    if auto && p.config["auto"] != true {
+                        let id = p.id.clone();
+                        self.store
+                            .write(move |tx| merge_config(tx, &id, &json!({"auto": true})))
+                            .await
+                            .map_err(store_err)?;
+                    }
                     if p.status != status {
                         self.set_status(&p.id, status, None).await?;
                     }
@@ -268,7 +271,7 @@ impl Core {
                             ProviderStatus::Detected
                         },
                         status_detail: None,
-                        config: json!({}),
+                        config: json!({"auto": auto}),
                     };
                     let (id, status) = (row.id.clone(), row.status);
                     self.store
@@ -296,7 +299,15 @@ impl Core {
                 Ok(_) => {
                     let mut patch = json!({"address_class": (client.pinned)()});
                     if p.kind == ProviderKind::Local {
-                        patch["confirmed"] = "user".into();
+                        // The owner's confirmation (S-16) holds for the UID seen now.
+                        let base = p.base_url.as_deref().unwrap_or_default();
+                        match self.connector.local_owner(base).await {
+                            SocketOwner::OtherUser(uid) => patch["confirmed_uid"] = uid.into(),
+                            SocketOwner::Unknown => {
+                                self.session_confirmed.lock().unwrap().insert(p.id.clone());
+                            }
+                            SocketOwner::SameUser => patch["auto"] = true.into(),
+                        }
                     }
                     let id = p.id.clone();
                     self.store
@@ -475,6 +486,27 @@ impl Core {
             };
             if lost && p.status != ProviderStatus::KeyLost {
                 let _ = self.set_status(&p.id, ProviderStatus::KeyLost, None).await;
+            }
+        }
+    }
+
+    /// D6: whether a local server may be used without asking (again).
+    /// - same user: yes;
+    /// - another user: only the UID the owner confirmed with `provider.test`;
+    /// - not verifiable (Windows): confirmed in this session; on Linux at turn time
+    ///   it means nobody listens, so a server connected as ours just fails as unreachable.
+    pub(crate) fn owner_ok(
+        &self,
+        p: &providers::Provider,
+        owner: SocketOwner,
+        at_turn: bool,
+    ) -> bool {
+        match owner {
+            SocketOwner::SameUser => true,
+            SocketOwner::OtherUser(uid) => p.config["confirmed_uid"].as_u64() == Some(uid.into()),
+            SocketOwner::Unknown => {
+                self.session_confirmed.lock().unwrap().contains(&p.id)
+                    || at_turn && cfg!(target_os = "linux") && p.config["auto"] == true
             }
         }
     }

@@ -27,6 +27,8 @@ pub enum Step {
     Sleep(Duration),
     /// Waits forever (until the turn is cancelled).
     Hang,
+    /// Panics inside the turn task (tests the cleanup of a crashed turn).
+    Panic,
 }
 
 #[derive(Default)]
@@ -187,6 +189,7 @@ impl ModelProvider for FakeProvider {
                         None
                     }
                     Step::Hang => std::future::pending().await,
+                    Step::Panic => panic!("scripted panic"),
                 }
             })
             .filter_map(|e| async move { e })

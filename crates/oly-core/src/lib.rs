@@ -97,6 +97,9 @@ pub struct Core {
     /// Turns running now, by task id. Authoritative: no turn survives a restart
     /// (`fail_running_at_start`).
     turns: Mutex<HashMap<String, chat::Running>>,
+    /// Local providers whose owner could not be checked (Windows) and were
+    /// confirmed with `provider.test`: valid for this session only (D6).
+    session_confirmed: Mutex<std::collections::HashSet<String>>,
 }
 
 impl Core {
@@ -150,6 +153,7 @@ impl Core {
             host: config.host,
             redactor: config.redactor,
             turns: Mutex::default(),
+            session_confirmed: Mutex::default(),
         });
         core.sync_secrets().await;
         Ok(core)

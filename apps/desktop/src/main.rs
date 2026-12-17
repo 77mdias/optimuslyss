@@ -264,7 +264,7 @@ mod tests {
         )
         .unwrap();
         m.t.connector
-            .set_local_owner(oly_core::SocketOwner::OtherUser);
+            .set_local_owner(oly_core::SocketOwner::OtherUser(977));
         invoke(
             &m.window,
             "provider_detect_local",

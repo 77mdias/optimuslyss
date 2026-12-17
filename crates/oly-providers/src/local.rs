@@ -22,8 +22,9 @@ const PROBE_BODY: usize = 64 * 1024;
 pub enum SocketOwner {
     /// Same OS user as this process (Linux): connect without asking.
     SameUser,
-    /// Another OS user listens there: `detected`, the owner confirms with `provider.test`.
-    OtherUser,
+    /// Another OS user (this UID) listens there: `detected`, the owner confirms
+    /// with `provider.test`, and the confirmation holds only for this UID.
+    OtherUser(u32),
     /// Not verifiable (Windows, macOS, a host name, a non-loopback address): `detected`.
     Unknown,
 }
@@ -141,7 +142,7 @@ fn owner_of(me: u32, uids: &[u32]) -> SocketOwner {
     match uids {
         [] => SocketOwner::Unknown,
         u if u.iter().all(|&x| x == me) => SocketOwner::SameUser,
-        _ => SocketOwner::OtherUser,
+        u => SocketOwner::OtherUser(u.iter().copied().find(|&x| x != me).unwrap_or(me)),
     }
 }
 
@@ -226,8 +227,8 @@ mod tests {
         assert_eq!(listener_uids(&table, false, ip, 1234), vec![977]);
         assert!(listener_uids(&table, false, ip, 9999).is_empty());
         assert_eq!(owner_of(1000, &[1000]), SocketOwner::SameUser);
-        assert_eq!(owner_of(1000, &[977]), SocketOwner::OtherUser);
-        assert_eq!(owner_of(1000, &[1000, 977]), SocketOwner::OtherUser);
+        assert_eq!(owner_of(1000, &[977]), SocketOwner::OtherUser(977));
+        assert_eq!(owner_of(1000, &[1000, 977]), SocketOwner::OtherUser(977));
         assert_eq!(owner_of(1000, &[]), SocketOwner::Unknown);
 
         let v6_lo: String = [[0; 4], [0; 4], [0; 4], [0, 0, 0, 1]].map(word).concat();

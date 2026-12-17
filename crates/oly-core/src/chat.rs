@@ -13,7 +13,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::connector::provider_error;
 use crate::{Core, iso, new_id, now_iso, store_err};
-use oly_providers::SocketOwner;
 
 /// What `chat.send` returns.
 #[derive(Debug, Clone)]
@@ -153,8 +152,55 @@ impl Core {
             agent_message_id,
         };
         let s = sent.clone();
-        tokio::spawn(async move { core.run(s, model, reasoning, token).await });
+        let turn = tokio::spawn(async move { core.run(s, model, reasoning, token).await });
+        // A panic in the turn must not leave the thread busy until a restart.
+        let (core, s) = (self.clone(), sent.clone());
+        tokio::spawn(async move {
+            if turn.await.is_err() {
+                core.crashed(s).await;
+            }
+        });
         Ok(sent)
+    }
+
+    /// The turn task died (panic): fail the task and its message, free the thread.
+    async fn crashed(&self, sent: Sent) {
+        tracing::error!(task_id = %sent.task_id, "turn task panicked");
+        self.turns.lock().unwrap().remove(&sent.task_id);
+        self.hub.forget(&format!("task.stream:{}", sent.task_id));
+        let error = ApiError::new("internal");
+        let (tsk, msg, e) = (
+            sent.task_id.clone(),
+            sent.agent_message_id.clone(),
+            serde_json::to_string(&error).unwrap_or_default(),
+        );
+        let saved = self
+            .store
+            .write(move |tx| {
+                tasks::set_status(tx, &tsk, TaskStatus::Failed, Some("internal"), None)?;
+                tx.execute(
+                    "UPDATE messages SET body = json_set(body, '$.turn.status', 'failed',
+                         '$.turn.error', json(?2))
+                     WHERE id = ?1 AND json_extract(body, '$.turn.status') = 'running'",
+                    [&msg, &e],
+                )
+                .map(drop)
+            })
+            .await;
+        if let Err(e) = saved {
+            let _ = store_err(e);
+        }
+        self.hub.publish(
+            "task.updated",
+            now_iso(),
+            EventData::TaskUpdated(TaskUpdate {
+                task_id: sent.task_id,
+                thread_id: sent.thread_id,
+                status: TaskStatus::Failed,
+                message_id: Some(sent.agent_message_id),
+                error: Some(error),
+            }),
+        );
     }
 
     pub async fn chat_history(
@@ -317,13 +363,13 @@ impl Core {
         token: &CancellationToken,
         topic: &str,
     ) -> Result<TurnOutcome, ApiError> {
-        // D6: a server confirmed only by its socket UID is checked again each turn.
-        if p.kind == ProviderKind::Local && p.config["confirmed"] != "user" {
+        // D6: the socket owner is checked again before every local turn.
+        if p.kind == ProviderKind::Local {
             let owner = self
                 .connector
                 .local_owner(p.base_url.as_deref().unwrap_or_default())
                 .await;
-            if owner != SocketOwner::SameUser {
+            if !self.owner_ok(p, owner, true) {
                 self.set_status(&p.id, ProviderStatus::Detected, None)
                     .await?;
                 return Err(ApiError::new("local_unconfirmed"));
