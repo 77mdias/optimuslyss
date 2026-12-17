@@ -388,5 +388,8 @@ export const en: Record<MessageKey, string> = {
   "errors.source_unsupported": "This way of storing the master key does not work here yet. Use the system vault or a password.",
   "errors.provider_protocol": "{{vendor}} answered in a way Optimuslyss does not understand. Try again; if it keeps happening, open an issue with the code {{code}}.",
   "errors.invalid_request": "{{vendor}} refused the request. Try another model; if it keeps happening, open an issue with the code {{code}}.",
+  "errors.transport_failed": "Could not open the connection to the app core. Check that it is running and try again.",
+  "errors.transport_closed": "The connection to the app core dropped. Reload the page or open the app again.",
+  "errors.rpc_error": "The app core answered with an error and no detail. Try again; if it keeps happening, open an issue with the code {{code}}.",
   "errors.unknown": "Something went wrong and we do not know what. Try again; if it keeps happening, open an issue with the code {{code}}.",
 };

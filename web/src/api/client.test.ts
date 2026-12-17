@@ -80,7 +80,7 @@ describe("api client", () => {
   });
 
   it("matches replies by id and rejects with the ApiError", async () => {
-    const error = { code: "protocol_unsupported", message_key: "error.protocol_unsupported", params: {}, retryable: false };
+    const error = { code: "protocol_unsupported", message_key: "errors.protocol_unsupported", params: {}, retryable: false };
     const { transport } = ws((req) =>
       req.id === 1 ? { result: hello } : { error: { code: -32000, message: error.code, data: error } },
     );
@@ -95,7 +95,7 @@ describe("api client", () => {
     const call = commands(transport).appHello(params);
     await new Promise((r) => setTimeout(r));
     socket.close();
-    await expect(call).rejects.toMatchObject({ code: "transport_closed", retryable: true });
+    await expect(call).rejects.toMatchObject({ code: "transport_closed", message_key: "errors.transport_closed", retryable: true });
     await expect(commands(transport).appHello(params)).rejects.toMatchObject({ code: "transport_closed" });
   });
 
@@ -136,7 +136,7 @@ describe("api client", () => {
 
   it("drops the listener when the subscribe call fails", async () => {
     const got: CoreEvent[] = [];
-    const error = { code: "not_implemented", message_key: "error.not_implemented", params: {}, retryable: false };
+    const error = { code: "not_implemented", message_key: "errors.not_implemented", params: {}, retryable: false };
     const { socket, transport } = ws(() => ({ error: { code: -32000, message: error.code, data: error } }));
     await expect(commands(transport).appSubscribe({ topics: [] }, (e) => got.push(e))).rejects.toEqual(error);
     socket.receive(JSON.stringify({ jsonrpc: "2.0", method: "event", params: event }));

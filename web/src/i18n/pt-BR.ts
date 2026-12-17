@@ -394,6 +394,9 @@ export const ptBR = {
   "errors.source_unsupported": "Este jeito de guardar a chave mestra ainda não funciona aqui. Use o cofre do sistema ou uma senha.",
   "errors.provider_protocol": "A {{vendor}} respondeu de um jeito que o Optimuslyss não entende. Tente de novo; se continuar, abra uma issue com o código {{code}}.",
   "errors.invalid_request": "A {{vendor}} recusou o pedido. Tente outro modelo; se continuar, abra uma issue com o código {{code}}.",
+  "errors.transport_failed": "Não foi possível abrir a conexão com o núcleo do app. Confira se ele está rodando e tente de novo.",
+  "errors.transport_closed": "A conexão com o núcleo do app caiu. Recarregue a página ou abra o app de novo.",
+  "errors.rpc_error": "O núcleo do app respondeu com um erro sem detalhes. Tente de novo; se continuar, abra uma issue com o código {{code}}.",
   "errors.unknown": "Algo deu errado e não sabemos o quê. Tente de novo; se continuar, abra uma issue com o código {{code}}.",
 } as const;
 

@@ -128,6 +128,8 @@ describe("core error codes", () => {
     "duplicate_provider", "local_unreachable", "local_no_models", "local_unconfirmed", "model_not_found",
     "context_length_exceeded", "content_blocked", "stream_interrupted", "interrupted", "cancelled_by_user", "not_found",
     "confirmation_unavailable", "thread_busy", "key_lost", "wrong_password", "weak_password", "unknown",
+    // Raised by the WebSocket transport itself.
+    "transport_failed", "transport_closed", "rpc_error",
   ];
 
   it("has plain text for each, in pt-BR and en", () => {

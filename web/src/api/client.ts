@@ -2,7 +2,7 @@ import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { commands, type ApiError, type CoreEvent, type Transport } from "./bindings";
 
 function transportError(code: string): ApiError {
-  return { code, message_key: `error.${code}`, params: {}, retryable: true };
+  return { code, message_key: `errors.${code}`, params: {}, retryable: true };
 }
 
 /** Desktop: one Tauri command per catalog entry, so capabilities apply by name. */
