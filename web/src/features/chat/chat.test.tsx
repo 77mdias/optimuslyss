@@ -1,8 +1,9 @@
-import { describe, expect, it } from "vitest";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { expectAccessible, ready, renderApp } from "../../test/render";
 
 const composer = () => screen.getByRole("textbox", { name: "Mensagem" });
+const userClick = (el: Element) => act(async () => void fireEvent.click(el));
 const lastReply = () => screen.getAllByRole("article").at(-1) as HTMLElement;
 
 async function send(user: ReturnType<typeof renderApp>["user"], text: string) {
@@ -43,7 +44,24 @@ describe("first opening", () => {
     await user.click(await screen.findByRole("link", { name: /Baixar o Ollama/ }));
     expect(mock.opened).toEqual(["https://ollama.com/download"]);
     expect(location.hash).toBe("#/chat");
+    screen.getByRole("link", { name: /Baixar o LM Studio/ }).focus();
+    await user.keyboard("{Enter}");
+    expect(mock.opened).toEqual(["https://ollama.com/download", "https://lmstudio.ai/"]);
   });
+});
+
+describe("first opening, configured", () => {
+  it("C: providers but no chats shows the empty list and a new chat", async () => {
+    renderApp({ seedThreads: false });
+    await ready();
+    const nav = await screen.findByRole("navigation", { name: "Conversas" });
+    expect(await within(nav).findByText("Suas conversas aparecem aqui.")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Comece uma conversa" })).toBeTruthy();
+  });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
 });
 
 describe("conversation", () => {
@@ -124,6 +142,83 @@ describe("conversation", () => {
     const headings = screen.getAllByRole("heading", { level: 3 }).map((h) => h.textContent);
     expect(headings.filter((h) => h?.startsWith("Resposta de Claude Haiku 4.5"))).toHaveLength(1);
     await waitFor(() => expect(screen.getAllByRole("heading", { level: 3 }).at(-1)?.textContent).toMatch(/^Resposta de llama3.2:3b \(Ollama\)/));
+  });
+
+  it("says it is still waiting after 30 s without a delta, once", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const { user } = renderApp({ slowMs: 120_000 });
+    await ready();
+    await send(user, "Oi #slow");
+    expect(await screen.findByText("Pensando…")).toBeTruthy();
+    expect(screen.queryByText("Ainda esperando a Anthropic.")).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(31_000));
+    // Shown in the reply and announced once in the status region.
+    expect((await screen.findAllByText("Ainda esperando a Anthropic.")).length).toBe(2);
+    await waitFor(() => expect(screen.getByTestId("chat-status").textContent).toBe("Ainda esperando a Anthropic."));
+  });
+
+  it("follows the reply at the end and stops following once the user scrolls up", async () => {
+    const observers: ResizeObserverCallback[] = [];
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(cb: ResizeObserverCallback) {
+          observers.push(cb);
+        }
+        observe() {}
+        disconnect() {}
+        unobserve() {}
+      },
+    );
+    renderApp();
+    await ready();
+    const nav = await screen.findByRole("navigation", { name: "Conversas" });
+    await userClick(within(nav).getByRole("link", { name: /Revisar contrato/ }));
+    await screen.findByText("Modelo trocado para llama3.2:3b");
+    const box = screen.getByTestId("chat-scroll");
+    Object.defineProperty(box, "scrollHeight", { configurable: true, value: 2000 });
+    Object.defineProperty(box, "clientHeight", { configurable: true, value: 400 });
+    const grow = () => act(() => observers.forEach((cb) => cb([], {} as ResizeObserver)));
+    box.scrollTop = 1580; // within 48 px of the end
+    fireEvent.scroll(box);
+    await grow();
+    expect(box.scrollTop).toBe(2000);
+    box.scrollTop = 200;
+    fireEvent.scroll(box);
+    await grow();
+    expect(box.scrollTop).toBe(200);
+    expect(await screen.findByRole("button", { name: "Ir ao fim" })).toBeTruthy();
+    vi.unstubAllGlobals();
+  });
+
+  it("switching chats mid-stream: the other chat is idle and the reply is complete on return", async () => {
+    const { user } = renderApp({ batchMs: [15, 25] });
+    await ready();
+    const nav = await screen.findByRole("navigation", { name: "Conversas" });
+    await user.click(within(nav).getByRole("link", { name: /Plano de testes/ }));
+    await screen.findByText(/Resposta de Claude Sonnet 4.5/);
+    await send(user, "Continue");
+    await waitFor(() => expect(within(nav).getByRole("link", { name: /Plano de testes.*gerando resposta/ })).toBeTruthy());
+    await user.click(within(nav).getByRole("link", { name: /Script de backup/ }));
+    expect(await screen.findByRole("button", { name: "Enviar mensagem" })).toBeTruthy();
+    await waitFor(() => expect(within(nav).queryByText("gerando resposta")).toBeNull(), { timeout: 6000 });
+    await user.click(within(nav).getByRole("link", { name: /Plano de testes/ }));
+    await waitFor(() => expect(screen.getAllByRole("article")).toHaveLength(4));
+    expect(lastReply().textContent).toContain("Mais detalhes em");
+    expect(within(lastReply()).getByText(/\d+ entrada · \d+ saída/)).toBeTruthy();
+  });
+
+  it("a second Enter while chat.send is in flight is dropped", async () => {
+    const { user, mock } = renderApp({ callMs: 80 });
+    await ready();
+    await waitFor(() => expect(composer().hasAttribute("disabled")).toBe(false));
+    await user.type(composer(), "Uma vez");
+    fireEvent.keyDown(composer(), { key: "Enter" });
+    fireEvent.change(composer(), { target: { value: "Duas vezes" } });
+    fireEvent.keyDown(composer(), { key: "Enter" });
+    await waitFor(() => expect(mock.calls.filter((c) => c.method === "chat.send")).toHaveLength(1));
+    await new Promise((r) => setTimeout(r, 200));
+    expect(mock.calls.filter((c) => c.method === "chat.send")).toHaveLength(1);
   });
 
   it("reasoning level picker lists the catalog levels", async () => {

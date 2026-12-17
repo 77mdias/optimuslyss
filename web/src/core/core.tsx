@@ -14,6 +14,7 @@ import type {
   VaultStatus,
 } from "../api/bindings";
 import { EventBus } from "./events";
+import { pendingTurns } from "./pending";
 import { StreamStore } from "./stream";
 
 export type Api = ReturnType<typeof commands>;
@@ -175,9 +176,13 @@ export function CoreProvider({ api, children }: { api: Api; children: ReactNode 
 
   const loadMoreThreads = useCallback(async () => {
     if (!threadsCursor) return;
-    const page = await api.threadList({ cursor: threadsCursor, limit: 50 });
-    setThreads((t) => [...(t ?? []), ...page.threads.filter((x) => !t?.some((y) => y.id === x.id))]);
-    setThreadsCursor(page.next_cursor);
+    try {
+      const page = await api.threadList({ cursor: threadsCursor, limit: 50 });
+      setThreads((t) => [...(t ?? []), ...page.threads.filter((x) => !t?.some((y) => y.id === x.id))]);
+      setThreadsCursor(page.next_cursor);
+    } catch (e) {
+      setThreadsError(asApiError(e));
+    }
   }, [api, threadsCursor]);
 
   const loadData = useCallback(async () => {
@@ -269,11 +274,17 @@ export function CoreProvider({ api, children }: { api: Api; children: ReactNode 
           if (d.status === "connected" && !modelsRef.current[d.provider_id]) void loadModels(d.provider_id);
         } else if (d.kind === "task_updated" && d.status !== "running" && d.status !== "queued") {
           void reloadThreads();
+          bus.forget(`task.stream:${d.task_id}`);
+          // A reply on screen cleans up after reloading its history; nobody else will.
+          if (!streams.watched(d.task_id)) {
+            streams.forget(d.task_id);
+            pendingTurns.delete(d.task_id);
+          }
         } else if (d.kind === "vault_status") {
           setVault({ state: d.state, source: d.source });
         }
       }),
-    [bus, loadModels, reloadThreads, setVault],
+    [bus, streams, loadModels, reloadThreads, setVault],
   );
 
   const started = useRef(false);

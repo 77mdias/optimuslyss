@@ -54,11 +54,19 @@ export class StreamStore {
     this.#pending.delete(taskId);
   }
 
+  /** Is some message on screen reading this task? Then it cleans up after reloading history. */
+  watched(taskId: string) {
+    return (this.#listeners.get(taskId)?.size ?? 0) > 0;
+  }
+
   subscribe(taskId: string, cb: () => void) {
     const set = this.#listeners.get(taskId) ?? new Set();
     set.add(cb);
     this.#listeners.set(taskId, set);
-    return () => void set.delete(cb);
+    return () => {
+      set.delete(cb);
+      if (!set.size) this.#listeners.delete(taskId);
+    };
   }
 
   #set(taskId: string, live: Live) {
@@ -85,7 +93,9 @@ export class StreamStore {
       this.#set(id, live);
     }
     this.#pending.clear();
-    // Rendering is synchronous for external stores; a task queued from the frame runs after paint.
+    // Dev only: rendering is synchronous for external stores, and a task queued from the
+    // frame runs after paint, so it gives the delta-to-paint delay without a production cost.
+    if (!import.meta.env.DEV) return;
     setTimeout(() => {
       const painted = performance.timeOrigin + performance.now();
       for (const a of at) this.samples.push(painted - Date.parse(a));

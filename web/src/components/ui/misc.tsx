@@ -1,4 +1,4 @@
-import type { ComponentProps, ReactNode } from "react";
+import { useCallback, useRef, type ComponentProps, type ReactNode } from "react";
 import * as Tip from "@radix-ui/react-tooltip";
 import { CircleCheck, CircleSlash, Info, LoaderCircle, TriangleAlert, X } from "lucide-react";
 import { cn } from "../../lib/utils";
@@ -119,3 +119,18 @@ export function Hint({ text, children }: { text: string; children: ReactNode }) 
 export const popoverClass = "anim-pop z-50 rounded-lg bg-surface p-1 shadow-overlay";
 export const menuItemClass =
   "flex cursor-default select-none items-center gap-2 rounded-sm px-2 py-1.5 text-base outline-none data-[disabled]:opacity-50 data-[highlighted]:bg-sunken";
+
+/**
+ * One polite live region that stays mounted (a remounted node is often not read). The text is
+ * cleared and written again, so the same message twice is announced twice.
+ */
+export function useAnnouncer() {
+  const ref = useRef<HTMLDivElement>(null);
+  const announce = useCallback((text: string) => {
+    if (ref.current) ref.current.textContent = "";
+    setTimeout(() => {
+      if (ref.current) ref.current.textContent = text;
+    }, 50);
+  }, []);
+  return [ref, announce] as const;
+}

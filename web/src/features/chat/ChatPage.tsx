@@ -9,12 +9,13 @@ import { vendorName } from "../../lib/vendor";
 import { ContentHeader, ListLayout, ListToggle } from "../../app/layout";
 import { useShell, useTitle } from "../../app/shell-context";
 import { Button } from "../../components/ui/button";
-import { Banner, Skeleton } from "../../components/ui/misc";
+import { Banner, Skeleton, useAnnouncer } from "../../components/ui/misc";
 import { Composer } from "./Composer";
 import { AgentMessage, levelText, useModelName, UserMessage, type ErrorAction } from "./MessageView";
 import { ModelPicker, ReasoningPicker } from "./ModelPicker";
 import { Onboarding } from "./Onboarding";
-import { getLastModel, pendingTurns, setLastModel, withPending } from "./session";
+import { pendingTurns, withPending } from "../../core/pending";
+import { getLastModel, setLastModel } from "./session";
 import { ThreadList } from "./ThreadList";
 
 const same = (a?: ModelRef | null, b?: ModelRef | null) => !!a && !!b && a.provider_id === b.provider_id && a.model_id === b.model_id;
@@ -51,7 +52,6 @@ function Conversation({ id }: { id?: string }) {
   const [pickerOpen, setPickerOpen] = useState(false);
   const [resendOnPick, setResendOnPick] = useState<string>();
   const [hint, setHint] = useState<string>();
-  const [status, setStatus] = useState({ text: "", n: 0 });
   const [tick, bump] = useReducer((x: number) => x + 1, 0);
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -82,12 +82,21 @@ function Conversation({ id }: { id?: string }) {
 
   useTitle(thread?.title ?? t("chat.newTitle"));
 
-  const announce = useCallback((text: string) => setStatus((s) => ({ text, n: s.n + 1 })), []);
+  const [statusRef, announce] = useAnnouncer();
+  const sending = useRef(false);
 
   const load = useCallback(async () => {
     if (!id) return;
     try {
       const page = await core.api.chatHistory({ thread_id: id, cursor: null, limit: 50 });
+      // Turns that history already has as finished need no pending copy or stream buffer.
+      for (const m of page.messages) {
+        const task = m.turn && !running(m) ? m.turn.task_id : undefined;
+        if (!task) continue;
+        pendingTurns.delete(task);
+        core.streams.forget(task);
+        core.bus.forget(`task.stream:${task}`);
+      }
       setHistory(page.messages);
       setCursor(page.next_cursor);
       setLoadError(undefined);
@@ -95,7 +104,7 @@ function Conversation({ id }: { id?: string }) {
     } catch (e) {
       setLoadError(asApiError(e));
     }
-  }, [core.api, id]);
+  }, [core.api, core.streams, core.bus, id]);
 
   useEffect(() => {
     // State is set in the promise callbacks, after the effect body.
@@ -108,12 +117,13 @@ function Conversation({ id }: { id?: string }) {
     if (d.kind !== "task_updated" || d.thread_id !== id || d.status === "running" || d.status === "queued") return;
     void load().then((messages) => {
       if (!messages) return;
-      pendingTurns.delete(d.task_id);
-      core.streams.forget(d.task_id);
       if (d.status === "done") announce(t("a11y.chat.done"));
       else if (d.status === "cancelled") announce(t("a11y.chat.stopped"));
     });
   });
+
+  // A lost task.updated may have been this chat's end: reload, or it stays busy forever.
+  useEffect(() => core.bus.onGap((topic) => topic === "task.updated" && void load()), [core.bus, load]);
 
   async function loadOlder() {
     if (!id || !cursor) return;
@@ -123,7 +133,9 @@ function Conversation({ id }: { id?: string }) {
   }
 
   async function send(text: string, ref: ModelRef | null = model): Promise<boolean> {
-    if (!ref || !text.trim()) return false;
+    // One send at a time: a second Enter while chat.send is in flight is dropped.
+    if (!ref || !text.trim() || sending.current) return false;
+    sending.current = true;
     const m = findModel(core, ref)?.model;
     const reasoning = m?.reasoning_levels.length ? (same(ref, model) ? level : m.default_reasoning) : null;
     setSendError(undefined);
@@ -156,6 +168,8 @@ function Conversation({ id }: { id?: string }) {
     } catch (e) {
       setSendError(asApiError(e));
       return false;
+    } finally {
+      sending.current = false;
     }
   }
 
@@ -287,12 +301,11 @@ function Conversation({ id }: { id?: string }) {
         <ListToggle label={t("nav.showList")} />
         <h1 className="truncate font-semibold">{thread?.title ?? t("chat.newTitle")}</h1>
       </ContentHeader>
-      <div role="status" data-testid="chat-status" className="sr-only" key={status.n}>
-        {status.text}
-      </div>
+      <div ref={statusRef} role="status" data-testid="chat-status" className="sr-only" />
       <main id="main" tabIndex={-1} data-region className="relative flex min-h-0 flex-1 flex-col">
         <div
           ref={scrollRef}
+          data-testid="chat-scroll"
           className="flex-1 overflow-y-auto"
           onScroll={(e) => {
             const el = e.currentTarget;

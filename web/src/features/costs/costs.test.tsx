@@ -65,7 +65,7 @@ describe("settings", () => {
     await ready();
     await user.click(await screen.findByRole("radio", { name: "Escuro" }));
     expect(document.documentElement.classList.contains("dark")).toBe(true);
-    expect(screen.getByText("Salvo")).toBeTruthy();
+    expect(await screen.findByText("Salvo")).toBeTruthy();
     await user.selectOptions(screen.getByLabelText("Idioma"), "en");
     expect(document.documentElement.lang).toBe("en");
     expect(await screen.findByRole("heading", { level: 1, name: "Settings" })).toBeTruthy();

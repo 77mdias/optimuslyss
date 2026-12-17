@@ -1,4 +1,3 @@
-import { useState } from "react";
 import { useCore } from "../../core/core";
 import { useT } from "../../i18n";
 import { fmtDate } from "../../lib/format";
@@ -7,6 +6,7 @@ import { ContentHeader } from "../../app/layout";
 import { useShell, useTitle } from "../../app/shell-context";
 import { Button } from "../../components/ui/button";
 import { inputClass } from "../../components/ui/field";
+import { useAnnouncer } from "../../components/ui/misc";
 
 const THEMES: Theme[] = ["system", "light", "dark"];
 
@@ -19,12 +19,12 @@ export function SettingsPage() {
   const prefs = usePrefs();
   const core = useCore();
   const shell = useShell();
-  const [saved, setSaved] = useState(0);
+  const [statusRef, announce] = useAnnouncer();
   useTitle(t("settings.title"));
 
   const save = (patch: Parameters<typeof setPrefs>[0]) => {
     setPrefs(patch);
-    setSaved((n) => n + 1);
+    announce(t("settings.saved"));
   };
 
   return (
@@ -81,9 +81,7 @@ export function SettingsPage() {
             <Button onClick={shell.openShortcuts}>{t("shortcuts.title")}</Button>
           </section>
 
-          <div role="status" className="sr-only" key={saved}>
-            {saved ? t("settings.saved") : ""}
-          </div>
+          <div ref={statusRef} role="status" className="sr-only" />
         </form>
       </main>
     </div>

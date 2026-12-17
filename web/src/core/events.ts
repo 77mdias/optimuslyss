@@ -24,10 +24,17 @@ export class EventBus {
     return () => void this.#gapHandlers.delete(h);
   }
 
+  /** Drops the `seq` bookkeeping of a topic that will not send again (a finished task). */
+  forget(topic: string) {
+    this.#last.delete(topic);
+  }
+
   readonly receive = (e: CoreEvent) => {
     const last = this.#last.get(e.topic);
     if (last !== undefined && e.seq <= last) return;
-    // A task stream starts at 1; other topics count from whenever this window subscribed.
+    // Contract assumption (b4 documents and tests it): every topic's seq starts at 1 and
+    // grows by one. A task stream is born after this window subscribed, so its first event
+    // must be 1; other topics may have counted before, so their first seq is the baseline.
     const gap = last !== undefined ? e.seq !== last + 1 : e.topic.startsWith("task.stream:") && e.seq !== 1;
     this.#last.set(e.topic, e.seq);
     if (gap) for (const g of this.#gapHandlers) g(e.topic);
