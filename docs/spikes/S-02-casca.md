@@ -67,3 +67,38 @@ Leitura contra as metas (binário do sistema, que é o que o deb/rpm instala):
 - **AppImage embute o WebKitGTK de quem gerou:** gerar sempre no runner mais antigo suportado (o workflow usa `ubuntu-22.04`); a versão do WebKitGTK embutida não recebe correções de segurança da distribuição. Avaliar no M8 se o AppImage vale o custo ou se fica só deb/rpm (+ Flatpak no futuro).
 - **Build do AppImage baixa binários do GitHub** (`linuxdeploy`, `AppRun`, plugin GStreamer) sem versão fixada por nós: risco para o build verificável (RNF-OSS-03). Fixar versões/hashes antes da primeira release.
 - **Assinatura e atualizador** (ADR-14, RNF-SEG-06) não fazem parte deste spike.
+
+## Medição do M1 (2026-12-17)
+Repetição da medição de memória ociosa no fim do M1, com o núcleo de verdade (PR #29: tokio, SQLite, catálogo, cofre, provedores) e as métricas do SRS §12.2 (PSS somado da árvore, somando `SwapPss`, e USS do núcleo).
+
+**Como:** binário de release do `main` em `5165748`, gerado como no `desktop-build.yml` (`pnpm build` do `web/`, depois `OLY_CATALOG_DEV=1 cargo build -p oly-desktop --release`; binário de 29.725.408 B, sem strip). `scripts/measure-rss.sh target/release/oly-desktop 600 60`: o script liga o `OLY_MEMORY_REPORT` e o núcleo informa a própria memória (o `PR_SET_DUMPABLE 0` esconde o `/proc` dele). Dados num diretório temporário (`XDG_DATA_HOME`, `XDG_CACHE_HOME` e `XDG_CONFIG_HOME` apontando para `/tmp/oly-mem-*`), então é a primeira abertura de uma instância nova, sem provedor configurado. App parado na tela inicial por 10 min, sem tocar na janela; o canvas ainda não existe. A entrada de chave mestra que o app criou no chaveiro foi apagada ao fim.
+
+**Máquina:** Fedora 45 Workstation, GNOME Wayland, 12 CPUs, 15,5 GiB de RAM, WebKitGTK 2.54.3 do sistema (`webkit2gtk4.1-2.54.3-2.fc45`).
+- Antes de medir: `uptime` com carga 0,95 / 3,95 / 3,12 (1/5/15 min; os 5 e 15 min ainda refletiam o build); `free -m` com 10,8 GiB disponíveis e 3,8 de 8 GiB de swap em uso; nenhum outro processo WebKitGTK aberto.
+- Durante: carga de 1 min entre 0,03 e 0,25, swap estável em 3,8 GiB, 10,5–10,8 GiB disponíveis.
+- A swap em uso é resíduo de antes (não mudou durante a medição) e não houve pressão de memória: o `SwapPss` de todos os processos do app ficou em 0 o tempo todo, então PSS e USS não estão subestimados como na medição do spike. Não é a máquina de referência (Ubuntu 24.04), e havia outras sessões abertas, mas paradas.
+
+Valores em MiB (o script lê KiB). Por processo: PSS / USS.
+
+| t (s) | Núcleo `oly-desktop` | `WebKitNetworkProcess` | `WebKitWebProcess` | Árvore PSS | Árvore SwapPss | Árvore USS |
+|---:|---:|---:|---:|---:|---:|---:|
+| 60 | 105,9 / 66,7 | 23,7 / 12,4 | 103,1 / 64,5 | 232,7 | 0,0 | 143,6 |
+| 120 | 104,6 / 63,0 | 23,1 / 12,0 | 104,2 / 64,7 | 231,9 | 0,0 | 139,8 |
+| 180 | 105,1 / 63,1 | 23,1 / 12,0 | 104,2 / 64,7 | 232,4 | 0,0 | 139,8 |
+| 240 | 105,1 / 63,1 | 23,1 / 12,0 | 104,2 / 64,8 | 232,4 | 0,0 | 139,9 |
+| 300 | 105,1 / 63,1 | 23,1 / 12,0 | 104,2 / 64,8 | 232,5 | 0,0 | 139,9 |
+| 360 | 104,8 / 63,1 | 22,8 / 12,0 | 103,9 / 64,7 | 231,5 | 0,0 | 139,8 |
+| 420 | 105,1 / 63,1 | 23,1 / 12,0 | 104,2 / 64,8 | 232,4 | 0,0 | 139,9 |
+| 480 | 105,0 / 63,1 | 23,1 / 12,0 | 104,2 / 64,8 | 232,3 | 0,0 | 139,9 |
+| 540 | 105,1 / 63,1 | 23,1 / 12,0 | 104,2 / 64,8 | 232,4 | 0,0 | 139,9 |
+| 600 | 103,4 / 60,4 | 22,8 / 12,0 | 103,9 / 64,7 | 230,2 | 0,0 | 137,1 |
+
+RSS somado da árvore, só como referência: 380–397 MiB.
+
+**Conclusão:**
+- **PSS da árvore + SwapPss ≤ 250 MB: passa, com folga pequena.** Máximo 232,7 MiB = 244,0 MB (meta = 238,4 MiB). Sobram cerca de 6 MB.
+- **USS do núcleo ≤ 80 MB: passa.** 60,4–66,7 MiB = 63–70 MB.
+- Estável: depois do primeiro minuto a árvore fica em 230–233 MiB, sem crescimento em 10 min.
+- Contra o spike, o USS do núcleo subiu de 47–54 para 60–67 MiB (o núcleo de verdade custa cerca de 13 MiB privados) e o PSS da árvore de 145–213 para ~232 MiB. Parte da alta do PSS vem da condição: agora nenhum outro app WebKitGTK divide as páginas das bibliotecas, então o app paga a parte inteira (o pior caso, e o certo para o critério).
+- **Risco para o M2:** a folga de ~6 MB na árvore não cabe uma tela nova pesada. Medir de novo com o mesmo script a cada tela grande e antes do canvas (meta própria de 450 MB).
+- Tempo de abertura a frio não foi medido: o projeto ainda não tem um marcador de primeira pintura para cronometrar, e medir pelo relógio de parede não seria comparável.
