@@ -54,7 +54,8 @@ type Origins = Arc<[String]>;
 struct AppState {
     origins: Origins,
     core: Arc<Core>,
-    /// Required as `/rpc?token=…` (debug builds only; no sessions until M7).
+    /// Offered by the client as the subprotocol `oly.token.<token>` next to
+    /// `oly.v1` (debug builds only; sessions arrive in M7). Never in the URL.
     token: Arc<str>,
 }
 
@@ -75,12 +76,17 @@ fn new_token() -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// Constant-time comparison of the `token` query parameter.
-fn token_ok(query: Option<&str>, token: &str) -> bool {
-    let given = query
-        .into_iter()
-        .flat_map(|q| q.split('&'))
-        .find_map(|kv| kv.strip_prefix("token="))
+/// The subprotocol the server answers with.
+const PROTOCOL: &str = "oly.v1";
+
+/// `Sec-WebSocket-Protocol: oly.v1, oly.token.<token>`, compared in constant time.
+fn token_ok(headers: &HeaderMap, token: &str) -> bool {
+    let given = headers
+        .get_all(axum::http::header::SEC_WEBSOCKET_PROTOCOL)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .find_map(|p| p.trim().strip_prefix("oly.token."))
         .unwrap_or("");
     given.len() == token.len()
         && given
@@ -88,6 +94,16 @@ fn token_ok(query: Option<&str>, token: &str) -> bool {
             .zip(token.bytes())
             .fold(0u8, |acc, (a, b)| acc | (a ^ b))
             == 0
+}
+
+/// `<data dir>/server-token` (0600), for the interface's dev server to read.
+fn write_token_file(dir: &std::path::Path, token: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(dir.join("server-token"))?.write_all(token.as_bytes())
 }
 
 /// No native dialogs here: ★ commands and external links wait for M7 (sessions).
@@ -113,13 +129,12 @@ impl oly_core::Host for ServerHost {
 // sessions (SRV-01) land in M7.
 async fn upgrade(
     State(state): State<AppState>,
-    uri: axum::http::Uri,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
     // The real core sits behind this socket: no token, no connection, even
     // without an `Origin` (a local non-browser client).
-    if !token_ok(uri.query(), &state.token) {
+    if !token_ok(&headers, &state.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     if let Some(origin) = headers.get(ORIGIN)
@@ -132,6 +147,7 @@ async fn upgrade(
     }
     let core = state.core;
     ws.max_message_size(1 << 20)
+        .protocols([PROTOCOL])
         .on_upgrade(move |socket| serve(socket, move |text, sink| handle(core.clone(), text, sink)))
 }
 
@@ -321,8 +337,9 @@ async fn run(redactor: oly_core::oly_secrets::Redactor) -> std::io::Result<()> {
     );
     // shortcut: the server opens the vault like the desktop (OS keyring, else a
     // password) until `File`/`Env` land with server mode in M7.
+    let dir = data_dir()?;
     let core = Core::start(oly_core::CoreConfig {
-        data_dir: data_dir()?,
+        data_dir: dir.clone(),
         master_key: oly_core::oly_secrets::MasterKeySource::OsKeyring,
         key_store: None,
         host: Arc::new(ServerHost),
@@ -333,9 +350,11 @@ async fn run(redactor: oly_core::oly_secrets::Redactor) -> std::io::Result<()> {
     .map_err(std::io::Error::other)?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let token = new_token();
+    write_token_file(&dir, &token)?;
     println!(
-        "oly-server {} on ws://{addr}/rpc?token={token}",
-        env!("CARGO_PKG_VERSION")
+        "oly-server {} on ws://{addr}/rpc (subprotocols \"{PROTOCOL}\", \"oly.token.<token>\")\ntoken: {token} (also in {})",
+        env!("CARGO_PKG_VERSION"),
+        dir.join("server-token").display()
     );
     axum::serve(listener, router(origins, core, token.into())).await
 }
@@ -357,17 +376,37 @@ mod tests {
     #[tokio::test]
     async fn no_token_no_socket() {
         let (addr, _t) = server().await;
-        for url in [
-            format!("ws://{addr}/rpc"),
-            format!("ws://{addr}/rpc?token=nope"),
-            format!("ws://{addr}/rpc?token={}", &TOKEN[..31]),
+        let url = format!("ws://{addr}/rpc");
+        for (url, protocols) in [
+            (url.clone(), None),
+            (url.clone(), Some("oly.v1, oly.token.nope".to_owned())),
+            (url.clone(), Some(format!("oly.v1, oly.token.{}", &TOKEN[..31]))),
+            // In the URL it does not count.
+            (format!("{url}?token={TOKEN}"), Some("oly.v1".to_owned())),
         ] {
-            let req = url.clone().into_client_request().unwrap();
+            let mut req = url.clone().into_client_request().unwrap();
+            if let Some(p) = &protocols {
+                req.headers_mut().insert("sec-websocket-protocol", p.parse().unwrap());
+            }
             match tokio_tungstenite::connect_async(req).await {
-                Err(WsError::Http(resp)) => assert_eq!(resp.status(), 401, "{url}"),
+                Err(WsError::Http(resp)) => assert_eq!(resp.status(), 401, "{url} {protocols:?}"),
                 other => panic!("{url}: expected 401, got {:?}", other.map(|_| ())),
             }
         }
+        let ok = connect(addr, None).await.unwrap();
+        drop(ok);
+        let dir = std::env::temp_dir().join(oly_core::new_id("oly-token"));
+        std::fs::create_dir(&dir).unwrap();
+        write_token_file(&dir, TOKEN).unwrap();
+        let path = dir.join("server-token");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), TOKEN);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(new_token().len(), 32);
         assert_ne!(new_token(), new_token());
     }
@@ -396,7 +435,7 @@ mod tests {
             "/rpc",
             get(move |ws: WebSocketUpgrade| {
                 let h = handle.clone();
-                async move { ws.on_upgrade(move |s| serve(s, h)) }
+                async move { ws.protocols([PROTOCOL]).on_upgrade(move |s| serve(s, h)) }
             }),
         );
         tokio::spawn(async move { axum::serve(listener, app).await });
@@ -456,9 +495,11 @@ mod tests {
         >,
         WsError,
     > {
-        let mut req = format!("ws://{addr}/rpc?token={TOKEN}")
-            .into_client_request()
-            .unwrap();
+        let mut req = format!("ws://{addr}/rpc").into_client_request().unwrap();
+        req.headers_mut().insert(
+            "sec-websocket-protocol",
+            format!("{PROTOCOL}, oly.token.{TOKEN}").parse().unwrap(),
+        );
         if let Some(o) = origin {
             req.headers_mut().insert("origin", o.parse().unwrap());
         }
