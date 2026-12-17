@@ -56,6 +56,20 @@ function ws(reply: ConstructorParameters<typeof FakeSocket>[0], timeoutMs?: numb
 }
 
 describe("api client", () => {
+  it("sends the dev token as a subprotocol, never in the URL, and nothing without one", () => {
+    const opened: [string, string[] | undefined][] = [];
+    const socket = (url: string, protocols?: string[]) => {
+      opened.push([url, protocols]);
+      return new FakeSocket(() => null) as unknown as WebSocket;
+    };
+    new WsTransport("ws://test/rpc", { socket, token: "t0k3n" });
+    new WsTransport("ws://test/rpc", { socket });
+    expect(opened).toEqual([
+      ["ws://test/rpc", ["oly.v1", "oly.token.t0k3n"]],
+      ["ws://test/rpc", undefined],
+    ]);
+  });
+
   it("calls the same command over Tauri and WebSocket with the same type", async () => {
     const { socket, transport } = ws(() => ({ result: hello }));
     const viaWs = await commands(transport).appHello(params);

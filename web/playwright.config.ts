@@ -7,7 +7,8 @@ import { defineConfig } from "@playwright/test";
  * E2E against the real core (`pnpm e2e`, not in CI yet). Needs a debug `oly-server` binary:
  *   cargo build -p oly-server && OLY_SERVER_BIN=target/debug/oly-server pnpm e2e
  * The server runs with the offline fake provider (`OLY_FAKE_PROVIDER=1`) on a fresh data
- * directory; the UI is the Vite dev server, which proxies /rpc to it.
+ * directory; the UI is the Vite dev server, which proxies /rpc to it and sends the server's
+ * token as a WebSocket subprotocol.
  */
 const server = process.env.OLY_SERVER_BIN ?? "../target/debug/oly-server";
 const dataDir = mkdtempSync(join(tmpdir(), "oly-e2e-"));
@@ -34,6 +35,14 @@ export default defineConfig({
       stdout: "pipe",
       timeout: 60_000,
     },
-    { command: "pnpm dev --port 5173", url: "http://localhost:5173", reuseExistingServer: false, timeout: 60_000 },
+    {
+      // The debug server writes its token to <data dir>/server-token; Vite gets it through the
+      // environment (VITE_OLY_SERVER_TOKEN), never the URL. No file within 5 s: start without one.
+      command: `sh -c 'for i in $(seq 25); do [ -s "$OLY_DATA_DIR/server-token" ] && break; sleep 0.2; done; [ -s "$OLY_DATA_DIR/server-token" ] && VITE_OLY_SERVER_TOKEN="$(cat "$OLY_DATA_DIR/server-token")" && export VITE_OLY_SERVER_TOKEN; exec pnpm dev --port 5173'`,
+      env: { OLY_DATA_DIR: dataDir },
+      url: "http://localhost:5173",
+      reuseExistingServer: false,
+      timeout: 60_000,
+    },
   ],
 });

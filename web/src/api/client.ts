@@ -28,7 +28,12 @@ type RpcReply = { id: number; method?: string; params?: unknown; result?: unknow
 
 export type WsOptions = {
   /** Opens the socket; tests pass a fake. */
-  socket?: (url: string) => WebSocket;
+  socket?: (url: string, protocols?: string[]) => WebSocket;
+  /**
+   * Dev server token, sent as the `oly.token.<token>` subprotocol next to `oly.v1`: never in
+   * the URL (logs, history) nor in storage.
+   */
+  token?: string;
   /** Per-call timeout after the socket is open. Default 30 s. */
   timeoutMs?: number;
 };
@@ -43,9 +48,10 @@ export class WsTransport implements Transport {
   #closed = false;
   #nextId = 1;
 
-  constructor(url: string, { socket = (u) => new WebSocket(u), timeoutMs = 30_000 }: WsOptions = {}) {
+  constructor(url: string, { socket = (u, p) => new WebSocket(u, p), timeoutMs = 30_000, token }: WsOptions = {}) {
     this.#timeoutMs = timeoutMs;
-    this.#ws = socket(url);
+    // No subprotocol without a token: a server that does not pick one would fail the handshake.
+    this.#ws = token ? socket(url, ["oly.v1", `oly.token.${token}`]) : socket(url);
     this.#open = new Promise((resolve, reject) => {
       this.#ws.addEventListener("open", () => resolve(), { once: true });
       this.#ws.addEventListener("error", () => reject(transportError("transport_failed")), { once: true });
@@ -113,5 +119,7 @@ export class WsTransport implements Transport {
 export function createApi() {
   if (isTauri()) return commands(new TauriTransport());
   const scheme = location.protocol === "https:" ? "wss" : "ws";
-  return commands(new WsTransport(`${scheme}://${location.host}/rpc`));
+  // Dev only (the debug oly-server asks for it); a production build never inlines it.
+  const token = import.meta.env.DEV ? import.meta.env.VITE_OLY_SERVER_TOKEN : undefined;
+  return commands(new WsTransport(`${scheme}://${location.host}/rpc`, { token: token || undefined }));
 }
