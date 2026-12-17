@@ -50,11 +50,15 @@ impl oly_core::Host for DesktopHost {
 /// The webview stays on the app's own origin (req. 16, S-15): links leave only
 /// through `app.open_external`. The Vite dev server is allowed in debug builds.
 fn allowed_navigation(url: &Url) -> bool {
-    match (url.scheme(), url.host_str(), url.port()) {
-        ("tauri", Some("localhost"), None) | ("http", Some("tauri.localhost"), None) => true,
-        ("http", Some("localhost"), Some(5173)) => cfg!(debug_assertions),
-        _ => false,
-    }
+    let dev = cfg!(debug_assertions);
+    matches!(
+        (url.scheme(), url.host_str(), url.port()),
+        ("tauri", Some("localhost"), None) | ("http", Some("tauri.localhost"), None)
+    ) || dev
+        && matches!(
+            (url.scheme(), url.host_str(), url.port()),
+            ("http", Some("localhost"), Some(5173))
+        )
 }
 
 /// A reloaded page subscribes again; until then nothing goes to the old one (plan §3).
