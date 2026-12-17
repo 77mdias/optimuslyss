@@ -16,8 +16,8 @@ use oly_providers::{
 };
 use oly_secrets::SecretValue;
 
-use crate::connector::{Connector, Endpoint, LocalFound, SocketOwner};
 use crate::Host;
+use crate::connector::{Connector, Endpoint, LocalFound, SocketOwner};
 
 /// One step of a scripted turn.
 #[derive(Debug, Clone)]
@@ -68,7 +68,11 @@ impl FakeConnector {
     }
 
     fn owner(&self) -> SocketOwner {
-        self.0.owner.lock().unwrap().unwrap_or(SocketOwner::SameUser)
+        self.0
+            .owner
+            .lock()
+            .unwrap()
+            .unwrap_or(SocketOwner::SameUser)
     }
 }
 
@@ -200,7 +204,9 @@ fn echo(req: &TurnRequest) -> Vec<Step> {
     let answer: Vec<char> = format!("Eco: {last}").chars().collect();
     let mut steps = Vec::new();
     for chunk in answer.chunks(4) {
-        steps.push(Step::Event(ProviderEvent::TextDelta(chunk.iter().collect())));
+        steps.push(Step::Event(ProviderEvent::TextDelta(
+            chunk.iter().collect(),
+        )));
         steps.push(Step::Sleep(Duration::from_millis(15)));
     }
     let input: usize = req.messages.iter().map(|m| m.text.len()).sum();

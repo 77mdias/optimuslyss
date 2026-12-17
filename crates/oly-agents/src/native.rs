@@ -187,7 +187,8 @@ mod tests {
         fn stream(
             &self,
             _req: TurnRequest,
-        ) -> futures_util::stream::BoxStream<'static, Result<ProviderEvent, ProviderError>> {
+        ) -> futures_util::stream::BoxStream<'static, Result<ProviderEvent, ProviderError>>
+        {
             let events = std::mem::take(&mut *self.0.lock().unwrap());
             stream::iter(events)
                 .then(|e| async move {
@@ -231,7 +232,12 @@ mod tests {
     // turn ends (oly-secrets), so the pieces here are longer than that.
     #[tokio::test(start_paused = true)]
     async fn batches_merge_by_kind_and_close_with_the_window() {
-        let (r, a, b, c) = ("r".repeat(200), "a".repeat(200), "b".repeat(200), "c".repeat(200));
+        let (r, a, b, c) = (
+            "r".repeat(200),
+            "a".repeat(200),
+            "b".repeat(200),
+            "c".repeat(200),
+        );
         let usage = TokenUsage {
             input: 3,
             output: 2,
@@ -257,7 +263,11 @@ mod tests {
         assert_eq!(out.usage, Some(usage));
         assert_eq!(batches.len(), 2);
         let kinds: Vec<_> = batches[0].deltas.iter().map(|d| d.kind).collect();
-        assert_eq!(kinds, [StreamKind::Reasoning, StreamKind::Text], "merged by kind");
+        assert_eq!(
+            kinds,
+            [StreamKind::Reasoning, StreamKind::Text],
+            "merged by kind"
+        );
         let sent: String = batches
             .iter()
             .flat_map(|b| b.deltas.iter().filter(|d| d.kind == StreamKind::Text))
@@ -323,14 +333,26 @@ mod tests {
             &Redactor::new(),
         )
         .await;
-        assert!(matches!(out.end, TurnEnd::Failed { after_first_byte: false, .. }));
+        assert!(matches!(
+            out.end,
+            TurnEnd::Failed {
+                after_first_byte: false,
+                ..
+            }
+        ));
         let (out, _) = run(
             vec![text("a"), Some(Err(err))],
             &CancellationToken::new(),
             &Redactor::new(),
         )
         .await;
-        assert!(matches!(out.end, TurnEnd::Failed { after_first_byte: true, .. }));
+        assert!(matches!(
+            out.end,
+            TurnEnd::Failed {
+                after_first_byte: true,
+                ..
+            }
+        ));
         assert_eq!(out.text, "a");
         let (out, _) = run(
             vec![Some(Ok(ProviderEvent::Finish(FinishReason::ContentFilter)))],

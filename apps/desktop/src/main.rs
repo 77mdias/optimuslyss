@@ -220,8 +220,12 @@ mod tests {
             topics: oly_core::FAMILIES.map(String::from).to_vec(),
         };
         tauri::async_runtime::block_on(app_subscribe(webview, state, params, channel)).unwrap();
-        let found = invoke(&m.window, "provider_detect_local", json!({"params": {"endpoint": null}}))
-            .unwrap();
+        let found = invoke(
+            &m.window,
+            "provider_detect_local",
+            json!({"params": {"endpoint": null}}),
+        )
+        .unwrap();
         let pid = found["providers"][0]["id"].clone();
         invoke(
             &m.window,
@@ -242,13 +246,27 @@ mod tests {
         }
         let events = got.lock().unwrap().clone();
         assert!(events.iter().all(|e| e.seq >= 1));
-        assert_eq!(transcript(&events), oly_core::fake::expected_echo_transcript("oi"));
+        assert_eq!(
+            transcript(&events),
+            oly_core::fake::expected_echo_transcript("oi")
+        );
         // A reload (page load started) stops the delivery to the old page.
         forget_subscription(m.window.as_ref());
         let before = got.lock().unwrap().len();
-        invoke(&m.window, "provider_detect_local", json!({"params": {"endpoint": null}})).unwrap();
-        m.t.connector.set_local_owner(oly_core::SocketOwner::OtherUser);
-        invoke(&m.window, "provider_detect_local", json!({"params": {"endpoint": null}})).unwrap();
+        invoke(
+            &m.window,
+            "provider_detect_local",
+            json!({"params": {"endpoint": null}}),
+        )
+        .unwrap();
+        m.t.connector
+            .set_local_owner(oly_core::SocketOwner::OtherUser);
+        invoke(
+            &m.window,
+            "provider_detect_local",
+            json!({"params": {"endpoint": null}}),
+        )
+        .unwrap();
         assert_eq!(got.lock().unwrap().len(), before, "tauri:main unsubscribed");
     }
 
@@ -292,7 +310,11 @@ mod tests {
         let conf: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
         let security = &conf["app"]["security"];
         assert_eq!(security["freezePrototype"], true);
-        assert!(security.get("dangerousDisableAssetCspModification").is_none());
+        assert!(
+            security
+                .get("dangerousDisableAssetCspModification")
+                .is_none()
+        );
         let csp = security["csp"].as_str().unwrap();
         let directives: Vec<&str> = csp.split(';').map(str::trim).collect();
         for want in [
@@ -313,7 +335,11 @@ mod tests {
             .split(|c: char| c == ';' || c.is_whitespace())
             .filter(|t| t.starts_with("http:"))
             .collect();
-        assert!(http.iter().all(|t| matches!(*t, "http://ipc.localhost" | "http://asset.localhost")), "{http:?}");
+        assert!(
+            http.iter()
+                .all(|t| matches!(*t, "http://ipc.localhost" | "http://asset.localhost")),
+            "{http:?}"
+        );
     }
 
     #[test]

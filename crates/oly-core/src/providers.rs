@@ -27,7 +27,11 @@ pub struct ProviderView {
 fn api_vendor(v: Vendor) -> bool {
     matches!(
         v,
-        Vendor::Anthropic | Vendor::Openai | Vendor::Gemini | Vendor::Openrouter | Vendor::OpenaiCompat
+        Vendor::Anthropic
+            | Vendor::Openai
+            | Vendor::Gemini
+            | Vendor::Openrouter
+            | Vendor::OpenaiCompat
     )
 }
 
@@ -123,7 +127,10 @@ impl Core {
             .map_err(store_err)?;
         if dup.is_some() && dup != own_secret {
             let list = self.store.read(providers::list).await.map_err(store_err)?;
-            let label = list.into_iter().find(|p| p.secret_id == dup).map(|p| p.label);
+            let label = list
+                .into_iter()
+                .find(|p| p.secret_id == dup)
+                .map(|p| p.label);
             let err = ApiError::new("duplicate_provider");
             return Err(match label {
                 Some(l) => err.with_param("label", l),
@@ -139,7 +146,11 @@ impl Core {
         };
         let client = self
             .connector
-            .connect(vendor, &endpoint.base_url, Some(SecretValue::new(key.expose().to_owned())))
+            .connect(
+                vendor,
+                &endpoint.base_url,
+                Some(SecretValue::new(key.expose().to_owned())),
+            )
             .map_err(|e| provider_error(&e, &cx))?;
         list_models(&*client, &cx, &self.redactor).await?;
 
@@ -221,11 +232,7 @@ impl Core {
             return Err(invalid("vendor"));
         }
         let found = self.connector.detect_local(endpoint).await?;
-        let known = self
-            .store
-            .read(providers::list)
-            .await
-            .map_err(store_err)?;
+        let known = self.store.read(providers::list).await.map_err(store_err)?;
         let mut ids = Vec::new();
         for f in found {
             let auto = f.owner == SocketOwner::SameUser;
@@ -292,14 +299,17 @@ impl Core {
                             .await
                             .map_err(store_err)?;
                     }
-                    self.set_status(&p.id, ProviderStatus::Connected, None).await?;
+                    self.set_status(&p.id, ProviderStatus::Connected, None)
+                        .await?;
                 }
                 Err(e) => {
-                    self.set_status(&p.id, ProviderStatus::Error, Some(e.code)).await?;
+                    self.set_status(&p.id, ProviderStatus::Error, Some(e.code))
+                        .await?;
                 }
             },
             Err(e) if e.code == "key_lost" => {
-                self.set_status(&p.id, ProviderStatus::KeyLost, None).await?;
+                self.set_status(&p.id, ProviderStatus::KeyLost, None)
+                    .await?;
             }
             Err(e) => return Err(e),
         }

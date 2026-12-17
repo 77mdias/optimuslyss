@@ -132,7 +132,12 @@ pub struct TaskRef {
 pub async fn chat_send(ctx: &CallContext, params: ChatSendParams) -> Result<ChatSent, ApiError> {
     let sent = ctx
         .core
-        .chat_send(params.thread_id, params.text, params.model, params.reasoning)
+        .chat_send(
+            params.thread_id,
+            params.text,
+            params.model,
+            params.reasoning,
+        )
         .await?;
     Ok(ChatSent {
         task_id: sent.task_id,
@@ -207,7 +212,9 @@ pub async fn thread_rename(
     ctx: &CallContext,
     params: ThreadRenameParams,
 ) -> Result<Empty, ApiError> {
-    ctx.core.thread_rename(params.thread_id, params.title).await?;
+    ctx.core
+        .thread_rename(params.thread_id, params.title)
+        .await?;
     Ok(Empty {})
 }
 

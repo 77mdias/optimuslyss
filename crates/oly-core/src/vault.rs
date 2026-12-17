@@ -147,9 +147,10 @@ impl Vault {
         }
         let version = self.key_version().await? + 1;
         let id = self.instance_id.clone();
-        let opened = tokio::task::spawn_blocking(move || open_master_key(&*ks, &id, version, false))
-            .await
-            .map_err(|_| ApiError::new("internal"))?;
+        let opened =
+            tokio::task::spawn_blocking(move || open_master_key(&*ks, &id, version, false))
+                .await
+                .map_err(|_| ApiError::new("internal"))?;
         match opened {
             Ok(master) => {
                 meta_set(&self.store, META_KEY_VERSION, &version.to_string()).await?;

@@ -4,9 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use oly_agents::native::{self, TurnEnd, TurnOutcome};
 use oly_catalog::cost_musd;
-use oly_domain::events::{
-    EventData, StreamBatch, StreamKind, TaskStatus, TaskUpdate, UsageRecord,
-};
+use oly_domain::events::{EventData, StreamBatch, StreamKind, TaskStatus, TaskUpdate, UsageRecord};
 use oly_domain::{ApiError, ModelRef, ProviderKind, ProviderStatus, ReasoningEffort};
 use oly_providers::{ChatMessage, Role, TurnRequest};
 use oly_store::repo::{Page, agents, messages, tasks, threads, usage};
@@ -210,7 +208,13 @@ impl Core {
 
     /// Refused while a turn runs (`thread_busy`); usage records stay.
     pub async fn thread_delete(&self, id: String) -> Result<(), ApiError> {
-        if self.turns.lock().unwrap().values().any(|r| r.thread_id == id) {
+        if self
+            .turns
+            .lock()
+            .unwrap()
+            .values()
+            .any(|r| r.thread_id == id)
+        {
             return Err(ApiError::new("thread_busy"));
         }
         let found = self
@@ -253,7 +257,10 @@ impl Core {
         let topic = format!("task.stream:{}", sent.task_id);
         let p = self.provider(&model.provider_id).await;
         let outcome = match &p {
-            Ok(p) => self.stream_turn(p, &sent, &model, reasoning, &token, &topic).await,
+            Ok(p) => {
+                self.stream_turn(p, &sent, &model, reasoning, &token, &topic)
+                    .await
+            }
             Err(e) => Err(e.clone()),
         };
         let (out, status, error) = match outcome {
@@ -316,7 +323,8 @@ impl Core {
                 .local_owner(p.base_url.as_deref().unwrap_or_default())
                 .await;
             if owner != SocketOwner::SameUser {
-                self.set_status(&p.id, ProviderStatus::Detected, None).await?;
+                self.set_status(&p.id, ProviderStatus::Detected, None)
+                    .await?;
                 return Err(ApiError::new("local_unconfirmed"));
             }
         }
@@ -398,7 +406,10 @@ impl Core {
             .map_err(store_err)
     }
 
-    fn error_context(&self, p: &oly_store::repo::providers::Provider) -> crate::connector::ErrorContext {
+    fn error_context(
+        &self,
+        p: &oly_store::repo::providers::Provider,
+    ) -> crate::connector::ErrorContext {
         crate::connector::ErrorContext {
             vendor: p.vendor,
             host: self
@@ -424,10 +435,12 @@ impl Core {
         error: Option<ApiError>,
     ) {
         let usage = out.as_ref().and_then(|o| o.usage);
-        let duration_ms = out
+        let duration_ms = out.as_ref().map_or(0, |o| {
+            u32::try_from(o.duration.as_millis()).unwrap_or(u32::MAX)
+        });
+        let billing = p
             .as_ref()
-            .map_or(0, |o| u32::try_from(o.duration.as_millis()).unwrap_or(u32::MAX));
-        let billing = p.as_ref().map_or(oly_domain::Billing::Metered, |p| p.billing);
+            .map_or(oly_domain::Billing::Metered, |p| p.billing);
         let price = p
             .as_ref()
             .and_then(|p| self.catalog.price(p.vendor, &model.model_id));

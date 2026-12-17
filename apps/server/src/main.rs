@@ -89,14 +89,16 @@ async fn upgrade(
     ws: WebSocketUpgrade,
 ) -> Response {
     if let Some(origin) = headers.get(ORIGIN)
-        && !state.origins.iter().any(|o| o.as_bytes() == origin.as_bytes())
+        && !state
+            .origins
+            .iter()
+            .any(|o| o.as_bytes() == origin.as_bytes())
     {
         return StatusCode::FORBIDDEN.into_response();
     }
     let core = state.core;
-    ws.max_message_size(1 << 20).on_upgrade(move |socket| {
-        serve(socket, move |text, sink| handle(core.clone(), text, sink))
-    })
+    ws.max_message_size(1 << 20)
+        .on_upgrade(move |socket| serve(socket, move |text, sink| handle(core.clone(), text, sink)))
 }
 
 /// Each request runs in its own task, so a slow command does not hold the
@@ -597,9 +599,15 @@ mod tests {
     #[tokio::test]
     async fn no_native_confirmation_on_the_server() {
         use oly_core::Host;
-        let err = ServerHost.confirm(String::new(), String::new()).await.unwrap_err();
+        let err = ServerHost
+            .confirm(String::new(), String::new())
+            .await
+            .unwrap_err();
         assert_eq!(err.code, "confirmation_unavailable");
-        assert_eq!(ServerHost.open_url("https://x.example").unwrap_err().code, "confirmation_unavailable");
+        assert_eq!(
+            ServerHost.open_url("https://x.example").unwrap_err().code,
+            "confirmation_unavailable"
+        );
     }
 
     /// The same turn as `oly-desktop`'s `turn_events_over_the_channel`: the two
@@ -609,13 +617,19 @@ mod tests {
         let (addr, _t) = server().await;
         let mut ws = connect(addr, None).await.unwrap();
         let mut id = 0;
-        let mut rpc = async |ws: &mut tokio_tungstenite::WebSocketStream<_>, method: &str, params: Value| {
-            id += 1;
-            let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-            ws.send(WsMessage::text(req.to_string())).await.unwrap();
-            id
-        };
-        rpc(&mut ws, "app.subscribe", json!({"topics": oly_core::FAMILIES})).await;
+        let mut rpc =
+            async |ws: &mut tokio_tungstenite::WebSocketStream<_>, method: &str, params: Value| {
+                id += 1;
+                let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+                ws.send(WsMessage::text(req.to_string())).await.unwrap();
+                id
+            };
+        rpc(
+            &mut ws,
+            "app.subscribe",
+            json!({"topics": oly_core::FAMILIES}),
+        )
+        .await;
         let detect = rpc(&mut ws, "provider.detect_local", json!({"endpoint": null})).await;
         let (mut events, mut provider, mut done) = (Vec::new(), None, false);
         while !done {
@@ -639,7 +653,10 @@ mod tests {
             }
         }
         assert!(provider.is_some());
-        assert_eq!(transcript(&events), oly_core::fake::expected_echo_transcript("oi"));
+        assert_eq!(
+            transcript(&events),
+            oly_core::fake::expected_echo_transcript("oi")
+        );
     }
 
     #[tokio::test]

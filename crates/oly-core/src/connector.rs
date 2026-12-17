@@ -173,7 +173,8 @@ pub fn provider_error(e: &ProviderError, cx: &ErrorContext) -> ApiError {
     if let Some(status) = e.status {
         err = err.with_param("status", status);
     }
-    err.with_param("vendor", vendor).with_param("host", &cx.host)
+    err.with_param("vendor", vendor)
+        .with_param("host", &cx.host)
 }
 
 /// The serde name, e.g. `openai_compat`.
@@ -211,15 +212,42 @@ mod tests {
     fn plan_table() {
         use ProviderErrorKind as K;
         let code = |k, s, c| provider_error(&err(k, s), &c).code;
-        assert_eq!(code(K::Auth, Some(401), cx(false, true, false)), "invalid_api_key");
-        assert_eq!(code(K::Network, None, cx(true, false, false)), "local_unreachable");
-        assert_eq!(code(K::Network, None, cx(false, false, false)), "network_unreachable");
-        assert_eq!(code(K::Timeout, None, cx(false, false, true)), "stream_interrupted");
-        assert_eq!(code(K::NotFound, Some(404), cx(false, true, false)), "not_openai_compatible");
-        assert_eq!(code(K::NotFound, Some(404), cx(false, false, false)), "model_not_found");
-        assert_eq!(code(K::Protocol, Some(302), cx(false, true, false)), "provider_redirect");
-        assert_eq!(code(K::Protocol, None, cx(false, false, false)), "provider_protocol");
-        assert_eq!(code(K::Server, Some(500), cx(false, false, false)), "provider_unavailable");
+        assert_eq!(
+            code(K::Auth, Some(401), cx(false, true, false)),
+            "invalid_api_key"
+        );
+        assert_eq!(
+            code(K::Network, None, cx(true, false, false)),
+            "local_unreachable"
+        );
+        assert_eq!(
+            code(K::Network, None, cx(false, false, false)),
+            "network_unreachable"
+        );
+        assert_eq!(
+            code(K::Timeout, None, cx(false, false, true)),
+            "stream_interrupted"
+        );
+        assert_eq!(
+            code(K::NotFound, Some(404), cx(false, true, false)),
+            "not_openai_compatible"
+        );
+        assert_eq!(
+            code(K::NotFound, Some(404), cx(false, false, false)),
+            "model_not_found"
+        );
+        assert_eq!(
+            code(K::Protocol, Some(302), cx(false, true, false)),
+            "provider_redirect"
+        );
+        assert_eq!(
+            code(K::Protocol, None, cx(false, false, false)),
+            "provider_protocol"
+        );
+        assert_eq!(
+            code(K::Server, Some(500), cx(false, false, false)),
+            "provider_unavailable"
+        );
         let rl = provider_error(&err(K::RateLimited, Some(429)), &cx(false, false, false));
         assert!(rl.retryable);
         assert_eq!(rl.params["seconds"], "2");

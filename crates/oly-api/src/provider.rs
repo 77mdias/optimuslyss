@@ -152,7 +152,10 @@ pub async fn provider_detect_local(
 
 /// `provider.test`: runs the same free call again and updates the status.
 pub async fn provider_test(ctx: &CallContext, params: ProviderRef) -> Result<Provider, ApiError> {
-    ctx.core.provider_test(&params.provider_id).await.map(provider)
+    ctx.core
+        .provider_test(&params.provider_id)
+        .await
+        .map(provider)
 }
 
 /// `provider.remove` ★: native confirmation, then deletes the provider and its
