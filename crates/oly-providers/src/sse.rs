@@ -133,7 +133,8 @@ mod tests {
     #[test]
     fn utf8_split_inside_a_chunk_boundary() {
         let s = "data: olá\n\n".as_bytes();
-        let out = parse(&[&s[..8], &s[8..]]);
+        // Byte 9 is inside the two bytes of `á`: decoding per chunk would fail here.
+        let out = parse(&[&s[..9], &s[9..]]);
         assert_eq!(out[0].data, "olá");
     }
 

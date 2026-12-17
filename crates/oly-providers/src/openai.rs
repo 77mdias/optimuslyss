@@ -84,8 +84,12 @@ impl Decoder for ChatDecoder {
         Ok(false)
     }
 
-    fn eof(&mut self, _out: &mut Vec<ProviderEvent>) -> Result<(), ProviderError> {
-        Err(crate::provider::cut_short()) // every M1 server ends with `[DONE]`
+    fn eof(&mut self, out: &mut Vec<ProviderEvent>) -> Result<(), ProviderError> {
+        // The answer is complete once a finish reason came, even if the body ends
+        // before `[DONE]` (only the usage chunk may be missing).
+        let f = self.finish.take().ok_or_else(crate::provider::cut_short)?;
+        out.push(ProviderEvent::Finish(f));
+        Ok(())
     }
 }
 

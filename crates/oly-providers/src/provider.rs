@@ -1,7 +1,7 @@
 //! [`HttpProvider`]: the one [`ModelProvider`] for the three wire formats.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use futures_core::future::BoxFuture;
@@ -12,7 +12,7 @@ use reqwest::{Client, Response, StatusCode, Url};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 
-use crate::base_url::BaseUrl;
+use crate::base_url::{AddrClass, BaseUrl};
 use crate::http::{self, Limits, err};
 use crate::sse::{SseEvent, SseParser};
 use crate::{
@@ -38,6 +38,10 @@ pub struct ProviderConfig {
     pub api_key: Option<SecretString>,
     pub reasoning: Option<ReasoningWire>,
     pub limits: Limits,
+    /// Address class stored when the provider was added. `None` only on the first
+    /// connection (`provider.add_api_key`, local detection): the first lookup pins
+    /// it, and [`HttpProvider::address_class`] gives it to store after the test.
+    pub address_class: Option<AddrClass>,
 }
 
 /// Fixed endpoint of each API vendor, with the version path. `None` for the ones
@@ -73,6 +77,7 @@ struct Inner {
     key: Option<SecretString>,
     reasoning: Option<ReasoningWire>,
     limits: Limits,
+    pinned: Arc<OnceLock<AddrClass>>,
 }
 
 impl std::fmt::Debug for HttpProvider {
@@ -123,15 +128,33 @@ impl HttpProvider {
             value.set_sensitive(true);
             headers.insert(name, value);
         }
+        let literal = cfg.base_url.ip_class();
+        if literal.is_some() && cfg.address_class.is_some() && literal != cfg.address_class {
+            return Err(invalid("the stored address class does not match the URL"));
+        }
+        let pinned = Arc::new(OnceLock::new());
+        if let Some(c) = literal.or(cfg.address_class) {
+            let _ = pinned.set(c);
+        }
         Ok(Self(Arc::new(Inner {
             wire,
-            client: http::client(&cfg.base_url, cfg.limits.connect)?,
+            client: http::client(&cfg.base_url, cfg.limits.connect, pinned.clone())?,
+            pinned,
             base: cfg.base_url,
             headers,
             key: cfg.api_key,
             reasoning: cfg.reasoning,
             limits: cfg.limits,
         })))
+    }
+}
+
+impl HttpProvider {
+    /// The host's address class once known (IP literal, stored, or after the
+    /// first request). Store it with the provider and pass it back in
+    /// [`ProviderConfig::address_class`].
+    pub fn address_class(&self) -> Option<AddrClass> {
+        self.0.pinned.get().copied()
     }
 }
 
@@ -193,7 +216,7 @@ impl Inner {
                 .await
                 .map_err(|e| http::transport_error(e, key))?;
             if resp.status() != StatusCode::OK {
-                return Err(http::status_error(resp, key).await);
+                return Err(http::status_error(resp, self.limits.idle, key).await);
             }
             let body = http::read_capped(&mut resp, http::MAX_LIST_BODY, key).await?;
             let v: Value = serde_json::from_slice(&body)
@@ -218,7 +241,13 @@ impl Inner {
                 }
                 Wire::OpenAi(_) => (openai::models(&v), None),
             };
-            let empty = models.is_empty();
+            // Page size before the chat-model filter: a Gemini page of embeddings is not the end.
+            let list_key = if self.wire == Wire::Gemini {
+                "models"
+            } else {
+                "data"
+            };
+            let empty = v[list_key].as_array().is_none_or(Vec::is_empty);
             all.extend(models);
             if all.len() >= http::MAX_MODELS {
                 all.truncate(http::MAX_MODELS);
@@ -348,11 +377,7 @@ pub(crate) fn cut_short() -> ProviderError {
 /// Error object sent inside a 200 stream.
 pub(crate) fn stream_error(v: &Value) -> ProviderError {
     let (hint, msg) = http::error_fields(v);
-    err(
-        http::kind_for(None, &hint, &msg),
-        None,
-        http::truncate(&msg),
-    )
+    err(http::kind_for(None, &hint, &msg), None, msg)
 }
 
 enum State {
@@ -517,6 +542,7 @@ mod tests {
             api_key: Some(SecretString::from("sk-x")),
             reasoning: None,
             limits: Limits::default(),
+            address_class: None,
         };
         assert_eq!(
             HttpProvider::new(cfg).unwrap_err().kind,

@@ -66,7 +66,9 @@ impl BaseUrl {
         if let Some(ip) = ip {
             match classify(ip) {
                 None => return Err(BaseUrlError::ForbiddenAddress),
-                Some(AddrClass::Public) if http => return Err(BaseUrlError::PlainHttpToPublic),
+                Some(AddrClass::Public) if http => {
+                    return Err(BaseUrlError::PlainHttpToPublic);
+                }
                 _ => {}
             }
         }
@@ -107,6 +109,19 @@ impl BaseUrl {
         url
     }
 
+    /// Class of an IP-literal host; `None` for a host name (known after it resolves).
+    pub fn ip_class(&self) -> Option<AddrClass> {
+        match self.0.host()? {
+            url::Host::Ipv4(ip) => classify(IpAddr::V4(ip)),
+            url::Host::Ipv6(ip) => classify(IpAddr::V6(ip)),
+            url::Host::Domain(_) => None,
+        }
+    }
+
+    pub(crate) fn port(&self) -> Option<u16> {
+        self.0.port_or_known_default()
+    }
+
     /// Loopback IP literal, for the socket-owner check of local servers.
     pub(crate) fn loopback_ip(&self) -> Option<IpAddr> {
         match self.0.host()? {
@@ -123,14 +138,20 @@ impl std::fmt::Display for BaseUrl {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AddrClass {
+/// Where a provider's host points. Recorded when the provider is added and given
+/// back in `ProviderConfig::address_class`, so a name cannot later move to another
+/// class (DNS rebinding, S-11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AddrClass {
     Public,
-    /// Loopback or private (RFC 1918, `fc00::/7`).
-    Local,
+    /// RFC 1918, `fc00::/7`.
+    Private,
+    Loopback,
 }
 
-/// `None`: never connect (link-local, unspecified, multicast, broadcast).
+/// `None`: never connect (link-local, unspecified, multicast, broadcast,
+/// IPv4-compatible IPv6).
 pub(crate) fn classify(ip: IpAddr) -> Option<AddrClass> {
     match ip {
         IpAddr::V4(v4) => {
@@ -141,8 +162,10 @@ pub(crate) fn classify(ip: IpAddr) -> Option<AddrClass> {
                 || v4.octets()[0] == 0
             {
                 None
-            } else if v4.is_loopback() || v4.is_private() {
-                Some(AddrClass::Local)
+            } else if v4.is_loopback() {
+                Some(AddrClass::Loopback)
+            } else if v4.is_private() {
+                Some(AddrClass::Private)
             } else {
                 Some(AddrClass::Public)
             }
@@ -151,10 +174,23 @@ pub(crate) fn classify(ip: IpAddr) -> Option<AddrClass> {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return classify(IpAddr::V4(v4));
             }
-            if v6.is_unicast_link_local() || v6.is_unspecified() || v6.is_multicast() {
-                None
-            } else if v6.is_loopback() || v6.is_unique_local() {
-                Some(AddrClass::Local)
+            let seg = v6.segments();
+            // NAT64 (64:ff9b::/96) reaches the embedded IPv4 address.
+            if seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                let [a, b] = seg[6].to_be_bytes();
+                let [c, d] = seg[7].to_be_bytes();
+                return classify(IpAddr::from([a, b, c, d]));
+            }
+            if v6.is_loopback() {
+                Some(AddrClass::Loopback)
+            } else if v6.is_unicast_link_local()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || seg[..6] == [0; 6]
+            {
+                None // `::a.b.c.d` (IPv4-compatible) is deprecated: refuse rather than guess
+            } else if v6.is_unique_local() {
+                Some(AddrClass::Private)
             } else {
                 Some(AddrClass::Public)
             }
@@ -163,19 +199,17 @@ pub(crate) fn classify(ip: IpAddr) -> Option<AddrClass> {
 }
 
 /// Resolver of one provider: refuses forbidden addresses, public addresses for
-/// `http`, answers that mix classes, and any later answer whose class differs from
-/// the first one (DNS rebinding of a public name onto loopback or the LAN).
+/// `http`, answers that mix classes, and any answer whose class differs from the
+/// pinned one: the class recorded when the provider was added, or else the first
+/// answer (DNS rebinding of a name onto loopback or the LAN).
 pub(crate) struct GuardedResolver {
     plain_http: bool,
     pinned: Arc<OnceLock<AddrClass>>,
 }
 
 impl GuardedResolver {
-    pub(crate) fn new(plain_http: bool) -> Self {
-        Self {
-            plain_http,
-            pinned: Arc::default(),
-        }
+    pub(crate) fn new(plain_http: bool, pinned: Arc<OnceLock<AddrClass>>) -> Self {
+        Self { plain_http, pinned }
     }
 }
 
@@ -202,7 +236,7 @@ pub(crate) fn check_addrs(
     for a in addrs {
         let c = classify(a.ip()).ok_or("name resolves to a link-local or reserved address")?;
         if class.is_some_and(|k| k != c) {
-            return Err("name resolves to both public and private addresses");
+            return Err("name resolves to addresses of different classes");
         }
         class = Some(c);
     }
@@ -211,7 +245,7 @@ pub(crate) fn check_addrs(
         return Err("plain http needs a loopback or private address");
     }
     if *pinned.get_or_init(|| class) != class {
-        return Err("address class changed since the first lookup (DNS rebinding)");
+        return Err("address class changed since the provider was added (DNS rebinding)");
     }
     Ok(class)
 }
@@ -248,6 +282,22 @@ mod tests {
                 BaseUrlError::ForbiddenAddress,
             ),
             ("http://0.0.0.0:11434", BaseUrlError::ForbiddenAddress),
+            // Decimal, hex and octal IPv4 forms normalise before the check.
+            ("http://134744072", BaseUrlError::PlainHttpToPublic),
+            ("http://0x08080808", BaseUrlError::PlainHttpToPublic),
+            ("http://0251.0376.0251.0376", BaseUrlError::ForbiddenAddress),
+            ("http://2852039166", BaseUrlError::ForbiddenAddress),
+            // IPv4-compatible IPv6 is refused; NAT64 is judged by the embedded address.
+            ("http://[::127.0.0.1]", BaseUrlError::ForbiddenAddress),
+            (
+                "https://[::169.254.169.254]",
+                BaseUrlError::ForbiddenAddress,
+            ),
+            (
+                "https://[64:ff9b::169.254.169.254]",
+                BaseUrlError::ForbiddenAddress,
+            ),
+            ("http://[64:ff9b::8.8.8.8]", BaseUrlError::PlainHttpToPublic),
             ("ftp://example.com", BaseUrlError::Scheme),
             ("file:///etc/passwd", BaseUrlError::Scheme),
             (
@@ -306,5 +356,14 @@ mod tests {
         assert!(check_addrs(&[sa("10.0.0.1"), sa("1.1.1.1")], false, &OnceLock::new()).is_err());
         assert!(check_addrs(&[sa("169.254.169.254")], false, &OnceLock::new()).is_err());
         assert!(check_addrs(&[], false, &OnceLock::new()).is_err());
+        // `http://name` recorded as private (LAN) that later answers 127.0.0.1: refused,
+        // even in a new provider built from the stored class.
+        let recorded = OnceLock::from(AddrClass::Private);
+        assert!(check_addrs(&[sa("127.0.0.1")], true, &recorded).is_err());
+        assert_eq!(
+            check_addrs(&[sa("192.168.1.20")], true, &recorded),
+            Ok(AddrClass::Private)
+        );
+        assert!(check_addrs(&[sa("10.0.0.1"), sa("127.0.0.1")], true, &OnceLock::new()).is_err());
     }
 }

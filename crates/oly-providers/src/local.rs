@@ -76,7 +76,7 @@ pub async fn probe_local(
         Vendor::Lmstudio => base.join(&["models"]),
         _ => return Ok(None),
     };
-    let Ok(client) = http::client(&base, PROBE_TIMEOUT) else {
+    let Ok(client) = http::client(&base, PROBE_TIMEOUT, Default::default()) else {
         return Ok(None);
     };
     let looks_right = tokio::time::timeout(PROBE_TIMEOUT, async {
@@ -103,6 +103,15 @@ pub async fn probe_local(
         base_url: base,
         owner,
     }))
+}
+
+/// Owner of the server behind a local base URL, checked again before each turn:
+/// another user may have taken the port since detection (D6).
+pub fn socket_owner_of(base_url: &BaseUrl) -> SocketOwner {
+    match (base_url.loopback_ip(), base_url.port()) {
+        (Some(ip), Some(port)) => socket_owner(ip, port),
+        _ => SocketOwner::Unknown,
+    }
 }
 
 #[cfg(target_os = "linux")]

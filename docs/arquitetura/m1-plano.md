@@ -168,16 +168,16 @@ Contrato em `crates/oly-providers/src/lib.rs`: `ModelProvider { list_models(), s
 | primeiro byte | 120 s (modelos de raciocínio demoram para começar) |
 | ociosidade entre eventos | 60 s |
 | lista de modelos / teste | 15 s no total |
-| corpo de erro lido | até 64 KiB, campos extraídos e cortados em 300 caracteres |
-| retry | até 3 tentativas, só antes do primeiro byte, só `retryable()`; espera 0,5 s × 2ⁿ com *jitter*, teto 8 s; `Retry-After` respeitado até 30 s |
+| corpo de erro lido | até 64 KiB em no máximo 60 s (a ociosidade; corpo parado vira `Timeout`), campos extraídos, chave removida e só então cortados em 300 caracteres |
+| retry | até 3 tentativas, só quando o pedido com certeza não rodou, para nunca cobrar duas vezes: conexão que não abriu (recusada, DNS, tempo de conexão) ou status de erro com `retryable()` (429, 5xx, 529). Conexão derrubada ou tempo esgotado depois que o pedido saiu (esperando cabeçalho ou no corpo) não repete. Espera 0,5 s × 2ⁿ com *jitter*, teto 8 s; `Retry-After` respeitado até 30 s |
 | `max_tokens` | sempre enviado: o do catálogo para o modelo, senão 8.192 |
 
 **Uso normalizado** (`TokenUsage`, baldes disjuntos; custo = soma): `input` = entrada fora do cache; `cache_read`/`cache_write` = entrada lida/gravada no cache; `output` = toda saída cobrada, **com** raciocínio; `reasoning` = parte de `output` (informativa, não soma de novo).
 
 | Fornecedor | input | cache_read | cache_write | output | reasoning |
 |---|---|---|---|---|---|
-| Anthropic | `input_tokens` (já exclui cache) | `cache_read_input_tokens` | `cache_creation_input_tokens` | `output_tokens` (inclui raciocínio) | não informado: 0 |
-| OpenAI/compat | `prompt_tokens − cached_tokens` | `prompt_tokens_details.cached_tokens` | 0 | `completion_tokens` | `completion_tokens_details.reasoning_tokens` |
+| Anthropic | `input_tokens` (já exclui cache) | `cache_read_input_tokens` | `cache_creation_input_tokens` | `output_tokens` (inclui raciocínio) | `output_tokens_details.thinking_tokens` (0 se ausente) |
+| OpenAI/compat | `prompt_tokens − cached_tokens − cache_write_tokens` | `prompt_tokens_details.cached_tokens` | `prompt_tokens_details.cache_write_tokens` (0 se ausente) | `completion_tokens` | `completion_tokens_details.reasoning_tokens` |
 | Gemini | `promptTokenCount − cachedContentTokenCount` | `cachedContentTokenCount` | 0 | `candidatesTokenCount + thoughtsTokenCount` | `thoughtsTokenCount` |
 | Ollama/LM Studio | como OpenAI, quando informam | 0 | 0 | idem | idem |
 

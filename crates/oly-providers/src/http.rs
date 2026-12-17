@@ -6,8 +6,8 @@ use std::time::Duration;
 use reqwest::{Client, RequestBuilder, Response, StatusCode, redirect, tls};
 use serde_json::Value;
 
-use crate::base_url::{BaseUrl, GuardedResolver};
-use crate::{ProviderError, ProviderErrorKind};
+use crate::base_url::{AddrClass, BaseUrl, GuardedResolver};
+use crate::{ProviderError, ProviderErrorKind, UntrustedDetail};
 
 /// Times and retry pacing. `Default` is the M1 plan (§4); tests shrink them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,13 +52,18 @@ const DETAIL_CHARS: usize = 300;
 
 /// Every provider client: no redirects (S-10), TLS ≥ 1.2 with the OS roots (S-13),
 /// the anti-rebinding resolver (S-11) and no proxy for plain `http`.
-pub(crate) fn client(base: &BaseUrl, connect: Duration) -> Result<Client, ProviderError> {
+pub(crate) fn client(
+    base: &BaseUrl,
+    connect: Duration,
+    pinned: std::sync::Arc<std::sync::OnceLock<AddrClass>>,
+) -> Result<Client, ProviderError> {
     let mut b = Client::builder()
         .redirect(redirect::Policy::none())
         .connect_timeout(connect)
         .min_tls_version(tls::Version::TLS_1_2)
         .dns_resolver(std::sync::Arc::new(GuardedResolver::new(
             base.is_plain_http(),
+            pinned,
         )));
     if base.is_plain_http() {
         b = b.no_proxy();
@@ -74,17 +79,21 @@ pub(crate) fn err(
     ProviderError {
         kind,
         status,
-        detail: detail.into(),
+        detail: UntrustedDetail::new(detail),
         retry_after_ms: None,
     }
 }
 
-/// Removes the full key from a vendor message (OpenAI echoes it). Partial echoes
-/// are the redactor's job (`oly-secrets`), which still runs on `detail`.
+/// Removes the full key from the detail (OpenAI echoes it), then cuts it at 300
+/// characters, in that order so a cut cannot leave half a key behind. Partial
+/// echoes are the redactor's job (`oly-secrets`). Every error with vendor or
+/// network text goes through here before it leaves the crate.
 pub(crate) fn scrub(mut e: ProviderError, key: Option<&str>) -> ProviderError {
+    let text = e.detail.inner_mut();
     if let Some(k) = key.filter(|k| !k.is_empty()) {
-        e.detail = e.detail.replace(k, "[REDACTED]");
+        *text = text.replace(k, "[REDACTED]");
     }
+    *text = text.chars().take(DETAIL_CHARS).collect();
     e
 }
 
@@ -125,11 +134,7 @@ fn error_chain(e: &reqwest::Error) -> String {
         s.push_str(": ");
         s.push_str(&src.to_string());
     }
-    truncate(&s)
-}
-
-pub(crate) fn truncate(s: &str) -> String {
-    s.chars().take(DETAIL_CHARS).collect()
+    s
 }
 
 /// Reads at most `max` bytes of the body; more is `Protocol` (S-14).
@@ -164,9 +169,13 @@ fn retry_after_ms(resp: &Response) -> Option<u32> {
     Some(secs.saturating_mul(1000))
 }
 
-/// Non-2xx response → typed error; reads at most 64 KiB and keeps only the
-/// vendor's message, cut at 300 characters (S-09).
-pub(crate) async fn status_error(mut resp: Response, key: Option<&str>) -> ProviderError {
+/// Non-2xx response → typed error; reads at most 64 KiB within `stall` and keeps
+/// only the vendor's message, cut at 300 characters (S-09, S-14).
+pub(crate) async fn status_error(
+    mut resp: Response,
+    stall: Duration,
+    key: Option<&str>,
+) -> ProviderError {
     let status = resp.status().as_u16();
     let retry_after = retry_after_ms(&resp);
     if resp.status().is_redirection() {
@@ -187,9 +196,21 @@ pub(crate) async fn status_error(mut resp: Response, key: Option<&str>) -> Provi
             key,
         );
     }
-    let body = read_capped(&mut resp, MAX_ERROR_BODY, key)
-        .await
-        .unwrap_or_default();
+    // A server that sends the headers of an error and then trickles the body
+    // must not hold the turn.
+    let body = match tokio::time::timeout(stall, read_capped(&mut resp, MAX_ERROR_BODY, key)).await
+    {
+        Ok(body) => body.unwrap_or_default(),
+        Err(_) => {
+            let mut e = err(
+                ProviderErrorKind::Timeout,
+                Some(status),
+                "error body stalled",
+            );
+            e.retry_after_ms = retry_after;
+            return e;
+        }
+    };
     let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let (hint, msg) = error_fields(&v);
     let msg = if msg.is_empty() {
@@ -197,11 +218,7 @@ pub(crate) async fn status_error(mut resp: Response, key: Option<&str>) -> Provi
     } else {
         msg
     };
-    let mut e = err(
-        kind_for(Some(status), &hint, &msg),
-        Some(status),
-        truncate(&msg),
-    );
+    let mut e = err(kind_for(Some(status), &hint, &msg), Some(status), msg);
     e.retry_after_ms = retry_after;
     scrub(e, key)
 }
@@ -299,8 +316,11 @@ pub(crate) fn kind_for(status: Option<u16>, hint: &str, msg: &str) -> ProviderEr
     }
 }
 
-/// Sends with retries before the first byte (plan §4): up to [`MAX_ATTEMPTS`],
-/// only for `retryable()` kinds, `Retry-After` honoured up to 30 s.
+/// Sends with retries (plan §4): up to [`MAX_ATTEMPTS`], `Retry-After` honoured up
+/// to 30 s. Only when the request surely did not run, so a turn is never billed
+/// twice: a connection that never opened (refused, DNS, connect timeout), or an
+/// error status with a `retryable()` kind (429, 5xx, 529). A reset or a timeout
+/// after the request went out is returned as is.
 pub(crate) async fn send_with_retry(
     build: impl Fn() -> RequestBuilder,
     limits: &Limits,
@@ -309,21 +329,30 @@ pub(crate) async fn send_with_retry(
     let mut attempt = 0;
     loop {
         attempt += 1;
-        let e = match tokio::time::timeout(limits.first_byte, build().send()).await {
-            Err(_) => err(
-                ProviderErrorKind::Timeout,
-                None,
-                "no response headers in time",
-            ),
-            Ok(Err(e)) => transport_error(e, key),
+        let (e, may_retry) = match tokio::time::timeout(limits.first_byte, build().send()).await {
+            Err(_) => {
+                let e = err(
+                    ProviderErrorKind::Timeout,
+                    None,
+                    "no response headers in time",
+                );
+                (e, false)
+            }
+            Ok(Err(e)) => {
+                let never_connected = e.is_connect();
+                let e = transport_error(e, key);
+                let retry = never_connected && e.kind.retryable();
+                (e, retry)
+            }
             Ok(Ok(r)) if r.status() == StatusCode::OK => return Ok(r),
-            Ok(Ok(r)) => status_error(r, key).await,
+            Ok(Ok(r)) => {
+                let e = status_error(r, limits.idle, key).await;
+                let retry = e.kind.retryable();
+                (e, retry)
+            }
         };
         let after = e.retry_after_ms.map(|ms| Duration::from_millis(ms.into()));
-        if attempt >= MAX_ATTEMPTS
-            || !e.kind.retryable()
-            || after.is_some_and(|a| a > MAX_RETRY_AFTER)
-        {
+        if attempt >= MAX_ATTEMPTS || !may_retry || after.is_some_and(|a| a > MAX_RETRY_AFTER) {
             return Err(e);
         }
         tokio::time::sleep(after.unwrap_or_else(|| backoff(limits.retry_base, attempt))).await;
@@ -486,11 +515,15 @@ mod tests {
     }
 
     #[test]
-    fn scrub_removes_the_full_key() {
+    fn scrub_removes_the_full_key_before_cutting() {
+        let key = "sk-canary-0123456789";
+        // The key straddles the 300-character cut: cutting first would keep "sk-canary-".
         let e = scrub(
-            err(Auth, Some(401), "Incorrect API key provided: sk-canary-123"),
-            Some("sk-canary-123"),
+            err(Auth, Some(401), format!("{}{key} tail", "x".repeat(290))),
+            Some(key),
         );
-        assert!(!e.detail.contains("canary"));
+        let shown = e.detail.redact_with(str::to_owned);
+        assert!(!shown.contains("sk-can"), "{shown}");
+        assert_eq!(shown.chars().count(), DETAIL_CHARS);
     }
 }
