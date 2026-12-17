@@ -81,8 +81,8 @@ pub enum TermsState {
     Allowed,
     Uncertain,
     Blocked,
-    /// A state newer than this build: never a parse error. Treat it as
-    /// `Blocked` until the app knows it.
+    /// A state newer than this build: never a parse error. `Catalog::terms`
+    /// returns it as `Blocked`, so callers never see this variant.
     #[serde(other)]
     Unknown,
 }
@@ -349,6 +349,14 @@ impl Catalog {
             .cases
             .get(case)
             .copied()
+            // An unknown state from a newer catalog never allows use.
+            .map(|t| {
+                if t == TermsState::Unknown {
+                    TermsState::Blocked
+                } else {
+                    t
+                }
+            })
     }
 }
 

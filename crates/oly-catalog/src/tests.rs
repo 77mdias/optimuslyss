@@ -336,7 +336,7 @@ fn unknown_levels_and_terms_states_do_not_reject_the_catalog() {
     assert_eq!(m.reasoning_levels().len(), 3);
     assert_eq!(
         c.terms("anthropic", "api_key", "server_routine"),
-        Some(TermsState::Unknown)
+        Some(TermsState::Blocked)
     );
 }
 

@@ -204,7 +204,7 @@ Os nomes de campo são conferidos contra as fixtures gravadas no b3; o que diver
 | `Network`/`Timeout` depois do 1º byte | `stream_interrupted` (parcial mantido) | sim |
 | `Finish(ContentFilter)` | `content_blocked` (tarefa `failed`) | não |
 | validação | `invalid_params`, `invalid_base_url`, `duplicate_provider`, `local_no_models` | não |
-| cofre | `vault_locked` (trancado), `wrong_password`, `key_lost` | sim / não |
+| cofre | `vault_locked` (trancado), `wrong_password`, `key_lost`, `vault_wrong_state` (comando fora do estado do cofre, ex.: `vault.set_password` sem `needs_password`), `source_unsupported` (fonte da chave mestra ainda não implementada: `File`/`Env` no M1) | sim / não |
 | catálogo e custo | `catalog_signature_invalid`, `cost_unavailable` | não |
 | conversa | `thread_busy`, `interrupted` | não |
 | genérico | `internal` (o design chama de `unknown`; fica `internal`, que já existe) | não |
