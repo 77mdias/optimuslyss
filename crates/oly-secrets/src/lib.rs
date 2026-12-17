@@ -19,8 +19,8 @@ mod redact;
 pub use envelope::{Envelope, EnvelopeError, Sealed, SecretAad, SecretValue, dedup_mac};
 pub use error::VaultError;
 pub use key::{
-    KEYRING_SERVICE, KeyStore, KeyStoreError, MasterKey, OsKeyring, master_key_account,
-    open_master_key,
+    KEYRING_SERVICE, KeyStore, KeyStoreError, MasterKey, OsKeyring, VaultStart, initial_state,
+    master_key_account, open_master_key,
 };
 pub use password::{MIN_PASSWORD_CHARS, PasswordGate, PasswordRecord};
 pub use redact::{
@@ -58,6 +58,15 @@ impl MasterKeySource {
             Self::Env => "env",
         }
     }
+
+    /// `File` and `Env` are declared but not built in M1: an explicit
+    /// `source_unsupported`, never a panic.
+    pub fn ensure_supported(&self) -> Result<(), VaultError> {
+        match self {
+            Self::OsKeyring | Self::Password => Ok(()),
+            Self::File(_) | Self::Env => Err(VaultError::Unsupported),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -70,4 +79,17 @@ mod tests {
     assert_not_impl_any!(MasterKey: std::fmt::Debug, std::fmt::Display, Clone);
     assert_not_impl_any!(SecretValue: std::fmt::Debug, std::fmt::Display, Clone);
     assert_not_impl_any!(Envelope: std::fmt::Debug, std::fmt::Display, Clone);
+
+    #[test]
+    fn file_and_env_are_unsupported_in_m1() {
+        assert_eq!(MasterKeySource::OsKeyring.ensure_supported(), Ok(()));
+        assert_eq!(MasterKeySource::Password.ensure_supported(), Ok(()));
+        for source in [
+            MasterKeySource::File("/run/secrets/k".into()),
+            MasterKeySource::Env,
+        ] {
+            let err = source.ensure_supported().unwrap_err();
+            assert_eq!(oly_domain::ApiError::from(err).code, "source_unsupported");
+        }
+    }
 }

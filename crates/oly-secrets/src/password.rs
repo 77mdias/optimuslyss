@@ -2,7 +2,8 @@
 //! key is wrapped with a KEK from Argon2id; the password is never stored and
 //! the master key never touches a file.
 
-use std::sync::Mutex;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -10,6 +11,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD_NO_PAD as B64;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use oly_domain::events::VaultState;
 use zeroize::Zeroizing;
 
 use crate::envelope::SecretValue;
@@ -52,11 +54,20 @@ impl std::fmt::Debug for PasswordRecord {
 }
 
 impl PasswordRecord {
-    /// Makes a new master key wrapped under `password`. Blocking (Argon2id).
+    /// `vault.set_password`: makes a new master key wrapped under `password`.
+    /// Only in `NeedsPassword` (`WrongState` otherwise: a new key would orphan
+    /// the secrets sealed under the current one).
+    ///
+    /// Blocking (Argon2id, 64 MiB): run it in `spawn_blocking`, and one at a
+    /// time (the caller holds the vault lock), never on a runtime worker.
     pub fn create(
+        state: VaultState,
         instance_id: &str,
         password: &SecretValue,
     ) -> Result<(Self, MasterKey), VaultError> {
+        if state != VaultState::NeedsPassword {
+            return Err(VaultError::WrongState);
+        }
         Self::create_with(instance_id, password, M_KIB, T, P)
     }
 
@@ -216,6 +227,9 @@ fn unwrap(
 /// `spawn_blocking`, never on a runtime worker; after a wrong password the
 /// wait doubles (1 s, 2 s, 4 s… up to 60 s) and attempts during the wait are
 /// refused at once, without sleeping and without running Argon2id.
+///
+/// The wait lives in memory only: restarting the app resets it (the Argon2id
+/// cost still bounds guessing).
 pub struct PasswordGate {
     instance_id: String,
     record: PasswordRecord,
@@ -225,16 +239,28 @@ pub struct PasswordGate {
 }
 
 impl PasswordGate {
-    pub fn new(instance_id: String, record: PasswordRecord) -> Self {
-        Self {
+    pub fn new(instance_id: String, record: PasswordRecord) -> Arc<Self> {
+        Arc::new(Self {
             instance_id,
             record,
             backoff: Mutex::new(Backoff::default()),
             running: tokio::sync::Mutex::new(()),
-        }
+        })
     }
 
-    pub async fn unlock(&self, password: SecretValue) -> Result<MasterKey, VaultError> {
+    /// The attempt runs in its own task, started by this call: dropping the
+    /// returned future (a cancelled command) neither frees the lock early nor
+    /// skips counting a wrong password. Call it inside a tokio runtime.
+    pub fn unlock(
+        self: &Arc<Self>,
+        password: SecretValue,
+    ) -> impl Future<Output = Result<MasterKey, VaultError>> + Send + 'static {
+        let gate = Arc::clone(self);
+        let task = tokio::spawn(async move { gate.attempt(password).await });
+        async move { task.await.map_err(|_| VaultError::Internal)? }
+    }
+
+    async fn attempt(&self, password: SecretValue) -> Result<MasterKey, VaultError> {
         let _one_at_a_time = self.running.lock().await;
         if let Some(wait) = self.backoff.lock().unwrap().remaining(Instant::now()) {
             return Err(VaultError::WrongPassword {
@@ -335,6 +361,43 @@ mod tests {
         assert!(matches!(
             damaged.unlock("ins_1", &pw("correct horse battery")),
             Err(VaultError::KeyLost)
+        ));
+    }
+
+    #[test]
+    fn create_only_when_a_password_is_needed() {
+        for state in [
+            VaultState::Unlocked,
+            VaultState::Locked,
+            VaultState::KeyringUnavailable,
+            VaultState::KeyLost,
+        ] {
+            assert!(matches!(
+                PasswordRecord::create(state, "ins_1", &pw("correct horse battery")),
+                Err(VaultError::WrongState)
+            ));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancelled_attempt_still_counts_and_holds_the_lock() {
+        // Costlier record so the attempt is still running when it is dropped.
+        let (rec, _) =
+            PasswordRecord::create_with("ins_1", &pw("correct horse battery"), 8 * 1024, 2, 1)
+                .unwrap();
+        let gate = PasswordGate::new("ins_1".into(), rec);
+        drop(gate.unlock(pw("wrong horse battery")));
+        let t = Instant::now();
+        while gate.backoff.lock().unwrap().failures == 0 {
+            assert!(
+                t.elapsed() < Duration::from_secs(30),
+                "failure never counted"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(
+            gate.unlock(pw("correct horse battery")).await,
+            Err(VaultError::WrongPassword { .. })
         ));
     }
 

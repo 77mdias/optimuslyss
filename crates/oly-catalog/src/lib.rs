@@ -81,6 +81,10 @@ pub enum TermsState {
     Allowed,
     Uncertain,
     Blocked,
+    /// A state newer than this build: never a parse error. `Catalog::terms`
+    /// returns it as `Blocked`, so callers never see this variant.
+    #[serde(other)]
+    Unknown,
 }
 
 /// `vendors.<vendor>` (L8).
@@ -105,19 +109,56 @@ pub struct ModelMeta {
 }
 
 /// Levels the model takes and what each one becomes on the wire (D11).
+/// Levels this build does not know (`xhigh`, `max`...) are skipped, not an
+/// error, so a newer catalog still loads.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(from = "RawReasoning")]
 pub struct Reasoning {
     /// `None`: the vendor default is not one of our levels (or not published).
     pub default: Option<ReasoningEffort>,
     pub levels: Vec<ReasoningLevel>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ReasoningLevel {
     pub effort: ReasoningEffort,
     /// JSON object deep-merged into the request body by the provider, e.g.
     /// `{"output_config": {"effort": "low"}, "thinking": {...}}`.
     pub wire: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct RawReasoning {
+    default: Option<String>,
+    levels: Vec<RawLevel>,
+}
+
+#[derive(Deserialize)]
+struct RawLevel {
+    effort: String,
+    wire: serde_json::Map<String, serde_json::Value>,
+}
+
+fn known_effort(name: &str) -> Option<ReasoningEffort> {
+    serde_json::from_value(serde_json::Value::String(name.to_owned())).ok()
+}
+
+impl From<RawReasoning> for Reasoning {
+    fn from(raw: RawReasoning) -> Self {
+        Self {
+            default: raw.default.as_deref().and_then(known_effort),
+            levels: raw
+                .levels
+                .into_iter()
+                .filter_map(|l| {
+                    Some(ReasoningLevel {
+                        effort: known_effort(&l.effort)?,
+                        wire: l.wire,
+                    })
+                })
+                .collect(),
+        }
+    }
 }
 
 /// Catalog price with its source; µUSD per million tokens (D16).
@@ -204,39 +245,41 @@ impl Catalog {
     /// The copy compiled in. It always verifies: a test in CI proves it, so a
     /// failure here is a broken build, not a runtime state (m1-plano §5).
     pub fn embedded() -> Self {
-        let mut c = verify(EMBEDDED_JSON, EMBEDDED_SIG, 0, keys::TRUSTED_KEYS)
-            .expect("embedded catalog verifies");
+        // The throwaway development key, if any, is trusted here and only here.
+        let trusted: Vec<&str> = keys::TRUSTED_KEYS
+            .iter()
+            .copied()
+            .chain(keys::DEV_KEY)
+            .collect();
+        let mut c =
+            verify(EMBEDDED_JSON, EMBEDDED_SIG, 0, &trusted).expect("embedded catalog verifies");
         c.source = Source::Embedded;
         c
     }
 
-    /// Verifies a downloaded catalog: signature, trusted comment, size, schema
-    /// and `seq > floor`, where `floor = max(applied, embedded)`.
+    /// Verifies a downloaded catalog: signature (production keys only, never
+    /// the development key), trusted comment, size, schema and `seq > floor`,
+    /// where `floor = max(highest seq ever applied, embedded seq)`.
     pub fn verify(json: &[u8], minisig: &str, floor: u64) -> Result<Self, CatalogError> {
         verify(json, minisig, floor, keys::TRUSTED_KEYS)
     }
 
     /// The catalog to use at start: the stored one (bytes and signature kept
-    /// in `catalog_state`, verified again on every load) when it verifies and
-    /// is newer than the embedded copy, else the embedded copy. The error
-    /// says why a stored copy was refused (`catalog.status`).
-    pub fn load(stored: Option<(&[u8], &str)>) -> (Self, Option<CatalogError>) {
-        let embedded = Self::embedded();
-        match stored {
-            None => (embedded, None),
-            Some((json, sig)) => match verify(json, sig, embedded.seq(), keys::TRUSTED_KEYS) {
-                Ok(c) => (c, None),
-                // An older stored copy after an app update is normal, not an error.
-                Err(CatalogError::Rollback { .. }) => (embedded, None),
-                Err(e) => (embedded, Some(e)),
-            },
-        }
+    /// in `catalog_state`, verified again on every load) when it verifies, is
+    /// newer than the embedded copy and is not below `max_applied_seq` (the
+    /// highest `seq` ever applied, persisted apart); else the embedded copy.
+    /// The error says why a stored copy was refused (`catalog.status`).
+    pub fn load(
+        stored: Option<(&[u8], &str)>,
+        max_applied_seq: u64,
+    ) -> (Self, Option<CatalogError>) {
+        load_with(stored, max_applied_seq, keys::TRUSTED_KEYS)
     }
 
     /// Whether the embedded copy was signed by the throwaway build key
     /// (development builds; a release must ship the offline signature).
     pub fn embedded_is_dev_signed() -> bool {
-        keys::DEV_SIGNED
+        keys::DEV_KEY.is_some()
     }
 
     pub fn source(&self) -> Source {
@@ -278,10 +321,10 @@ impl Catalog {
         self.models(vendor).iter().find(|m| m.id == id)
     }
 
-    /// Local vendors: always zero. Metered: the catalog price or `None`
-    /// ("sem preço", never invented, CUS-02).
+    /// Ollama and LM Studio: always zero (HUB-02), whatever the catalog says.
+    /// Metered: the catalog price or `None` ("sem preço", never invented, CUS-02).
     pub fn price(&self, vendor: Vendor, model: &str) -> Option<Price> {
-        if self.vendor(vendor).is_some_and(|v| v.billing == "local") {
+        if matches!(vendor, Vendor::Ollama | Vendor::Lmstudio) {
             return Some(Price {
                 input: 0,
                 output: 0,
@@ -306,6 +349,39 @@ impl Catalog {
             .cases
             .get(case)
             .copied()
+            // An unknown state from a newer catalog never allows use.
+            .map(|t| {
+                if t == TermsState::Unknown {
+                    TermsState::Blocked
+                } else {
+                    t
+                }
+            })
+    }
+}
+
+fn load_with(
+    stored: Option<(&[u8], &str)>,
+    max_applied_seq: u64,
+    trusted: &[&str],
+) -> (Catalog, Option<CatalogError>) {
+    let embedded = Catalog::embedded();
+    let Some((json, sig)) = stored else {
+        return (embedded, None);
+    };
+    match verify(json, sig, embedded.seq(), trusted) {
+        // A stored copy older than one already applied: rolled back.
+        Ok(c) if c.seq() < max_applied_seq => (
+            embedded,
+            Some(CatalogError::Rollback {
+                seq: c.seq(),
+                floor: max_applied_seq,
+            }),
+        ),
+        Ok(c) => (c, None),
+        // Older than the embedded copy after an app update: normal.
+        Err(CatalogError::Rollback { .. }) => (embedded, None),
+        Err(e) => (embedded, Some(e)),
     }
 }
 
@@ -373,6 +449,14 @@ fn parse_trusted(comment: &str) -> Option<(u64, &str)> {
 
 fn validate(doc: &Doc) -> Result<(), CatalogError> {
     let invalid = |why: String| Err(CatalogError::Invalid(why));
+    for (vendor, meta) in &doc.vendors {
+        let bad = |u: &str| {
+            !u.starts_with("https://") || u.chars().any(|c| c.is_whitespace() || c.is_control())
+        };
+        if meta.console_url.as_deref().is_some_and(bad) {
+            return invalid(format!("{vendor} console_url is not https"));
+        }
+    }
     for (vendor, models) in &doc.models {
         for (i, m) in models.iter().enumerate() {
             if models[..i].iter().any(|o| o.id == m.id) {

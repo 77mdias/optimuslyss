@@ -6,7 +6,14 @@ Cada arquivo `*.pub` desta pasta (formato minisign, Ed25519) entra no binário c
 
 ## Enquanto não houver assinatura de produção (M1)
 
-Sem `catalog/catalog.json.minisig` commitado, o `build.rs` gera uma chave Ed25519 descartável a cada build, assina o `catalog.json` com ela e confia na pública só naquele binário. A privada só existe na memória do `build.rs` e some com ele, então ninguém assina outra coisa com ela. Build `release` nesse estado mostra um `cargo:warning`, e `Catalog::embedded_is_dev_signed()` devolve `true`.
+Sem `catalog/catalog.json.minisig` commitado, o `build.rs` gera uma chave Ed25519 descartável a cada build e assina o `catalog.json` com ela. A privada só existe na memória do `build.rs` e some com ele.
+
+- A chave descartável vale **só para a cópia embutida**. Catálogo baixado (M2) é verificado apenas com as chaves desta pasta.
+- Build `debug` funciona assim, sem nada a configurar.
+- Build `release` nesse estado **falha** (`panic!` no `build.rs`), a não ser que `OLY_CATALOG_DEV=1` esteja definido de propósito. No M1, o job `desktop-build` e quem gerar release local usam `OLY_CATALOG_DEV=1` até o Jean commitar a assinatura de produção; depois disso a variável sai do workflow.
+- `Catalog::embedded_is_dev_signed()` diz se o binário está nesse estado.
+
+O `.gitignore` da raiz ignora `*.key`, para nenhuma privada entrar por engano.
 
 ## Assinar para um release (Jean, fora do CI)
 
