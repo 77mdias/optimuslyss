@@ -25,7 +25,9 @@ pub const MIN_SECRET_LEN: usize = 8;
 /// prefix plus its minimum body (OpenRouter: 9 + 64).
 const PATTERN_HOLD: usize = 128;
 
-/// A stream that never completes a match is flushed (redacted) past this size.
+/// A match still growing past this size is sent as one `[REDACTED]` and the
+/// rest of that token is dropped, so a stream cannot make the redactor hold
+/// unbounded text nor leak the tail of a long key.
 const MAX_PENDING: usize = 64 * 1024;
 
 /// Known shapes (S-09). The `s` group, when present, is the part hidden; the
@@ -39,11 +41,11 @@ static PATTERNS: LazyLock<Vec<(&str, Regex)>> = LazyLock::new(|| {
         ("bearer", r#"(?i)bearer\s+(?P<s>[^\s"']+)"#),
         (
             "header",
-            r#"(?i)(?:x-api-key|x-goog-api-key|authorization)\s*[:=]\s*(?P<s>[^\s"']+)"#,
+            r#"(?i)(?:x-api-key|x-goog-api-key|authorization)["']?\s*[:=]\s*["']?(?P<s>[^\s"']+)"#,
         ),
         (
             "url_param",
-            r#"(?i)[?&](?:key|api_key|apikey|token)=(?P<s>[^&\s"']+)"#,
+            r#"(?i)[?&](?:key|api_key|apikey|token|access_token)=(?P<s>[^&\s"']+)"#,
         ),
     ]
     .into_iter()
@@ -121,6 +123,7 @@ impl Redactor {
         StreamRedactor {
             redactor: self.clone(),
             pending: Zeroizing::new(String::new()),
+            swallowing: false,
         }
     }
 
@@ -260,11 +263,27 @@ fn apply(text: &str, spans: &[Range<usize>]) -> String {
 pub struct StreamRedactor {
     redactor: Redactor,
     pending: Zeroizing<String>,
+    /// Dropping the rest of an over-long match until the token ends.
+    swallowing: bool,
+}
+
+/// Ends every pattern body (`[A-Za-z0-9_-]`, `[^\s"']`, `[^&\s"']`).
+fn ends_token(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '"' | '\'' | '&')
 }
 
 impl StreamRedactor {
     /// Text safe to send now; may be empty.
-    pub fn push(&mut self, chunk: &str) -> String {
+    pub fn push(&mut self, mut chunk: &str) -> String {
+        if self.swallowing {
+            match chunk.find(ends_token) {
+                Some(end) => {
+                    self.swallowing = false;
+                    chunk = &chunk[end..];
+                }
+                None => return String::new(),
+            }
+        }
         self.pending.push_str(chunk);
         let text = self.pending.as_str();
         let spans = self.redactor.spans(text);
@@ -279,17 +298,22 @@ impl StreamRedactor {
                 cut = s.end;
             }
         }
-        if text.len() > MAX_PENDING && cut == 0 {
-            cut = text.len();
-        }
         let done: Vec<Range<usize>> = spans.into_iter().filter(|s| s.end <= cut).collect();
-        let out = apply(&text[..cut], &done);
-        self.pending = Zeroizing::new(text[cut..].to_owned());
+        let mut out = apply(&text[..cut], &done);
+        // Only a match reaching the end can hold more than the fixed tail.
+        if text.len() - cut > MAX_PENDING {
+            out.push_str(REDACTED);
+            self.swallowing = true;
+            self.pending = Zeroizing::new(String::new());
+        } else {
+            self.pending = Zeroizing::new(text[cut..].to_owned());
+        }
         out
     }
 
     /// The rest, redacted; call at the end of the turn (done, failed or cancelled).
     pub fn finish(&mut self) -> String {
+        self.swallowing = false;
         let rest = std::mem::take(&mut *self.pending);
         self.redactor.redact(&Zeroizing::new(rest))
     }
@@ -405,6 +429,21 @@ mod tests {
             ),
             ("header", "X-API-KEY=zzz123", "X-API-KEY=[REDACTED]"),
             (
+                "header",
+                r#"{"x-api-key":"zzz123","n":1}"#,
+                r#"{"x-api-key":"[REDACTED]","n":1}"#,
+            ),
+            (
+                "header",
+                r#"{'Authorization': 'abc.def'}"#,
+                r#"{'Authorization': '[REDACTED]'}"#,
+            ),
+            (
+                "url_param",
+                "https://h/cb?access_token=abc123&x=1",
+                "https://h/cb?access_token=[REDACTED]&x=1",
+            ),
+            (
                 "url_param",
                 "GET https://h/v1/models?key=abc123&alt=sse",
                 "GET https://h/v1/models?key=[REDACTED]&alt=sse",
@@ -457,6 +496,19 @@ mod tests {
         out.push_str(&s.push(" end"));
         out.push_str(&s.finish());
         assert_eq!(out, format!("{}[REDACTED] end", "a".repeat(300)));
+    }
+
+    #[test]
+    fn stream_never_releases_an_over_long_match() {
+        let mut s = Redactor::new().stream();
+        let mut out = s.push("x sk-proj-");
+        for _ in 0..5 {
+            out.push_str(&s.push(&"B".repeat(20_000)));
+        }
+        out.push_str(&s.push("BBBB"));
+        out.push_str(&s.push("BB end"));
+        out.push_str(&s.finish());
+        assert_eq!(out, "x [REDACTED] end");
     }
 
     #[test]
