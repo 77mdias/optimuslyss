@@ -113,6 +113,7 @@ async fn anthropic_thinking_with_catalog_reasoning_wire() {
             Some(json!({"thinking": {"type": "adaptive", "display": "summarized"}, "output_config": {"effort": effort}}))
         })),
         limits: common::fast_limits(),
+        address_class: None,
     })
     .unwrap();
     let mut req = turn("claude-opus-5-5");
@@ -347,6 +348,25 @@ async fn list_models_per_vendor() {
     assert_eq!(models[0].id, "gemini-3.8-flash");
     assert_eq!(models[0].context_window, Some(1_048_576));
     assert_eq!(fake.requests()[0].path(), "/v1beta/models?pageSize=1000");
+
+    // A page with no chat model is not the last page: follow `nextPageToken`.
+    let fake = serve(vec![
+        Reply::json(200, r#"{"models":[{"name":"models/text-embedding-005","supportedGenerationMethods":["embedContent"]}],"nextPageToken":"p2"}"#),
+        Reply::json(200, r#"{"models":[{"name":"models/gemini-3.8-pro","supportedGenerationMethods":["generateContent"]}]}"#),
+    ])
+    .await;
+    let models = provider(Vendor::Gemini, &fake.url("/v1beta"), Some("k"))
+        .list_models()
+        .await
+        .unwrap();
+    assert_eq!(
+        models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["gemini-3.8-pro"]
+    );
+    assert_eq!(
+        fake.requests()[1].path(),
+        "/v1beta/models?pageSize=1000&pageToken=p2"
+    );
 
     // OpenRouter: `name` and `context_length`.
     let fake = serve(vec![Reply::json(

@@ -23,6 +23,8 @@ pub struct Reply {
     pub forever: Option<Vec<u8>>,
     /// Keep the connection open without writing anything else.
     pub hang: bool,
+    /// Read the request, then close without answering (reset after send).
+    pub close: bool,
 }
 
 impl Reply {
@@ -109,6 +111,9 @@ pub async fn serve(replies: Vec<Reply>) -> Fake {
                     return;
                 };
                 reqs.lock().unwrap().push(rec);
+                if reply.close {
+                    return;
+                }
                 let mut head = format!("HTTP/1.1 {} X\r\nconnection: close\r\n", reply.status);
                 for (k, v) in &reply.headers {
                     head.push_str(&format!("{k}: {v}\r\n"));
@@ -204,6 +209,7 @@ pub fn provider(vendor: Vendor, base: &str, key: Option<&str>) -> HttpProvider {
         api_key: key.map(SecretString::from),
         reasoning: None,
         limits: fast_limits(),
+        address_class: None,
     })
     .unwrap()
 }

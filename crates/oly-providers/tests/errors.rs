@@ -10,8 +10,8 @@ use common::{Reply, fixture, provider, serve};
 use futures_util::StreamExt;
 use oly_domain::Vendor;
 use oly_providers::{
-    ChatMessage, FinishReason, ModelProvider, ProviderError, ProviderErrorKind as K, ProviderEvent,
-    Role, TurnRequest,
+    AddrClass, BaseUrl, ChatMessage, FinishReason, HttpProvider, ModelProvider, ProviderConfig,
+    ProviderError, ProviderErrorKind as K, ProviderEvent, Role, TurnRequest,
 };
 
 fn turn() -> TurnRequest {
@@ -180,9 +180,68 @@ async fn retry_after_is_reported_and_retry_succeeds_before_the_first_byte() {
 #[tokio::test]
 async fn cut_stream_is_network_and_never_retried() {
     let body = fixture("openai/stream.sse");
-    let cut = &body[..body.find("data: [DONE]").unwrap() - 200];
+    // Cut inside the "Hello" chunk, before any finish reason.
+    let cut = &body[..body.find("Hello").unwrap()];
     let (e, n) = first_error(Vendor::Openai, vec![Reply::sse(cut)]).await;
     assert_eq!((e.kind, n), (K::Network, 1));
+}
+
+#[tokio::test]
+async fn end_without_done_after_a_finish_reason_still_finishes() {
+    let body = fixture("openai/stream.sse");
+    let cut = &body[..body.find("data: [DONE]").unwrap()];
+    let fake = serve(vec![Reply::sse(cut)]).await;
+    let p = provider(Vendor::Openai, &fake.url("/v1"), Some("k"));
+    let events: Vec<_> = p.stream(turn()).collect().await;
+    assert_eq!(
+        events.last().unwrap().as_ref().unwrap(),
+        &ProviderEvent::Finish(FinishReason::EndTurn)
+    );
+}
+
+#[tokio::test]
+async fn gemini_error_mid_stream() {
+    let fake = serve(vec![Reply::sse(&fixture("gemini/error.sse"))]).await;
+    let p = provider(Vendor::Gemini, &fake.url("/v1beta"), Some("k"));
+    let events: Vec<_> = p.stream(turn()).collect().await;
+    assert_eq!(
+        events[0].as_ref().unwrap(),
+        &ProviderEvent::TextDelta("Once".into())
+    );
+    assert_eq!(
+        events.last().unwrap().as_ref().unwrap_err().kind,
+        K::Overloaded
+    );
+}
+
+#[tokio::test]
+async fn request_that_went_out_is_never_retried() {
+    // Reset after the request was read: it may have run, so no second request.
+    let (e, n) = first_error(
+        Vendor::Anthropic,
+        vec![Reply {
+            close: true,
+            ..Reply::default()
+        }],
+    )
+    .await;
+    assert_eq!((e.kind, n), (K::Network, 1));
+}
+
+#[tokio::test]
+async fn stalled_error_body_times_out() {
+    // A 503 whose headers promise a body that never comes.
+    let stalled = Reply {
+        hang: true,
+        ..Reply::json(503, "{\"error\":").header("content-length", "1000")
+    };
+    let started = Instant::now();
+    let (e, n) = first_error(Vendor::Openai, vec![stalled]).await;
+    assert_eq!((e.kind, e.status), (K::Timeout, Some(503)));
+    assert_eq!(e.detail.redact_with(str::to_owned), "error body stalled");
+    // Retried as a 5xx (the request was refused), each read bounded by the idle time.
+    assert_eq!(n, 3);
+    assert!(started.elapsed() < Duration::from_secs(5));
 }
 
 #[tokio::test]
@@ -190,9 +249,12 @@ async fn first_byte_and_idle_timeouts() {
     // Headers never come: a listener that accepts and never answers.
     let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = silent.local_addr().unwrap();
+    let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = accepted.clone();
     tokio::spawn(async move {
         let mut keep = Vec::new();
         while let Ok((s, _)) = silent.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
             keep.push(s);
         }
     });
@@ -201,10 +263,9 @@ async fn first_byte_and_idle_timeouts() {
     let events: Vec<_> = p.stream(turn()).collect().await;
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].as_ref().unwrap_err().kind, K::Timeout);
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "3 attempts of 600 ms plus backoff"
-    );
+    // The request went out: waiting for headers is not retried (never billed twice).
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    assert!(started.elapsed() < Duration::from_secs(2));
 
     // Headers and one event, then silence: idle timeout, partial kept.
     let first = "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n";
@@ -311,7 +372,7 @@ async fn connection_refused_is_network_and_tls_to_plain_server_is_tls() {
     });
     let p = provider(Vendor::Openai, &format!("https://{addr}/v1"), Some("k"));
     let e = p.list_models().await.unwrap_err();
-    assert_eq!(e.kind, K::Tls, "{}", e.detail);
+    assert_eq!(e.kind, K::Tls, "{:?}", e.detail.redact_with(str::to_owned));
 }
 
 /// Canary (req. 10, S-10): a fake key never shows in an error's Debug, Display or
@@ -365,7 +426,11 @@ async fn canary_key_never_leaks_and_redirects_are_not_followed() {
         ]
         .into();
         for e in errors {
-            let shown = format!("{e:?} {e} {}", e.detail);
+            let shown = format!(
+                "{e:?} {e} {:?} {}",
+                e.detail,
+                e.detail.redact_with(str::to_owned)
+            );
             assert!(!shown.contains("CANARY"), "{vendor:?}: {shown}");
         }
         // The key went only in its header, never in the path.
@@ -374,4 +439,33 @@ async fn canary_key_never_leaks_and_redirects_are_not_followed() {
         }
     }
     assert!(other.requests().is_empty(), "a redirect was followed");
+}
+
+/// S-11: the class stored when the provider was added holds across restarts.
+#[tokio::test]
+async fn recorded_address_class_blocks_rebinding() {
+    let fake = serve(vec![Reply::json(200, r#"{"data":[]}"#)]).await;
+    let url = format!("http://localhost:{}/v1", fake.addr.port());
+    let p = provider(Vendor::OpenaiCompat, &url, Some("k"));
+    assert_eq!(p.address_class(), None);
+    p.list_models().await.unwrap();
+    assert_eq!(p.address_class(), Some(AddrClass::Loopback));
+    assert_eq!(
+        provider(Vendor::Ollama, &fake.url("/v1"), None).address_class(),
+        Some(AddrClass::Loopback),
+        "an IP literal is known at once"
+    );
+
+    // Stored as a LAN host, the name now answers on loopback: refused before any request.
+    let p = HttpProvider::new(ProviderConfig {
+        vendor: Vendor::OpenaiCompat,
+        base_url: BaseUrl::parse(&url).unwrap(),
+        api_key: Some("k".into()),
+        reasoning: None,
+        limits: common::fast_limits(),
+        address_class: Some(AddrClass::Private),
+    })
+    .unwrap();
+    assert_eq!(p.list_models().await.unwrap_err().kind, K::Network);
+    assert_eq!(fake.requests().len(), 1);
 }
