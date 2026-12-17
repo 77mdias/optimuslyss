@@ -1,9 +1,234 @@
-//! Composition root: `Core::start(config, host)`.
+//! Composition root: `Core::start(config)` opens the store, the vault, the
+//! catalog and the event hub; the command bodies in `oly-api` call into it.
 //!
 //! Dependency rule (SRS §4): hosts -> `oly-api` -> `oly-core` -> `oly-domain`.
 //! The core never depends on `oly-api`; the event and error types it publishes
 //! live in `oly-domain`, and `oly-api` re-exports them.
 
-// The core publishes these to the hosts (events, errors); slice b4 builds on them.
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use futures_util::future::BoxFuture;
+use oly_catalog::Catalog;
+use oly_domain::events::{EventData, VaultStatus};
+use oly_secrets::{KeyStore, MasterKeySource, Redactor, SecretValue};
+use oly_store::{Store, StoreError};
+
+mod chat;
+pub mod connector;
+pub mod fake;
+mod hub;
+mod providers;
+mod util;
+mod vault;
+
+#[cfg(test)]
+mod tests;
+
+pub use chat::Sent;
+pub use connector::{Connector, Endpoint, LocalFound, SocketOwner};
+pub use hub::{EventHub, FAMILIES};
+pub use oly_catalog;
 pub use oly_domain::ApiError;
 pub use oly_domain::events::{CoreEvent, EventSink};
+pub use oly_providers::RemoteModel;
+pub use oly_secrets;
+pub use oly_store::repo;
+pub use providers::ProviderView;
+pub use util::{harden_process, iso, new_id, now_iso};
+
+/// What only the host can do: native dialogs and the system browser.
+pub trait Host: Send + Sync + 'static {
+    /// Native yes/no confirmation (★ commands, external links).
+    /// `confirmation_unavailable` where there is none (the server, until M7).
+    fn confirm(&self, title: String, message: String) -> BoxFuture<'_, Result<bool, ApiError>>;
+    /// Opens an already validated and confirmed `http(s)` URL in the system browser.
+    fn open_url(&self, url: &str) -> Result<(), ApiError>;
+}
+
+/// Everything `Core::start` needs from the host.
+pub struct CoreConfig {
+    /// Created `0700` if missing (`oly-store`).
+    pub data_dir: PathBuf,
+    pub master_key: MasterKeySource,
+    /// `None`: the platform vault (`OsKeyring`). Tests pass an in-memory one.
+    pub key_store: Option<Arc<dyn KeyStore>>,
+    pub host: Arc<dyn Host>,
+    pub connector: Arc<dyn Connector>,
+    /// The same redactor the host gave its logger and panic hook (req. 8).
+    pub redactor: Redactor,
+}
+
+/// Why the core did not start. Carries no secret.
+#[derive(Debug)]
+pub enum StartError {
+    /// Another process holds the data directory (`StoreError::Locked`).
+    AlreadyRunning,
+    Store(StoreError),
+    Other(ApiError),
+}
+
+impl std::fmt::Display for StartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AlreadyRunning => f.write_str(
+                "another Optimuslyss instance has this data folder open; close it and try again",
+            ),
+            Self::Store(e) => write!(f, "could not open the database: {e}"),
+            Self::Other(e) => write!(f, "could not start: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for StartError {}
+
+pub struct Core {
+    store: Store,
+    hub: EventHub,
+    vault: vault::Vault,
+    catalog: Catalog,
+    connector: Arc<dyn Connector>,
+    host: Arc<dyn Host>,
+    redactor: Redactor,
+    /// Turns running now, by task id. Authoritative: no turn survives a restart
+    /// (`fail_running_at_start`).
+    turns: Mutex<HashMap<String, chat::Running>>,
+}
+
+impl Core {
+    pub async fn start(config: CoreConfig) -> Result<Arc<Core>, StartError> {
+        let dir = config.data_dir.clone();
+        let store = tokio::task::spawn_blocking(move || Store::open(&dir))
+            .await
+            .map_err(|_| StartError::Other(ApiError::new("internal")))?
+            .map_err(|e| match e {
+                StoreError::Locked => StartError::AlreadyRunning,
+                e => StartError::Store(e),
+            })?;
+        let workdir = config.data_dir.join("agents").join("default");
+        let failed = store
+            .write(move |tx| {
+                oly_store::repo::agents::ensure_default(tx, &workdir.to_string_lossy())?;
+                chat::fail_running_messages(tx)?;
+                oly_store::repo::tasks::fail_running_at_start(tx)
+            })
+            .await
+            .map_err(StartError::Store)?;
+        if failed > 0 {
+            tracing::info!(failed, "turns interrupted by the last shutdown");
+        }
+        let vault = vault::Vault::open(store.clone(), &config.master_key, config.key_store)
+            .await
+            .map_err(StartError::Other)?;
+        let core = Arc::new(Core {
+            store,
+            hub: EventHub::default(),
+            vault,
+            // M1: the embedded copy only (D4); the download arrives in M2.
+            catalog: Catalog::embedded(),
+            connector: config.connector,
+            host: config.host,
+            redactor: config.redactor,
+            turns: Mutex::default(),
+        });
+        core.sync_secrets().await;
+        Ok(core)
+    }
+
+    pub fn hub(&self) -> &EventHub {
+        &self.hub
+    }
+
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    pub fn redactor(&self) -> &Redactor {
+        &self.redactor
+    }
+
+    /// `app.subscribe`.
+    pub fn subscribe(&self, sink: EventSink, topics: &[String]) -> Vec<String> {
+        self.hub.subscribe(sink, topics)
+    }
+
+    /// `app.open_external`: `http(s)` only, no userinfo; the confirmation shows
+    /// the host in punycode, so a look-alike Unicode domain shows as `xn--…`.
+    pub async fn open_external(&self, url: &str) -> Result<(), ApiError> {
+        let bad = || ApiError::new("invalid_params").with_param("field", "url");
+        let parsed = url::Url::parse(url).map_err(|_| bad())?;
+        if !matches!(parsed.scheme(), "http" | "https")
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return Err(bad());
+        }
+        let host = parsed.host_str().ok_or_else(bad)?.to_owned();
+        let ok = self
+            .host
+            .confirm(
+                "Abrir link externo?".into(),
+                format!("O link vai abrir no navegador, em {host}."),
+            )
+            .await?;
+        if ok {
+            self.host.open_url(parsed.as_str())?;
+        }
+        Ok(())
+    }
+
+    pub fn vault_status(&self) -> VaultStatus {
+        self.vault.status()
+    }
+
+    /// `vault.status`; retries the OS vault after `keyring_unavailable`.
+    pub async fn vault_refresh(&self) -> Result<VaultStatus, ApiError> {
+        let before = self.vault.status();
+        let now = self.vault.refresh().await?;
+        if now != before {
+            self.vault_changed().await;
+        }
+        Ok(now)
+    }
+
+    pub async fn vault_unlock(&self, password: String) -> Result<VaultStatus, ApiError> {
+        if self.vault.unlock(SecretValue::new(password)).await? {
+            self.vault_changed().await;
+        }
+        Ok(self.vault.status())
+    }
+
+    pub async fn vault_set_password(&self, password: String) -> Result<VaultStatus, ApiError> {
+        self.vault.set_password(SecretValue::new(password)).await?;
+        self.vault_changed().await;
+        Ok(self.vault.status())
+    }
+
+    async fn vault_changed(&self) {
+        let status = self.vault.status();
+        self.hub
+            .publish("vault.status", now_iso(), EventData::VaultStatus(status));
+        self.sync_secrets().await;
+    }
+}
+
+/// Store failures as `ApiError`. A bad cursor, date or offset is the caller's
+/// mistake (`invalid_params`); anything else is logged and becomes `internal`.
+pub(crate) fn store_err(e: StoreError) -> ApiError {
+    match e {
+        StoreError::Sqlite(rusqlite::Error::InvalidParameterName(field)) => {
+            ApiError::new("invalid_params").with_param("field", field)
+        }
+        e => {
+            tracing::error!(error = %e, "store operation failed");
+            ApiError::new("internal")
+        }
+    }
+}
+
+/// A UNIQUE or FOREIGN KEY violation.
+pub(crate) fn is_constraint(e: &StoreError) -> bool {
+    matches!(e, StoreError::Sqlite(rusqlite::Error::SqliteFailure(f, _))
+        if f.code == rusqlite::ErrorCode::ConstraintViolation)
+}

@@ -1,0 +1,622 @@
+//! b4 tests (plan §1): the turn end to end against a fake provider, cost rules,
+//! cancel, history across models, the vault states and the canary (req. 10).
+
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use oly_domain::events::{EventData, TaskStatus, VaultState};
+use oly_domain::{Billing, ModelRef, ProviderStatus, TokenUsage, Vendor};
+use oly_providers::{FinishReason, ProviderError, ProviderErrorKind, ProviderEvent, Role};
+use oly_secrets::{MasterKeySource, Redactor};
+
+use crate::fake::{FakeConnector, FakeHost, MemoryKeyStore, Step, TestCore, temp_dir};
+use crate::{Core, CoreConfig, CoreEvent, EventSink, FAMILIES, SocketOwner};
+
+type Events = Arc<Mutex<Vec<CoreEvent>>>;
+
+fn subscribe(core: &Core) -> Events {
+    let got: Events = Arc::default();
+    let g = got.clone();
+    let sink = EventSink::new("test:1", move |e| {
+        g.lock().unwrap().push(e);
+        true
+    });
+    core.subscribe(sink, &FAMILIES.map(String::from));
+    got
+}
+
+async fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(v) = f() {
+                return v;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+}
+
+/// Waits for the `task.updated` of `task_id` and the `usage.recorded` after it, if any.
+async fn finished(ev: &Events, task_id: &str) -> oly_domain::events::TaskUpdate {
+    until("task.updated", || {
+        ev.lock().unwrap().iter().find_map(|e| match &e.data {
+            EventData::TaskUpdated(u) if u.task_id == task_id => Some(u.clone()),
+            _ => None,
+        })
+    })
+    .await
+}
+
+fn usage_records(ev: &Events) -> Vec<oly_domain::events::UsageRecord> {
+    ev.lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match &e.data {
+            EventData::UsageRecorded(u) => Some(u.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn streamed(ev: &Events, task_id: &str) -> String {
+    ev.lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match &e.data {
+            EventData::TaskStream(b) if b.task_id == task_id => Some(b.deltas.clone()),
+            _ => None,
+        })
+        .flatten()
+        .map(|d| d.text)
+        .collect()
+}
+
+fn text(t: &str) -> Step {
+    Step::Event(ProviderEvent::TextDelta(t.into()))
+}
+
+fn usage(input: u32, output: u32) -> TokenUsage {
+    TokenUsage {
+        input,
+        output,
+        ..TokenUsage::default()
+    }
+}
+
+fn model(provider_id: &str, model_id: &str) -> ModelRef {
+    ModelRef {
+        provider_id: provider_id.into(),
+        model_id: model_id.into(),
+    }
+}
+
+async fn local(t: &TestCore) -> String {
+    t.core.provider_detect_local(None).await.unwrap()[0].row.id.clone()
+}
+
+async fn api_key(t: &TestCore, key: &str) -> String {
+    t.core
+        .provider_add_api_key(None, Vendor::Anthropic, String::new(), None, key.into())
+        .await
+        .unwrap()
+        .row
+        .id
+}
+
+/// Longer than the 127 bytes the stream redactor holds back.
+fn long(c: char) -> String {
+    std::iter::repeat_n(c, 300).collect()
+}
+
+#[tokio::test]
+async fn local_turn_streams_then_updates_then_records_free_usage() {
+    let t = TestCore::start().await;
+    let ev = subscribe(&t.core);
+    let pid = local(&t).await;
+    let sent = t
+        .core
+        .chat_send(None, "olá".into(), model(&pid, "llama3.2:3b"), None)
+        .await
+        .unwrap();
+    let up = finished(&ev, &sent.task_id).await;
+    assert_eq!(up.status, TaskStatus::Done);
+    assert_eq!(up.message_id.as_deref(), Some(sent.agent_message_id.as_str()));
+    until("usage", || usage_records(&ev).pop()).await;
+    let events = ev.lock().unwrap().clone();
+    let kinds: Vec<&str> = events
+        .iter()
+        .filter(|e| !e.topic.starts_with("provider."))
+        .map(|e| e.topic.split(':').next().unwrap())
+        .collect();
+    let last_stream = kinds.iter().rposition(|k| *k == "task.stream").unwrap();
+    assert_eq!(&kinds[last_stream + 1..], ["task.updated", "usage.recorded"]);
+    assert_eq!(streamed(&ev, &sent.task_id), "Eco: olá");
+    let u = usage_records(&ev).pop().unwrap();
+    assert_eq!((u.billing, u.est_cost_musd), (Billing::Local, Some(0)));
+
+    let page = t
+        .core
+        .chat_history(sent.thread_id.clone(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 2);
+    let agent = &page.items[1].body;
+    assert_eq!(agent.text, "Eco: olá");
+    let turn = agent.turn.as_ref().unwrap();
+    assert_eq!(turn["status"], "done");
+    assert_eq!(turn["est_cost_musd"], 0);
+    assert_eq!(turn["billing"], "local");
+    let threads = t.core.thread_list(None, None).await.unwrap();
+    assert_eq!(threads.items[0].title, "olá");
+    assert_eq!(threads.items[0].last_model, Some(model(&pid, "llama3.2:3b")));
+}
+
+#[tokio::test]
+async fn switching_models_keeps_history_and_prices_each_turn() {
+    let t = TestCore::start().await;
+    let ev = subscribe(&t.core);
+    let metered = api_key(&t, "sk-ant-test-0123456789").await;
+    let free = local(&t).await;
+    let u1 = TokenUsage {
+        input: 1000,
+        output: 500,
+        cache_read: 200,
+        ..TokenUsage::default()
+    };
+    t.connector.push_turn(vec![
+        text("primeira resposta"),
+        Step::Event(ProviderEvent::Usage(u1)),
+        Step::Event(ProviderEvent::Finish(FinishReason::EndTurn)),
+    ]);
+    let first = t
+        .core
+        .chat_send(None, "pergunta 1".into(), model(&metered, "claude-sonnet-5-5"), None)
+        .await
+        .unwrap();
+    finished(&ev, &first.task_id).await;
+    let thread = Some(first.thread_id.clone());
+    let second = t
+        .core
+        .chat_send(thread.clone(), "pergunta 2".into(), model(&free, "llama3.2:3b"), None)
+        .await
+        .unwrap();
+    finished(&ev, &second.task_id).await;
+    t.connector.push_turn(vec![
+        Step::Event(ProviderEvent::Usage(usage(10, 5))),
+        Step::Event(ProviderEvent::Finish(FinishReason::EndTurn)),
+    ]);
+    let third = t
+        .core
+        .chat_send(thread, "pergunta 3".into(), model(&metered, "claude-nao-listado"), None)
+        .await
+        .unwrap();
+    finished(&ev, &third.task_id).await;
+    let records = until("3 usage records", || {
+        let r = usage_records(&ev);
+        (r.len() == 3).then_some(r)
+    })
+    .await;
+
+    // The local model saw the whole conversation, the metered turn included.
+    let req = &t.connector.requests()[1];
+    let seen: Vec<(Role, &str)> = req.messages.iter().map(|m| (m.role, m.text.as_str())).collect();
+    assert_eq!(
+        seen,
+        [
+            (Role::User, "pergunta 1"),
+            (Role::Assistant, "primeira resposta"),
+            (Role::User, "pergunta 2"),
+        ]
+    );
+    let price = t.core.catalog().price(Vendor::Anthropic, "claude-sonnet-5-5").unwrap();
+    let want = oly_catalog::cost_musd(&u1, &price).unwrap();
+    assert_eq!(records[0].est_cost_musd, Some(u32::try_from(want).unwrap()));
+    assert_eq!(records[0].price_version.as_deref(), Some(t.core.catalog().version()));
+    assert_eq!((records[1].billing, records[1].est_cost_musd), (Billing::Local, Some(0)));
+    // Metered without a catalog price: no cost and no version, never zero (CUS-02).
+    assert_eq!((records[2].billing, records[2].est_cost_musd), (Billing::Metered, None));
+    assert_eq!(records[2].price_version, None);
+    let summary = t
+        .core
+        .usage_summary(vec![oly_store::repo::usage::Group::Model], "2000-01-01".into(), "2999-12-31".into(), 0)
+        .await
+        .unwrap();
+    assert_eq!(summary.rows.iter().map(|r| r.unpriced_turns).sum::<u32>(), 1);
+}
+
+#[tokio::test]
+async fn cancel_saves_the_partial_answer_and_the_usage_reported() {
+    let t = TestCore::start().await;
+    let ev = subscribe(&t.core);
+    let pid = local(&t).await;
+    let partial = long('p');
+    t.connector.push_turn(vec![
+        text(&partial),
+        Step::Event(ProviderEvent::Usage(usage(42, 7))),
+        Step::Hang,
+    ]);
+    let sent = t
+        .core
+        .chat_send(None, "vai".into(), model(&pid, "llama3.2:3b"), None)
+        .await
+        .unwrap();
+    until("first batch", || (!streamed(&ev, &sent.task_id).is_empty()).then_some(())).await;
+    // Mid-turn, the history already shows the running answer.
+    let page = t.core.chat_history(sent.thread_id.clone(), None, None).await.unwrap();
+    assert_eq!(page.items[1].body.turn.as_ref().unwrap()["status"], "running");
+    assert!(!page.items[1].body.text.is_empty());
+    // Busy thread: no second turn, no delete.
+    let busy = t
+        .core
+        .chat_send(Some(sent.thread_id.clone()), "de novo".into(), model(&pid, "m"), None)
+        .await
+        .unwrap_err();
+    assert_eq!(busy.code, "thread_busy");
+    assert_eq!(t.core.thread_delete(sent.thread_id.clone()).await.unwrap_err().code, "thread_busy");
+
+    t.core.task_cancel(&sent.task_id);
+    let up = finished(&ev, &sent.task_id).await;
+    assert_eq!(up.status, TaskStatus::Cancelled);
+    let u = until("usage", || usage_records(&ev).pop()).await;
+    assert_eq!(u.usage, usage(42, 7));
+    let page = t.core.chat_history(sent.thread_id.clone(), None, None).await.unwrap();
+    assert_eq!(page.items[1].body.text, partial);
+    assert_eq!(page.items[1].body.turn.as_ref().unwrap()["status"], "cancelled");
+    t.core.task_cancel(&sent.task_id); // finished: no-op
+    t.core.thread_delete(sent.thread_id).await.unwrap();
+    let s = t
+        .core
+        .usage_summary(vec![], "2000-01-01".into(), "2999-12-31".into(), 0)
+        .await
+        .unwrap();
+    assert_eq!(s.rows[0].turns, 1, "usage stays after the thread is deleted");
+}
+
+#[tokio::test]
+async fn provider_failures_map_to_plan_codes() {
+    let t = TestCore::start().await;
+    let ev = subscribe(&t.core);
+    let pid = api_key(&t, "sk-ant-test-0123456789").await;
+    t.connector.push_turn(vec![
+        text("meio"),
+        Step::Error(ProviderError {
+            kind: ProviderErrorKind::Timeout,
+            status: None,
+            detail: String::new(),
+            retry_after_ms: None,
+        }),
+    ]);
+    let sent = t
+        .core
+        .chat_send(None, "x".into(), model(&pid, "claude-sonnet-5-5"), None)
+        .await
+        .unwrap();
+    let up = finished(&ev, &sent.task_id).await;
+    let e = up.error.unwrap();
+    assert_eq!((up.status, e.code.as_str()), (TaskStatus::Failed, "stream_interrupted"));
+    assert_eq!(e.params["vendor"], "anthropic");
+    assert_eq!(e.params["host"], "api.anthropic.com");
+    t.connector.push_turn(vec![Step::Event(ProviderEvent::Finish(FinishReason::ContentFilter))]);
+    let sent = t
+        .core
+        .chat_send(Some(sent.thread_id), "y".into(), model(&pid, "claude-sonnet-5-5"), None)
+        .await
+        .unwrap();
+    let up = finished(&ev, &sent.task_id).await;
+    assert_eq!(up.error.unwrap().code, "content_blocked");
+}
+
+#[tokio::test]
+async fn bad_input_is_refused_at_the_core() {
+    let t = TestCore::start().await;
+    let add = |key: &str, vendor| {
+        t.core
+            .provider_add_api_key(None, vendor, String::new(), None, key.into())
+    };
+    assert_eq!(add("short", Vendor::Openai).await.unwrap_err().params["field"], "key");
+    assert_eq!(add("with space key", Vendor::Openai).await.unwrap_err().params["field"], "key");
+    assert_eq!(add("sk-0123456789", Vendor::Ollama).await.unwrap_err().params["field"], "vendor");
+    assert_eq!(add("sk-0123456789", Vendor::OpenaiCompat).await.unwrap_err().code, "invalid_base_url");
+    let bad_url = t
+        .core
+        .provider_add_api_key(
+            None,
+            Vendor::OpenaiCompat,
+            String::new(),
+            Some("https://user:pw@x.example/v1".into()),
+            "sk-0123456789".into(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bad_url.code, "invalid_base_url");
+    let long_label = t
+        .core
+        .provider_add_api_key(None, Vendor::Openai, "l".repeat(101), None, "sk-0123456789".into())
+        .await
+        .unwrap_err();
+    assert_eq!(long_label.params["field"], "label");
+    let pid = local(&t).await;
+    let empty = t.core.chat_send(None, "  ".into(), model(&pid, "m"), None).await;
+    assert_eq!(empty.unwrap_err().params["field"], "text");
+    let unknown = t
+        .core
+        .chat_send(Some("thr_nope".into()), "oi".into(), model(&pid, "m"), None)
+        .await;
+    assert_eq!(unknown.unwrap_err().params["field"], "thread_id");
+    let bad_day = t.core.usage_summary(vec![], "2026-13-01".into(), "x".into(), 0).await;
+    assert_eq!(bad_day.unwrap_err().code, "invalid_params");
+    let bad_cursor = t.core.chat_history("thr_x".into(), Some("zz".into()), None).await;
+    assert_eq!(bad_cursor.unwrap_err().params["field"], "cursor");
+    for url in ["javascript:alert(1)", "https://u:p@x.example", "file:///etc/passwd"] {
+        assert_eq!(t.core.open_external(url).await.unwrap_err().code, "invalid_params", "{url}");
+    }
+}
+
+#[tokio::test]
+async fn open_external_and_remove_ask_the_host_first() {
+    let t = TestCore::start().await;
+    t.core.open_external("https://exаmple.com/a").await.unwrap(); // Cyrillic "а"
+    let asked = t.host.confirmations.lock().unwrap().pop().unwrap();
+    assert!(asked.contains("xn--"), "punycode host in the confirmation: {asked}");
+    assert_eq!(t.host.opened.lock().unwrap().len(), 1);
+
+    let pid = api_key(&t, "sk-ant-test-0123456789").await;
+    t.host.answer.store(false, Ordering::SeqCst);
+    assert_eq!(t.core.provider_remove(&pid).await.unwrap_err().code, "cancelled_by_user");
+    assert_eq!(t.core.provider_list().await.unwrap().len(), 1);
+    t.host.answer.store(true, Ordering::SeqCst);
+    t.core.provider_remove(&pid).await.unwrap();
+    assert!(t.core.provider_list().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn keys_are_tested_deduplicated_and_pasted_again() {
+    let t = TestCore::start().await;
+    let err = t
+        .core
+        .provider_add_api_key(None, Vendor::Openai, String::new(), None, "sk-invalid-0123456789".into())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "invalid_api_key");
+    assert!(t.core.provider_list().await.unwrap().is_empty(), "nothing saved");
+    let p = t
+        .core
+        .provider_add_api_key(None, Vendor::Openai, "Pessoal".into(), None, "sk-good-0123456789".into())
+        .await
+        .unwrap();
+    assert_eq!((p.row.status, p.key_hint.as_deref()), (ProviderStatus::Connected, Some("6789")));
+    let dup = t
+        .core
+        .provider_add_api_key(None, Vendor::Openai, String::new(), None, "sk-good-0123456789".into())
+        .await
+        .unwrap_err();
+    assert_eq!((dup.code.as_str(), dup.params["label"].as_str()), ("duplicate_provider", "Pessoal"));
+    // Same key again on the same provider (rotation) is fine; a new one too.
+    let again = t
+        .core
+        .provider_add_api_key(Some(p.row.id.clone()), Vendor::Openai, String::new(), None, "sk-new-0123456789xyz".into())
+        .await
+        .unwrap();
+    assert_eq!((again.row.id, again.key_hint.as_deref()), (p.row.id.clone(), Some("9xyz")));
+    let wrong_vendor = t
+        .core
+        .provider_add_api_key(Some(p.row.id), Vendor::Gemini, String::new(), None, "sk-x-0123456789".into())
+        .await;
+    assert_eq!(wrong_vendor.unwrap_err().params["field"], "vendor");
+}
+
+#[tokio::test]
+async fn lost_master_key_marks_providers_and_a_pasted_key_recovers() {
+    let keys = Arc::new(MemoryKeyStore::default());
+    let dir = temp_dir();
+    let pid = {
+        let t = TestCore::start_in(dir.clone(), keys.clone()).await;
+        api_key(&t, "sk-ant-test-0123456789").await
+    };
+    keys.clear();
+    let t = TestCore::start_in(dir.clone(), keys.clone()).await;
+    assert_eq!(t.core.vault_status().state, VaultState::KeyLost);
+    let p = &t.core.provider_list().await.unwrap()[0];
+    assert_eq!(p.row.status, ProviderStatus::KeyLost);
+    let ev = subscribe(&t.core);
+    let err = t
+        .core
+        .chat_send(None, "oi".into(), model(&pid, "claude-sonnet-5-5"), None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "key_lost");
+    let p = t
+        .core
+        .provider_add_api_key(Some(pid.clone()), Vendor::Anthropic, String::new(), None, "sk-ant-again-0123456789".into())
+        .await
+        .unwrap();
+    assert_eq!(p.row.status, ProviderStatus::Connected);
+    assert_eq!(t.core.vault_status().state, VaultState::Unlocked);
+    assert!(ev.lock().unwrap().iter().any(|e| e.topic == "vault.status"));
+    drop(t);
+    // The new key version survives a restart.
+    let t = TestCore::start_in(dir.clone(), keys).await;
+    assert_eq!(t.core.vault_status().state, VaultState::Unlocked);
+    assert_eq!(t.core.provider_list().await.unwrap()[0].row.status, ProviderStatus::Connected);
+    drop(t);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_silent_keyring_never_gets_a_new_key() {
+    let keys = Arc::new(MemoryKeyStore::default());
+    keys.unavailable.store(true, Ordering::SeqCst);
+    let dir = temp_dir();
+    let t = TestCore::start_in(dir.clone(), keys.clone()).await;
+    assert_eq!(t.core.vault_status().state, VaultState::KeyringUnavailable);
+    let err = t
+        .core
+        .provider_add_api_key(None, Vendor::Openai, String::new(), None, "sk-good-0123456789".into())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "vault_locked");
+    keys.unavailable.store(false, Ordering::SeqCst);
+    assert_eq!(t.core.vault_refresh().await.unwrap().state, VaultState::Unlocked);
+    drop(t);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+async fn password_core(dir: &std::path::Path) -> Arc<Core> {
+    Core::start(CoreConfig {
+        data_dir: dir.to_owned(),
+        master_key: MasterKeySource::Password,
+        key_store: None,
+        host: FakeHost::new(true),
+        connector: Arc::new(FakeConnector::new()),
+        redactor: Redactor::new(),
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn password_mode_creates_locks_backs_off_and_unlocks() {
+    let dir = temp_dir();
+    {
+        let core = password_core(&dir).await;
+        assert_eq!(core.vault_status().state, VaultState::NeedsPassword);
+        let weak = core.vault_set_password("curta".into()).await.unwrap_err();
+        assert_eq!(weak.code, "weak_password");
+        let s = core.vault_set_password("cavalo correto bateria".into()).await.unwrap();
+        assert_eq!((s.state, s.source.as_str()), (VaultState::Unlocked, "password"));
+        core.provider_add_api_key(None, Vendor::Openai, String::new(), None, "sk-good-0123456789".into())
+            .await
+            .unwrap();
+    }
+    let core = password_core(&dir).await;
+    assert_eq!(core.vault_status().state, VaultState::Locked);
+    let p = core.provider_list().await.unwrap().remove(0);
+    let err = core
+        .chat_send(None, "oi".into(), model(&p.row.id, "gpt-6-luna"), None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "vault_locked");
+    let wrong = core.vault_unlock("senha errada demais".into()).await.unwrap_err();
+    assert_eq!((wrong.code.as_str(), wrong.params["retry_after_seconds"].as_str()), ("wrong_password", "1"));
+    // Inside the wait even the right password is refused at once.
+    let early = core.vault_unlock("cavalo correto bateria".into()).await.unwrap_err();
+    assert_eq!(early.code, "wrong_password");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let s = core.vault_unlock("cavalo correto bateria".into()).await.unwrap();
+    assert_eq!(s.state, VaultState::Unlocked);
+    assert_eq!(core.provider_list().await.unwrap()[0].row.status, ProviderStatus::Connected);
+    drop(core);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn local_servers_of_other_users_need_a_confirmation() {
+    let t = TestCore::start().await;
+    let ev = subscribe(&t.core);
+    t.connector.set_local_owner(SocketOwner::OtherUser);
+    let p = t.core.provider_detect_local(None).await.unwrap().remove(0);
+    assert_eq!(p.row.status, ProviderStatus::Detected);
+    let err = t
+        .core
+        .chat_send(None, "oi".into(), model(&p.row.id, "m"), None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "local_unconfirmed");
+    let p = t.core.provider_test(&p.row.id).await.unwrap();
+    assert_eq!(p.row.status, ProviderStatus::Connected);
+    let sent = t.core.chat_send(None, "oi".into(), model(&p.row.id, "m"), None).await.unwrap();
+    assert_eq!(finished(&ev, &sent.task_id).await.status, TaskStatus::Done);
+
+    // Connected without asking (same user), then the socket changes hands.
+    let t = TestCore::start().await;
+    let ev = subscribe(&t.core);
+    let pid = local(&t).await;
+    t.connector.set_local_owner(SocketOwner::OtherUser);
+    let sent = t.core.chat_send(None, "oi".into(), model(&pid, "m"), None).await.unwrap();
+    let up = finished(&ev, &sent.task_id).await;
+    assert_eq!(up.error.unwrap().code, "local_unconfirmed");
+    assert_eq!(t.core.provider_list().await.unwrap()[0].row.status, ProviderStatus::Detected);
+}
+
+/// Req. 10: a key that reaches the logs, an error, an event and the database
+/// in clear never shows up in any of them. (M1 has no export.)
+#[tokio::test]
+async fn canary_secret_never_leaves_the_core() {
+    const CANARY: &str = "sk-canary-0123456789abcdef";
+    const BAD: &str = "sk-invalid-canary-0123456789";
+    let t = TestCore::start().await;
+    let logs = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let (l, r) = (logs.clone(), t.core.redactor().clone());
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || {
+            r.writer(LogBuf(l.clone()))
+        })
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let ev = subscribe(&t.core);
+
+    let err = t
+        .core
+        .provider_add_api_key(None, Vendor::Openai, String::new(), None, BAD.into())
+        .await
+        .unwrap_err();
+    let pid = api_key(&t, CANARY).await;
+    t.connector.push_turn(vec![
+        text(&format!("{} aqui: {CANARY}", long('a'))),
+        Step::Sleep(Duration::from_millis(30)),
+        text(&format!("e partida: {}", &CANARY[..10])),
+        text(&format!("{} {}", &CANARY[10..], long('b'))),
+        Step::Error(ProviderError {
+            kind: ProviderErrorKind::Network,
+            status: None,
+            detail: format!("connection reset, key {CANARY}"),
+            retry_after_ms: None,
+        }),
+    ]);
+    let sent = t
+        .core
+        .chat_send(None, format!("minha chave é {CANARY}"), model(&pid, "claude-sonnet-5-5"), None)
+        .await
+        .unwrap();
+    let up = finished(&ev, &sent.task_id).await;
+    tracing::warn!("raw log line with {CANARY} and {BAD}");
+    let history = t.core.chat_history(sent.thread_id.clone(), None, None).await.unwrap();
+
+    let mut outputs = vec![
+        ("ipc error", serde_json::to_string(&err).unwrap()),
+        ("turn error", serde_json::to_string(&up).unwrap()),
+        ("events", serde_json::to_string(&*ev.lock().unwrap()).unwrap()),
+        ("logs", String::from_utf8_lossy(&logs.lock().unwrap()).into_owned()),
+        ("agent message", history.items[1].body.text.clone()),
+    ];
+    for f in ["oly.db", "oly.db-wal"] {
+        if let Ok(bytes) = std::fs::read(t.dir.join(f)) {
+            outputs.push((f, String::from_utf8_lossy(&bytes).into_owned()));
+        }
+    }
+    assert!(outputs[3].1.contains("[REDACTED]"), "the log line went through the redactor");
+    for (what, out) in outputs {
+        for secret in [CANARY, BAD, &CANARY[4..20]] {
+            assert!(!out.contains(secret), "{what} leaks the canary: {out}");
+        }
+    }
+    // A known key typed into the chat is stored and sent to the model redacted.
+    assert_eq!(history.items[0].body.text, "minha chave é [REDACTED]");
+    assert!(t.connector.requests()[0].messages[0].text.ends_with("[REDACTED]"));
+}
+
+#[derive(Clone)]
+struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}

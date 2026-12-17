@@ -17,3 +17,11 @@ unsafe_code = "deny"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# Argon2id (64 MiB, t=3) takes seconds unoptimised: keep `vault.unlock` usable in
+# debug builds and tests.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

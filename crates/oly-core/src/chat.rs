@@ -1,0 +1,574 @@
+//! Conversations and the turn (HUB-01, HUB-05, CUS-01, CUS-02).
+
+use std::sync::{Arc, Mutex};
+
+use oly_agents::native::{self, TurnEnd, TurnOutcome};
+use oly_catalog::cost_musd;
+use oly_domain::events::{
+    EventData, StreamBatch, StreamKind, TaskStatus, TaskUpdate, UsageRecord,
+};
+use oly_domain::{ApiError, ModelRef, ProviderKind, ProviderStatus, ReasoningEffort};
+use oly_providers::{ChatMessage, Role, TurnRequest};
+use oly_store::repo::{Page, agents, messages, tasks, threads, usage};
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
+
+use crate::connector::{SocketOwner, provider_error};
+use crate::{Core, iso, new_id, now_iso, store_err};
+
+/// What `chat.send` returns.
+#[derive(Debug, Clone)]
+pub struct Sent {
+    pub task_id: String,
+    pub thread_id: String,
+    /// The user message.
+    pub message_id: String,
+    /// The agent message, saved now with status `running` and filled at the end.
+    pub agent_message_id: String,
+}
+
+/// A turn in flight: its thread, its cancel token and what was sent so far
+/// (redacted), so `chat.history` shows the partial answer.
+pub(crate) struct Running {
+    thread_id: String,
+    token: CancellationToken,
+    partial: Arc<Mutex<(String, String)>>,
+}
+
+/// `max_tokens` when the catalog has none for the model (plan §4: always sent).
+const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 8_192;
+
+/// Longest user message accepted (characters).
+const MAX_TEXT: usize = 100_000;
+
+impl Core {
+    /// `chat.send`: saves the user message and a running task, then runs the
+    /// turn in its own task; the answer arrives as events (plan §3).
+    pub async fn chat_send(
+        self: &Arc<Self>,
+        thread_id: Option<String>,
+        text: String,
+        model: ModelRef,
+        reasoning: Option<ReasoningEffort>,
+    ) -> Result<Sent, ApiError> {
+        if text.trim().is_empty() || text.chars().count() > MAX_TEXT {
+            return Err(ApiError::new("invalid_params").with_param("field", "text"));
+        }
+        // A known key pasted into the chat is neither stored nor sent to a model (req. 8).
+        let text = self.redactor.redact(&text);
+        let p = self.provider(&model.provider_id).await?;
+        match p.status {
+            ProviderStatus::Detected => return Err(ApiError::new("local_unconfirmed")),
+            ProviderStatus::KeyLost => return Err(ApiError::new("key_lost")),
+            _ => {}
+        }
+        if p.secret_id.is_some() {
+            self.vault.keys()?;
+        }
+        let (task_id, message_id, agent_message_id) = (new_id("tsk"), new_id("msg"), new_id("msg"));
+        let new_thread = thread_id.is_none();
+        let thread_id = thread_id.unwrap_or_else(|| new_id("thr"));
+        let token = CancellationToken::new();
+        {
+            let mut turns = self.turns.lock().unwrap();
+            if turns.values().any(|r| r.thread_id == thread_id) {
+                return Err(ApiError::new("thread_busy"));
+            }
+            turns.insert(
+                task_id.clone(),
+                Running {
+                    thread_id: thread_id.clone(),
+                    token: token.clone(),
+                    partial: Arc::default(),
+                },
+            );
+        }
+        let saved = {
+            let (thr, tsk, msg, agent_msg) = (
+                thread_id.clone(),
+                task_id.clone(),
+                message_id.clone(),
+                agent_message_id.clone(),
+            );
+            let title: String = text.chars().take(80).collect();
+            let input = json!({"model": &model, "reasoning": reasoning});
+            let running = turn_json(&task_id, &model, reasoning, TaskStatus::Running, p.billing);
+            self.store
+                .write(move |tx| {
+                    if new_thread {
+                        threads::create(tx, &thr, agents::DEFAULT_ID)?;
+                    } else {
+                        let exists: bool = tx.query_row(
+                            "SELECT EXISTS (SELECT 1 FROM threads WHERE id = ?1)",
+                            [&thr],
+                            |r| r.get(0),
+                        )?;
+                        if !exists {
+                            return Err(rusqlite::Error::InvalidParameterName("thread_id".into()));
+                        }
+                    }
+                    messages::insert(
+                        tx,
+                        &messages::NewMessage {
+                            id: msg,
+                            thread_id: thr.clone(),
+                            role: messages::Role::User,
+                            body: messages::MessageBody::text(text),
+                        },
+                    )?;
+                    messages::insert(
+                        tx,
+                        &messages::NewMessage {
+                            id: agent_msg,
+                            thread_id: thr.clone(),
+                            role: messages::Role::Agent,
+                            body: messages::MessageBody {
+                                turn: Some(running),
+                                ..messages::MessageBody::text("")
+                            },
+                        },
+                    )?;
+                    tasks::insert(
+                        tx,
+                        &tasks::NewTask {
+                            id: tsk,
+                            agent_id: agents::DEFAULT_ID.into(),
+                            thread_id: Some(thr),
+                            title,
+                            input,
+                            status: TaskStatus::Running,
+                        },
+                    )
+                })
+                .await
+        };
+        if let Err(e) = saved {
+            self.turns.lock().unwrap().remove(&task_id);
+            return Err(store_err(e));
+        }
+        let core = self.clone();
+        let sent = Sent {
+            task_id,
+            thread_id,
+            message_id,
+            agent_message_id,
+        };
+        let s = sent.clone();
+        tokio::spawn(async move { core.run(s, model, reasoning, token).await });
+        Ok(sent)
+    }
+
+    pub async fn chat_history(
+        &self,
+        thread_id: String,
+        cursor: Option<String>,
+        limit: Option<u32>,
+    ) -> Result<Page<messages::MessageRow>, ApiError> {
+        let limit = oly_store::repo::page_limit(limit);
+        let mut page = self
+            .store
+            .read(move |c| messages::page(c, &thread_id, cursor.as_deref(), limit))
+            .await
+            .map_err(store_err)?;
+        let turns = self.turns.lock().unwrap();
+        for m in &mut page.items {
+            let task = m.body.turn.as_ref().and_then(|t| t["task_id"].as_str());
+            if let Some(r) = task.and_then(|t| turns.get(t)) {
+                let partial = r.partial.lock().unwrap();
+                m.body.text.clone_from(&partial.0);
+                m.body.reasoning_text = (!partial.1.is_empty()).then(|| partial.1.clone());
+            }
+        }
+        drop(turns);
+        Ok(page)
+    }
+
+    pub async fn thread_list(
+        &self,
+        cursor: Option<String>,
+        limit: Option<u32>,
+    ) -> Result<Page<threads::ThreadRow>, ApiError> {
+        let limit = oly_store::repo::page_limit(limit);
+        self.store
+            .read(move |c| threads::list_page(c, cursor.as_deref(), limit))
+            .await
+            .map_err(store_err)
+    }
+
+    pub async fn thread_rename(&self, id: String, title: String) -> Result<(), ApiError> {
+        let title = title.trim().to_owned();
+        if title.is_empty() || title.chars().count() > 100 {
+            return Err(ApiError::new("invalid_params").with_param("field", "title"));
+        }
+        let found = self
+            .store
+            .write(move |tx| threads::rename(tx, &id, &title))
+            .await
+            .map_err(store_err)?;
+        found.then_some(()).ok_or_else(thread_not_found)
+    }
+
+    /// Refused while a turn runs (`thread_busy`); usage records stay.
+    pub async fn thread_delete(&self, id: String) -> Result<(), ApiError> {
+        if self.turns.lock().unwrap().values().any(|r| r.thread_id == id) {
+            return Err(ApiError::new("thread_busy"));
+        }
+        let found = self
+            .store
+            .write(move |tx| threads::delete(tx, &id))
+            .await
+            .map_err(store_err)?;
+        found.then_some(()).ok_or_else(thread_not_found)
+    }
+
+    /// `task.cancel`: a finished or unknown task is a no-op.
+    pub fn task_cancel(&self, task_id: &str) {
+        if let Some(r) = self.turns.lock().unwrap().get(task_id) {
+            r.token.cancel();
+        }
+    }
+
+    pub async fn usage_summary(
+        &self,
+        group_by: Vec<usage::Group>,
+        from: String,
+        to: String,
+        utc_offset_minutes: i32,
+    ) -> Result<usage::Summary, ApiError> {
+        self.store
+            .read(move |c| usage::summary(c, &group_by, &from, &to, utc_offset_minutes))
+            .await
+            .map_err(store_err)
+    }
+
+    /// The turn: history, provider, stream, then one transaction with the agent
+    /// message, the task status and the usage event; events last.
+    async fn run(
+        self: Arc<Self>,
+        sent: Sent,
+        model: ModelRef,
+        reasoning: Option<ReasoningEffort>,
+        token: CancellationToken,
+    ) {
+        let topic = format!("task.stream:{}", sent.task_id);
+        let p = self.provider(&model.provider_id).await;
+        let outcome = match &p {
+            Ok(p) => self.stream_turn(p, &sent, &model, reasoning, &token, &topic).await,
+            Err(e) => Err(e.clone()),
+        };
+        let (out, status, error) = match outcome {
+            Ok(out) => {
+                let (status, error) = match &out.end {
+                    TurnEnd::Done => (TaskStatus::Done, None),
+                    TurnEnd::Cancelled => (TaskStatus::Cancelled, None),
+                    TurnEnd::ContentBlocked => {
+                        (TaskStatus::Failed, Some(ApiError::new("content_blocked")))
+                    }
+                    TurnEnd::Failed {
+                        error,
+                        after_first_byte,
+                    } => {
+                        let p = p.as_ref().expect("streamed, so the provider exists");
+                        let mut cx = self.error_context(p);
+                        cx.after_first_byte = *after_first_byte;
+                        tracing::warn!(
+                            status = ?error.status,
+                            detail = %self.redactor.redact(&error.detail),
+                            "turn failed"
+                        );
+                        let mut e = provider_error(error, &cx);
+                        if e.code == "model_not_found" {
+                            e = e.with_param("model", &model.model_id);
+                        }
+                        (TaskStatus::Failed, Some(e))
+                    }
+                };
+                (Some(out), status, error)
+            }
+            Err(e) => (None, TaskStatus::Failed, Some(e)),
+        };
+        let error = error.map(|e| self.redactor.redact_error(e));
+        if let (Some(e), Ok(p)) = (&error, &p)
+            && e.code == "local_unreachable"
+        {
+            let _ = self
+                .set_status(&p.id, ProviderStatus::Error, Some(e.code.clone()))
+                .await;
+        }
+        self.finish(sent, model, reasoning, p.ok(), out, status, error)
+            .await;
+        self.hub.forget(&topic);
+    }
+
+    async fn stream_turn(
+        &self,
+        p: &oly_store::repo::providers::Provider,
+        sent: &Sent,
+        model: &ModelRef,
+        reasoning: Option<ReasoningEffort>,
+        token: &CancellationToken,
+        topic: &str,
+    ) -> Result<TurnOutcome, ApiError> {
+        // D6: a server confirmed only by its socket UID is checked again each turn.
+        if p.kind == ProviderKind::Local && p.config["confirmed"] != "user" {
+            let owner = self
+                .connector
+                .local_owner(p.base_url.as_deref().unwrap_or_default())
+                .await;
+            if owner != SocketOwner::SameUser {
+                self.set_status(&p.id, ProviderStatus::Detected, None).await?;
+                return Err(ApiError::new("local_unconfirmed"));
+            }
+        }
+        let (client, _) = self.client(p).await?;
+        let messages = self.history(&sent.thread_id).await?;
+        let max_output_tokens = self
+            .catalog
+            .model_meta(p.vendor, &model.model_id)
+            .and_then(|m| m.max_output)
+            .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
+        let req = TurnRequest {
+            model: model.model_id.clone(),
+            system: None,
+            messages,
+            max_output_tokens: Some(max_output_tokens),
+            reasoning,
+        };
+        let task_id = sent.task_id.clone();
+        let partial = self
+            .turns
+            .lock()
+            .unwrap()
+            .get(&task_id)
+            .map(|r| r.partial.clone())
+            .unwrap_or_default();
+        Ok(native::run_turn(&*client, req, token, &self.redactor, |b| {
+            {
+                let mut partial = partial.lock().unwrap();
+                for d in &b.deltas {
+                    match d.kind {
+                        StreamKind::Reasoning => partial.1.push_str(&d.text),
+                        _ => partial.0.push_str(&d.text),
+                    }
+                }
+            }
+            self.hub.publish(
+                topic,
+                iso(b.first_at),
+                EventData::TaskStream(StreamBatch {
+                    task_id: task_id.clone(),
+                    deltas: b.deltas,
+                }),
+            );
+        })
+        .await)
+    }
+
+    /// Whole thread, oldest first, text only (M1: no compaction).
+    async fn history(&self, thread_id: &str) -> Result<Vec<ChatMessage>, ApiError> {
+        let thread_id = thread_id.to_owned();
+        self.store
+            .read(move |c| {
+                let mut pages = Vec::new();
+                let mut cursor = None;
+                loop {
+                    let page = messages::page(c, &thread_id, cursor.as_deref(), 200)?;
+                    pages.push(page.items);
+                    match page.next_cursor {
+                        Some(next) => cursor = Some(next),
+                        None => break,
+                    }
+                }
+                Ok(pages
+                    .into_iter()
+                    .rev()
+                    .flatten()
+                    // A failed or empty turn has nothing to replay.
+                    .filter(|m| !m.body.text.is_empty())
+                    .map(|m| ChatMessage {
+                        role: match m.role {
+                            messages::Role::User => Role::User,
+                            messages::Role::Agent => Role::Assistant,
+                        },
+                        text: m.body.text,
+                    })
+                    .collect())
+            })
+            .await
+            .map_err(store_err)
+    }
+
+    fn error_context(&self, p: &oly_store::repo::providers::Provider) -> crate::connector::ErrorContext {
+        crate::connector::ErrorContext {
+            vendor: p.vendor,
+            host: self
+                .connector
+                .endpoint(p.vendor, p.base_url.as_deref())
+                .map(|e| e.host)
+                .unwrap_or_default(),
+            local: p.kind == ProviderKind::Local,
+            adding: false,
+            after_first_byte: false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish(
+        &self,
+        sent: Sent,
+        model: ModelRef,
+        reasoning: Option<ReasoningEffort>,
+        p: Option<oly_store::repo::providers::Provider>,
+        out: Option<TurnOutcome>,
+        status: TaskStatus,
+        error: Option<ApiError>,
+    ) {
+        let usage = out.as_ref().and_then(|o| o.usage);
+        let duration_ms = out
+            .as_ref()
+            .map_or(0, |o| u32::try_from(o.duration.as_millis()).unwrap_or(u32::MAX));
+        let billing = p.as_ref().map_or(oly_domain::Billing::Metered, |p| p.billing);
+        let price = p
+            .as_ref()
+            .and_then(|p| self.catalog.price(p.vendor, &model.model_id));
+        // Never invented (CUS-02): no usage or no price → no cost.
+        let cost = usage.zip(price).and_then(|(u, pr)| cost_musd(&u, &pr));
+        let price_version = price.map(|_| self.catalog.version().to_owned());
+        let at = now_iso();
+        let usage_id = new_id("use");
+        let agent_msg = sent.agent_message_id.clone();
+        let mut turn = turn_json(&sent.task_id, &model, reasoning, status, billing);
+        turn["error"] = json!(error);
+        turn["usage"] = json!(usage);
+        turn["est_cost_musd"] = json!(cost.and_then(|c| u32::try_from(c).ok()));
+        turn["price_version"] = json!(price_version);
+        turn["duration_ms"] = json!(duration_ms);
+        let (text, reasoning_text) = out
+            .map(|o| (o.text, (!o.reasoning.is_empty()).then_some(o.reasoning)))
+            .unwrap_or_default();
+        let new_usage = match (usage, &p) {
+            (Some(u), Some(p)) => Some(usage::NewUsage {
+                id: usage_id.clone(),
+                at: at.clone(),
+                provider_id: p.id.clone(),
+                vendor: p.vendor,
+                model_id: model.model_id.clone(),
+                billing,
+                agent_id: Some(agents::DEFAULT_ID.into()),
+                task_id: Some(sent.task_id.clone()),
+                usage: u,
+                duration_ms,
+                est_cost_musd: cost,
+                price_version: price_version.clone(),
+            }),
+            _ => None,
+        };
+        let recorded = new_usage.is_some();
+        let (tsk, msg, code) = (
+            sent.task_id.clone(),
+            agent_msg.clone(),
+            error.as_ref().map(|e| e.code.clone()),
+        );
+        let body = messages::MessageBody {
+            v: messages::BODY_VERSION,
+            text,
+            reasoning_text,
+            turn: Some(turn),
+        };
+        let saved = self
+            .store
+            .write(move |tx| {
+                set_body(tx, &msg, &body)?;
+                tasks::set_status(tx, &tsk, status, code.as_deref(), None)?;
+                if let Some(u) = &new_usage {
+                    usage::insert(tx, u)?;
+                }
+                Ok(())
+            })
+            .await;
+        self.turns.lock().unwrap().remove(&sent.task_id);
+        let (status, message_id, error) = match saved {
+            Ok(()) => (status, Some(agent_msg), error),
+            Err(e) => (TaskStatus::Failed, None, Some(store_err(e))),
+        };
+        self.hub.publish(
+            "task.updated",
+            now_iso(),
+            EventData::TaskUpdated(TaskUpdate {
+                task_id: sent.task_id.clone(),
+                thread_id: sent.thread_id,
+                status,
+                message_id,
+                error,
+            }),
+        );
+        if recorded && let (Some(u), Some(p)) = (usage, p) {
+            self.hub.publish(
+                "usage.recorded",
+                at.clone(),
+                EventData::UsageRecorded(UsageRecord {
+                    id: usage_id,
+                    at,
+                    model,
+                    billing: p.billing,
+                    usage: u,
+                    duration_ms,
+                    est_cost_musd: cost.and_then(|c| u32::try_from(c).ok()),
+                    price_version,
+                }),
+            );
+        }
+    }
+}
+
+/// The `oly_api::Turn` fields, as `messages.body.turn` (the store keeps it as JSON).
+fn turn_json(
+    task_id: &str,
+    model: &ModelRef,
+    reasoning: Option<ReasoningEffort>,
+    status: TaskStatus,
+    billing: oly_domain::Billing,
+) -> serde_json::Value {
+    json!({
+        "task_id": task_id,
+        "model": model,
+        "reasoning": reasoning,
+        "status": status,
+        "error": null,
+        "usage": null,
+        "billing": billing,
+        "est_cost_musd": null,
+        "price_version": null,
+        "duration_ms": 0,
+    })
+}
+
+/// shortcut: `oly_store::repo::messages` has no update; move these two there.
+fn set_body(
+    tx: &rusqlite::Connection,
+    id: &str,
+    body: &messages::MessageBody,
+) -> rusqlite::Result<()> {
+    let body = serde_json::to_string(body)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    tx.execute(
+        "UPDATE messages SET body = ?2 WHERE id = ?1",
+        rusqlite::params![id, body],
+    )
+    .map(drop)
+}
+
+/// At start, before any turn: agent messages left `running` by a crash become
+/// `failed` with `interrupted`, like their tasks (`fail_running_at_start`).
+pub(crate) fn fail_running_messages(tx: &rusqlite::Connection) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE messages SET body = json_set(body, '$.turn.status', 'failed',
+             '$.turn.error', json(?1))
+         WHERE role = 'agent' AND json_extract(body, '$.turn.status') = 'running'",
+        [serde_json::to_string(&ApiError::new("interrupted")).unwrap_or_default()],
+    )
+}
+
+fn thread_not_found() -> ApiError {
+    ApiError::new("not_found").with_param("kind", "thread")
+}
