@@ -202,11 +202,8 @@ pub(crate) async fn status_error(
     {
         Ok(body) => body.unwrap_or_default(),
         Err(_) => {
-            let mut e = err(
-                ProviderErrorKind::Timeout,
-                Some(status),
-                "error body stalled",
-            );
+            // Keep the status's own kind (401 stays Auth, never retried).
+            let mut e = err(kind_for(Some(status), "", ""), Some(status), "error body stalled");
             e.retry_after_ms = retry_after;
             return e;
         }

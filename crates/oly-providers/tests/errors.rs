@@ -237,11 +237,21 @@ async fn stalled_error_body_times_out() {
     };
     let started = Instant::now();
     let (e, n) = first_error(Vendor::Openai, vec![stalled]).await;
-    assert_eq!((e.kind, e.status), (K::Timeout, Some(503)));
+    assert_eq!((e.kind, e.status), (K::Overloaded, Some(503)));
     assert_eq!(e.detail.redact_with(str::to_owned), "error body stalled");
     // Retried as a 5xx (the request was refused), each read bounded by the idle time.
     assert_eq!(n, 3);
     assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn stalled_auth_error_body_keeps_auth_and_is_not_retried() {
+    let stalled = Reply {
+        hang: true,
+        ..Reply::json(401, "{\"error\":").header("content-length", "1000")
+    };
+    let (e, n) = first_error(Vendor::Openai, vec![stalled]).await;
+    assert_eq!((e.kind, e.status, n), (K::Auth, Some(401), 1));
 }
 
 #[tokio::test]
