@@ -123,15 +123,15 @@ function Rail() {
         <a
           href={`#/${r.page}`}
           aria-current={active ? "page" : undefined}
-          aria-label={t(label)}
           className={cn(
             "flex w-16 flex-col items-center gap-1 rounded-md py-2 text-xs text-muted hover:bg-background",
             active && "bg-accent-soft text-primary hover:bg-accent-soft",
           )}
         >
           <Icon aria-hidden className="size-5" />
-          {/* Rail texts carry soft hyphens where a word is wider than the rail; the link keeps the plain name. */}
-          <span aria-hidden className="max-w-full text-center leading-tight max-[719px]:hidden">
+          {/* The visible text is the name (no aria-label to disagree with it, WCAG 2.5.3); soft hyphens
+              only break words wider than the rail. Under 720 px it stays for screen readers only. */}
+          <span className="max-w-full text-center leading-tight max-[719px]:sr-only">
             {t(`${label}.rail`)}
           </span>
         </a>
