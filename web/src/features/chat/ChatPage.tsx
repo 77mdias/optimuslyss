@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useReducer, useRef, useState, type ReactNode } from "react";
 import { ArrowDown } from "lucide-react";
-import type { ApiError, ChatSent, Message, ModelRef, ReasoningEffort } from "../../api/bindings";
+import type { ApiError, Message, ModelRef, ReasoningEffort } from "../../api/bindings";
 import { asApiError, findModel, isUsable, useCore, useCoreEvent, usableModels } from "../../core/core";
 import { errorText, useT } from "../../i18n";
 import { setPrefs, usePrefs } from "../../lib/prefs";
@@ -140,8 +140,7 @@ function Conversation({ id }: { id?: string }) {
     const reasoning = m?.reasoning_levels.length ? (same(ref, model) ? level : m.default_reasoning) : null;
     setSendError(undefined);
     try {
-      // `text` (as saved, redacted) is in the core's ChatSent since #29; read here until main's bindings have it.
-      const r: ChatSent & { text?: string | null } = await core.api.chatSend({ thread_id: id ?? null, text, model: ref, reasoning });
+      const r = await core.api.chatSend({ thread_id: id ?? null, text, model: ref, reasoning });
       setLastModel(ref);
       const now = new Date().toISOString();
       const provider = core.providers?.find((p) => p.id === ref.provider_id);

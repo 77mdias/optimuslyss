@@ -657,9 +657,8 @@ export class MockTransport implements Transport {
     };
     thread.messages.push(message);
     this.#run(task_id, thread, message, a);
-    // As the core since #29: the text as saved, redacted (typed with the field until main has it).
-    const sent: ChatSent & { text: string } = { task_id, thread_id: thread.summary.id, message_id: user.id, text };
-    return sent;
+    // As the core: the text as saved, with known keys already [REDACTED].
+    return { task_id, thread_id: thread.summary.id, message_id: user.id, text };
   }
 
   #run(task_id: string, thread: Thread, message: Message, a: ChatSendParams) {
