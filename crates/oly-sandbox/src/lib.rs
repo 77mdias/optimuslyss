@@ -222,8 +222,7 @@ pub const BASE_ENV: &[&str] = &[
 
 /// `PATH` without empty, relative or missing entries and without any entry
 /// inside a folder the agent can write, where it could plant a `git`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn safe_path(path: &std::ffi::OsStr, writable: &[PathBuf]) -> std::ffi::OsString {
+pub fn safe_path(path: &std::ffi::OsStr, writable: &[PathBuf]) -> std::ffi::OsString {
     let kept = std::env::split_paths(path).filter(|dir| {
         dir.is_absolute()
             && dir.is_dir()
