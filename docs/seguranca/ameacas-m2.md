@@ -161,7 +161,7 @@ Formato: **ID · título** · STRIDE · probabilidade / impacto · **severidade*
 
 **A-12 · Fadiga e "sempre permitir" amplo demais** · E · Alta / Alto · **Alta** · nova-frontend + kepler-backend
 - Mitigação:
-  1. "Sempre permitir" vira `grant` de `origin = user` pelo fluxo ★ (`agent.grants_put`) e é **por prefixo de `argv`** (`git status`, `cargo test`), nunca curinga e nunca para interpretadores e trampolins (`bash`, `sh`, `zsh`, `python`, `node`, `npx`, `env`, `xargs`, `find -exec`, `git -c`, `ssh`), que pedem a cada vez. Escrita "sempre" vale para uma pasta, nunca para a raiz do usuário (`~`) nem para `/`.
+  1. "Sempre permitir" vira `grant` de `origin = user` pelo fluxo ★ (`agent.grants_put`) e é **por prefixo de `argv`** (`git status`, `cargo test`), nunca curinga, nunca de uma palavra só (salvo uma lista fechada de leitura, como `ls` e `cat`) e nunca para interpretadores e trampolins (`bash`, `sh`, `zsh`, `python`, `py`, `ipython`, `node`, `npx`, `perl`, `ruby`, `awk`, `sed` sem `--sandbox`, `make`, `pnpm dlx`, `npm exec`, `uv run`, `go run`, `env`, `xargs`, `find -exec`, `git -c`, `ssh`; lista completa no plano, §1 (b1)), que pedem a cada vez. Embrulhos (`nice`, `timeout`, `nohup`, `stdbuf`, `busybox`) são desembrulhados e o comando de dentro é o que conta. Escrita "sempre" vale para uma pasta, nunca para a raiz do usuário (`~`) nem para `/`.
   2. Não existe "aprovar todas". Pedidos iguais da mesma tarefa se agrupam num cartão com contagem.
   3. Mais de 10 pedidos pendentes na tarefa, ou 30 em 10 minutos, pausam a tarefa (`paused`) em vez de continuar pedindo.
   4. **Tempo:** pendente expira em 15 minutos (configurável), e expirada vale como recusa; nada é aprovado por tempo.

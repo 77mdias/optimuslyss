@@ -256,7 +256,7 @@ fn taint_turns_auto_approved_actions_into_asks() {
     let mut r = rules();
     r.always = vec![AlwaysRule {
         action: ApprovalAction::ExecUnlisted,
-        scope: "make".into(),
+        scope: "cargo build".into(),
     }];
     let delete = Request::Delete {
         path: Path::new("/inst/agents/a/work/x"),
@@ -268,14 +268,14 @@ fn taint_turns_auto_approved_actions_into_asks() {
     };
     // Clean task: all of these run without asking.
     assert_eq!(exec(&r, "git status", false, CLEAN), Decision::Allow);
-    assert_eq!(exec(&r, "make", false, CLEAN), Decision::Allow);
+    assert_eq!(exec(&r, "cargo build", false, CLEAN), Decision::Allow);
     assert_eq!(decide(&r, &delete, CLEAN), Decision::Allow);
     assert_eq!(write(&r, "/home/u/proj/a", CLEAN), Decision::Allow);
     assert_eq!(decide(&r, &mcp(false), CLEAN), Decision::Allow);
 
     let tainted = [
         exec(&r, "git status", false, TAINTED),
-        exec(&r, "make", false, TAINTED),
+        exec(&r, "cargo build", false, TAINTED),
         decide(&r, &delete, TAINTED),
         write(&r, "/home/u/proj/a", TAINTED),
         decide(&r, &mcp(false), TAINTED),
@@ -442,5 +442,129 @@ fn broad_patterns_are_refused() {
     }
     for p in ["git status", "cargo test", "pnpm test", "ls", "find ."] {
         assert_eq!(check_pattern(p), Ok(()), "{p:?}");
+    }
+}
+
+/// Review of PR #41: wrappers hid the always-ask list, and more interpreters.
+#[test]
+fn wrappers_are_unwrapped_and_interpreters_ask() {
+    let mut r = rules();
+    for cmd in [
+        "nice rm -rf proj",
+        "nice -n 5 rm x",
+        "timeout 9 git push --force",
+        "timeout -s KILL 9 nice -10 git clean -fdx",
+        "stdbuf -o L rm x",
+        "nohup rm x",
+        "busybox rm -rf x",
+        "busybox sh -c true",
+        "timeout 5 bash -c true",
+        "perl -e 1",
+        "ruby -e 1",
+        "awk BEGIN{}",
+        "sed -n 1p f",
+        "make",
+        "make test",
+        "py x.py",
+        "ipython",
+        "pnpm dlx x",
+        "pnpm --filter web exec rm",
+        "pnpm --filter web add x",
+        "uv run x",
+        "go run .",
+        "npm exec x",
+        "git config core.fsmonitor x",
+        "git submodule foreach rm",
+    ] {
+        r.exec_allow.push(words(cmd));
+        let d = exec(&r, cmd, false, CLEAN);
+        assert!(
+            matches!(
+                d,
+                Decision::Ask {
+                    always_scope: None,
+                    ..
+                }
+            ),
+            "{cmd}: {d:?}"
+        );
+    }
+    assert_eq!(
+        exec(&r, "sed --sandbox -n 1p f", false, CLEAN),
+        Decision::Allow
+    );
+    assert_eq!(
+        exec(&r, "timeout 5 cargo test", false, CLEAN),
+        Decision::Allow
+    );
+}
+
+#[test]
+fn always_scope_keeps_options_and_never_is_one_broad_word() {
+    let mut r = rules();
+    r.confirm = ApprovalPolicy::default();
+    let scope = |cmd| match exec(&r, cmd, false, CLEAN) {
+        Decision::Ask { always_scope, .. } => always_scope,
+        d => panic!("{cmd}: {d:?}"),
+    };
+    assert_eq!(scope("git -C p status"), Some("git -C p status".into()));
+    assert_eq!(scope("cargo -v build"), Some("cargo -v build".into()));
+    assert_eq!(scope("ls -la"), Some("ls -la".into()));
+    assert_eq!(scope("timeout 5 cargo build"), None);
+    for p in [
+        "git",
+        "sed",
+        "awk",
+        "perl",
+        "make",
+        "cargo",
+        "timeout 5",
+        "nice cargo",
+        // `rg --pre <cmd>` runs a program.
+        "rg",
+    ] {
+        assert_eq!(check_pattern(p), Err(PatternTooBroad), "{p:?}");
+    }
+    // A broad pattern saved earlier no longer auto-runs.
+    r.confirm = OFF;
+    r.confirm.exec_unlisted = true;
+    r.exec_allow = vec![words("git")];
+    assert!(matches!(
+        exec(&r, "git status", false, CLEAN),
+        Decision::Ask { .. }
+    ));
+}
+
+#[test]
+fn more_protected_and_denied_paths() {
+    let r = rules();
+    for p in [
+        "/home/u/proj/.husky/pre-commit",
+        "/home/u/proj/.githooks/pre-push",
+        "/home/u/proj/.gemini/settings.json",
+        "/home/u/proj/GEMINI.md",
+        "/home/u/proj/.opencode/x",
+        "/home/u/proj/.cursor/rules",
+        "/home/u/proj/.yarnrc.yml",
+        "/home/u/proj/.npmrc",
+    ] {
+        assert_eq!(
+            action(&write(&r, p, CLEAN)),
+            Some(ApprovalAction::WriteProtected),
+            "{p}"
+        );
+    }
+    let mut r = rules();
+    r.folders.push(FolderRule {
+        path: "/home/u".into(),
+        read: true,
+        write: true,
+    });
+    for p in [
+        "/home/u/.config/git/credentials",
+        "/home/u/.config/containers/auth.json",
+        "/home/u/.local/share/kwalletd/kdewallet.kwl",
+    ] {
+        assert_eq!(read(&r, p), DENY_FORBIDDEN, "{p}");
     }
 }
