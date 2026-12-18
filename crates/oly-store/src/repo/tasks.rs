@@ -1,7 +1,7 @@
 //! `tasks` (ADR-11). M1 tasks are chat turns started from the interface.
 
 use oly_domain::events::TaskStatus;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{to_json, to_text};
 
@@ -77,4 +77,12 @@ pub fn fail_running_at_start(conn: &Connection) -> rusqlite::Result<usize> {
         ),
         [],
     )
+}
+
+/// `None` if the id does not exist.
+pub fn status(conn: &Connection, id: &str) -> rusqlite::Result<Option<TaskStatus>> {
+    conn.query_row("SELECT status FROM tasks WHERE id = ?1", [id], |r| r.get(0))
+        .optional()?
+        .map(|s| super::from_text(0, s))
+        .transpose()
 }
