@@ -643,6 +643,7 @@ mod tests {
                 deltas: vec![oly_api::StreamDelta {
                     kind: oly_api::StreamKind::Text,
                     text: format!("d{seq}"),
+                    tool: None,
                 }],
             }),
         }

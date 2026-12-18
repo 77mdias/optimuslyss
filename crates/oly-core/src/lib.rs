@@ -50,6 +50,21 @@ pub trait Host: Send + Sync + 'static {
     fn confirm(&self, title: String, message: String) -> BoxFuture<'_, Result<bool, ApiError>>;
     /// Opens an already validated and confirmed `http(s)` URL in the system browser.
     fn open_url(&self, url: &str) -> Result<(), ApiError>;
+    /// Native folder picker (`app.pick_folder`); `Ok(None)` when closed (M2).
+    fn pick_folder(&self) -> BoxFuture<'_, Result<Option<PathBuf>, ApiError>> {
+        Box::pin(async { Err(ApiError::new("dialog_unavailable")) })
+    }
+    /// Native save dialog (`audit.export`); `Ok(None)` when closed (M2).
+    fn pick_save_file(
+        &self,
+        _suggested_name: String,
+    ) -> BoxFuture<'_, Result<Option<PathBuf>, ApiError>> {
+        Box::pin(async { Err(ApiError::new("dialog_unavailable")) })
+    }
+    /// Opens an already validated folder in the system file manager (M2).
+    fn reveal_folder(&self, _path: &std::path::Path) -> Result<(), ApiError> {
+        Err(ApiError::new("dialog_unavailable"))
+    }
 }
 
 /// Everything `Core::start` needs from the host.

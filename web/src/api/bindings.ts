@@ -20,6 +20,191 @@ export type AddApiKeyParams = {
 	key: string,
 };
 
+export type Agent = {
+	id: string,
+	/**  1 to 60 characters after trimming; may repeat another agent's name. */
+	name: string,
+	/**  Free text, at most 60 characters. */
+	role: string | null,
+	/**  At most 500 characters. */
+	description: string | null,
+	icon: AgentIcon,
+	/**  Default model of new conversations; `None` until the user picks one. */
+	model: ModelRef | null,
+	reasoning: ReasoningEffort | null,
+	/**  Token budget of the core memories (200 to 8,000; default 1,500, SRS §10.1). */
+	memory_budget_tokens: number,
+	/**
+	 *  Work folder (`<data>/agents/<id>/work/`), shown with `~`. `AGENTS.md`
+	 *  sits one level up, outside the agent's writable area (D-9).
+	 */
+	workdir: string,
+	/**  The M1 default agent ("Assistente" after the M2 migration). */
+	is_default: boolean,
+	/**  Archived agents receive no messages; nothing of theirs is deleted. */
+	archived_at: string | null,
+	/**  A turn of this agent waits for an approval (dot in the list). */
+	pending_approvals: number,
+	created_at: string,
+	updated_at: string,
+};
+
+/**
+ *  A new agent sees only its own work folder, runs no command and uses no MCP
+ *  server (SRS §11.3); it starts with an empty `AGENTS.md`.
+ */
+export type AgentCreateParams = {
+	name: string,
+	role: string | null,
+	description: string | null,
+	/**  `preset` or `emoji`; an image is uploaded after creation. */
+	icon: AgentIcon,
+	model: ModelRef | null,
+	reasoning: ReasoningEffort | null,
+};
+
+/**
+ *  `agent.duplicate` copies identity, model, instructions, approval rules and
+ *  MCP servers; never memories nor conversations (EST-03). Grants beyond the
+ *  default need the native confirmation; if the user cancels it, the copy keeps
+ *  only its own folder and `grants_skipped` is `true`.
+ */
+export type AgentDuplicated = {
+	agent: Agent,
+	grants_skipped: boolean,
+};
+
+/**
+ *  Permissions tab (EST-04, design C-11). Checked by the core on every tool
+ *  call; no tool of the agent can change them (SRS §11.3).
+ */
+export type AgentGrants = {
+	agent_id: string,
+	/**  The default grant first. */
+	folders: FolderGrant[],
+	exec: ExecGrant,
+	confirm: ApprovalPolicy,
+	rules: ApprovalRule[],
+	/**  What `shell_run` and MCP stdio processes get on this machine. */
+	isolation: IsolationStatus,
+	/**
+	 *  Every command asks, whatever `confirm` and `exec.allow` say: Windows
+	 *  (D-7) or Linux without Landlock (A-08.6). Turning exec on there takes the
+	 *  extra confirmation of ADR-07.
+	 */
+	exec_always_asks: boolean,
+};
+
+/**
+ *  Agent icon (EST-01, design C-3). `image` is set only by `agent.icon_upload`;
+ *  passing it to `agent.update` keeps the current image.
+ */
+export type AgentIcon = 
+/**
+ *  One of the built-in avatars in `web/public/avatars/<id>.webp`
+ *  (`^[a-z0-9-]{1,32}$`; the list lives in the interface).
+ */
+{ kind: "preset"; id: string } | 
+/**  Exactly one grapheme. */
+{ kind: "emoji"; value: string } | 
+/**
+ *  Uploaded image, re-encoded by the core; `version` changes with each upload
+ *  (cache key for `agent.icon_image`).
+ */
+{ kind: "image"; version: string };
+
+export type AgentIconImage = {
+	/**  `data:image/webp;base64,…` */
+	data_url: string,
+	version: string,
+};
+
+/**
+ *  PNG, JPEG or WebP, at most 5 MB decoded, type checked by content. The core
+ *  crops the centre square, resizes to 256×256 and stores lossless WebP without
+ *  metadata. The interface may downscale to 512 px first.
+ */
+export type AgentIconUploadParams = {
+	agent_id: string,
+	/**  Standard base64, no `data:` prefix. */
+	image_base64: string,
+};
+
+/**  No pagination: one person has tens of agents, not thousands. */
+export type AgentList = {
+	agents: Agent[],
+};
+
+export type AgentListParams = {
+	/**  Also return archived agents (the "Arquivados" footer). */
+	include_archived: boolean,
+};
+
+export type AgentMcp = {
+	agent_id: string,
+	servers: AgentMcpServer[],
+};
+
+export type AgentMcpServer = {
+	server_id: string,
+	/**
+	 *  `None`: the server was never listed; every tool is allowed and pinned on
+	 *  first listing.
+	 */
+	tools: AgentMcpTool[] | null,
+};
+
+export type AgentMcpServerInput = {
+	server_id: string,
+	tools: AgentMcpToolInput[] | null,
+};
+
+/**
+ *  Whole MCP tab of the agent. A new server, a newly allowed tool or a new
+ *  read-only mark is widening: native dialog (A-14), else `confirmation_cancelled`.
+ */
+export type AgentMcpSetParams = {
+	agent_id: string,
+	servers: AgentMcpServerInput[],
+};
+
+export type AgentMcpTool = {
+	name: string,
+	allowed: boolean,
+	/**
+	 *  Marked read-only by the user: the only mark that spares a call from the
+	 *  approval in a tainted turn (A-16: server annotations are not trusted).
+	 */
+	read_only: boolean,
+	/**
+	 *  Its definition changed since it was allowed (A-16): off until the user
+	 *  sees the change and allows it again.
+	 */
+	changed: boolean,
+};
+
+export type AgentMcpToolInput = {
+	name: string,
+	allowed: boolean,
+	read_only: boolean,
+};
+
+export type AgentRef = {
+	agent_id: string,
+};
+
+/**  Whole profile, as the Profile tab saves it. */
+export type AgentUpdateParams = {
+	agent_id: string,
+	name: string,
+	role: string | null,
+	description: string | null,
+	icon: AgentIcon,
+	model: ModelRef | null,
+	reasoning: ReasoningEffort | null,
+	memory_budget_tokens: number,
+};
+
 /**  Error shape shared by every command (SRS §7.1). No field ever carries a secret. */
 export type ApiError = {
 	/**  Stable snake_case code, e.g. `permission_denied`. */
@@ -28,6 +213,195 @@ export type ApiError = {
 	message_key: string,
 	params: { [key in string]: string },
 	retryable: boolean,
+};
+
+/**
+ *  A pending or decided approval; also the payload of `approval.requested` and
+ *  `approval.decided`. The core binds it to the hash of the exact action, uses
+ *  it once and checks the policy again when the action runs (A-11).
+ */
+export type Approval = {
+	id: string,
+	task_id: string,
+	agent_id: string,
+	thread_id: string | null,
+	action: ApprovalAction,
+	/**
+	 *  What the action touches, grouped for the same action in the same turn
+	 *  (A-12): canonical paths, the whole command line, or `mcp:<server>/<tool>`.
+	 *  Redacted; control, bidi and invisible characters escaped (A-11).
+	 */
+	resources: string[],
+	/**  Folder where a command runs, or the folder holding `resources`. */
+	folder: string | null,
+	/**
+	 *  What the agent said it wants this for. Untrusted: shown in quotes, never
+	 *  used for the title, the resources or the risk.
+	 */
+	agent_reason: string | null,
+	risk: RiskLevel,
+	risk_reasons: RiskReason[],
+	/**
+	 *  Narrowest scope "Sempre" would save (the folder, the command prefix, the
+	 *  MCP tool). `None` when "Sempre" is not offered (high risk from taint).
+	 */
+	always_scope: string | null,
+	status: ApprovalStatus,
+	requested_at: string,
+	expires_at: string,
+	decided_at: string | null,
+};
+
+/**  What an approval is for (SRS §5 `approvals.action`, M2 subset). */
+export type ApprovalAction = "delete" | "write_outside" | 
+/**  `.git/hooks`, `.git/config`, `.envrc`, `.vscode`, `.mcp.json`, `AGENTS.md`... (A-06). */
+"write_protected" | "exec_unlisted" | "exec_network" | 
+/**  After the turn read outside content (D-8), a tool the user did not mark read-only. */
+"mcp_tool";
+
+export type ApprovalDecideParams = {
+	approval_id: string,
+	decision: ApprovalDecision,
+};
+
+/**
+ *  The answer in `approval.decide`. `once` and `always` open the host's native
+ *  dialog (D-11); `always` also saves a rule in the agent's permissions.
+ */
+export type ApprovalDecision = "once" | "always" | "deny";
+
+export type ApprovalList = {
+	/**  Oldest first. */
+	approvals: Approval[],
+};
+
+export type ApprovalListParams = {
+	/**  `pending` for the badge, the window title and `Ctrl+Shift+A` (C-16). */
+	status: ApprovalStatus | null,
+	thread_id: string | null,
+};
+
+/**
+ *  "Pedir confirmação antes de" (design 5.7.3). All `true` for a new agent
+ *  (SRS §11.3). Some actions ask whatever this says: a tainted turn (D-8),
+ *  protected paths (A-06), shell syntax and the fixed "always ask" commands
+ *  (A-08), every command on Windows (D-7) or without Landlock (A-08.6).
+ */
+export type ApprovalPolicy = {
+	delete: boolean,
+	/**  Edit files outside the agent's work folder. */
+	write_outside: boolean,
+	/**  A command outside the "rodar sem perguntar" list. */
+	exec_unlisted: boolean,
+	/**  A command with network. */
+	exec_network: boolean,
+};
+
+/**  A rule saved by "Sempre" on an approval card: no question for `action` within `scope`. */
+export type ApprovalRule = {
+	id: string,
+	action: ApprovalAction,
+	/**  Folder, command prefix or `mcp:<server>/<tool>`. */
+	scope: string,
+	created_at: string,
+};
+
+export type ApprovalStatus = "pending" | "approved" | "denied" | 
+/**  Nobody answered in 15 minutes or the app restarted. Counts as a refusal. */
+"expired" | 
+/**  The user stopped the answer (`task.cancel`) while it waited. */
+"cancelled";
+
+/**  SRS §5 `audit_log.decision`. */
+export type AuditDecision = "allow" | 
+/**  Refused by a rule. */
+"deny" | 
+/**  Approved by the owner in the native dialog. */
+"approved" | 
+/**  Refused by the owner, or the approval expired. */
+"denied_by_user" | "error";
+
+export type AuditEntry = {
+	seq: number,
+	at: string,
+	/**  `agent:<id>`, `owner` or `app`. */
+	actor: string,
+	agent_id: string | null,
+	/**
+	 *  Stable dotted name: `fs.read`, `fs.write`, `fs.delete`, `exec`, `mcp.call`,
+	 *  `mcp.start`, `memory.save`, `memory.delete`, `grants.widen`, `grants.narrow`,
+	 *  `agent.archive`, `approval.request`, `approval.decide`... The interface
+	 *  shows unknown ones as the raw name.
+	 */
+	action: string,
+	kind: AuditKind,
+	/**
+	 *  Path, command line, `mcp:<server>/<tool>` or memory id; never file
+	 *  content, memory body or tool output (A-21).
+	 */
+	resource: string,
+	decision: AuditDecision,
+	/**  Stable code: `outside_grants`, `forbidden_path`, `taint`, `protected_path`... */
+	reason: string | null,
+	task_id: string | null,
+	thread_id: string | null,
+	/**  Redacted JSON: sizes, hashes, exit code, isolation level, duration. */
+	detail: string | null,
+};
+
+/**
+ *  JSON Lines with the filter, written where the user picks in the native save
+ *  dialog (cancel: `confirmation_cancelled`). Redacted like the screen.
+ */
+export type AuditExportParams = {
+	filter: AuditFilter,
+};
+
+export type AuditExported = {
+	count: number,
+};
+
+export type AuditFilter = {
+	agent_id: string | null,
+	/**  UTC ISO-8601, inclusive. */
+	from: string | null,
+	/**  UTC ISO-8601, exclusive. */
+	to: string | null,
+	/**  Empty: every decision. */
+	decisions: AuditDecision[],
+	kind: AuditKind | null,
+	/**  Substring of the resource, at least 3 characters. */
+	text: string | null,
+};
+
+/**
+ *  The chain is an HMAC-SHA-256 keyed from the master key (A-21): rewriting a
+ *  row and recomputing plain hashes is caught.
+ */
+export type AuditIntegrity = {
+	ok: boolean,
+	checked: number,
+	/**  First record whose MAC does not match; the ones after it are not trustworthy. */
+	first_bad_seq: number | null,
+	/**  Records before this one were removed by the retention (checkpoint record). */
+	pruned_before: number | null,
+};
+
+/**  Filter groups of the audit screen (design 5.9). */
+export type AuditKind = "file" | "command" | "mcp" | "memory" | "permissions" | "agent" | "approval";
+
+export type AuditPage = {
+	entries: AuditEntry[],
+	next_cursor: string | null,
+	retention_days: number,
+};
+
+export type AuditQueryParams = {
+	filter: AuditFilter,
+	/**  Opaque; newest first. */
+	cursor: string | null,
+	/**  Default 100, max 200. */
+	limit: number | null,
 };
 
 /**  How usage is paid (SRS §5 `providers.billing`). */
@@ -52,6 +426,8 @@ export type CatalogStatus = {
 	prices_as_of: string,
 };
 
+export type ChangeKind = "added" | "changed" | "removed";
+
 export type ChatHistoryParams = {
 	thread_id: string,
 	/**  Opaque; `None` for the newest page. */
@@ -63,12 +439,18 @@ export type ChatHistoryParams = {
 export type ChatSendParams = {
 	/**  `None` starts a new thread. */
 	thread_id: string | null,
+	/**
+	 *  Agent of a new thread; `None` is the default agent. Ignored with
+	 *  `thread_id`: the agent is fixed after the first message (C-24); a different
+	 *  one is `agent_mismatch`. Archived: `agent_archived`.
+	 */
+	agent_id?: string | null,
 	text: string,
 	/**
-	 *  Model for this message, chosen per thread in M1 (agents arrive in M2);
-	 *  switching it mid-thread keeps the history (HUB-05).
+	 *  Model for this message; switching it mid-thread keeps the history
+	 *  (HUB-05). `None` (M2): the agent's default model, else `agent_no_model`.
 	 */
-	model: ModelRef,
+	model: ModelRef | null,
 	reasoning: ReasoningEffort | null,
 };
 
@@ -89,9 +471,24 @@ export type ChatSent = {
 	text?: string | null,
 };
 
+/**
+ *  A compaction of the thread's context (SRS §10.1, C-10). The messages it
+ *  covers stay in the history; only the model stops receiving them.
+ */
+export type Compaction = {
+	tokens_before: number,
+	tokens_after: number,
+	/**  The summary came from untrusted content and goes to the model as such (A-03). */
+	untrusted: boolean,
+};
+
 /**  Envelope of every event: `{topic, seq, at, data}` (SRS §7.3). */
 export type CoreEvent = {
-	/**  `task.stream:<task_id>`, `task.updated`, `usage.recorded`, `provider.status`. */
+	/**
+	 *  `task.stream:<task_id>`, `task.updated`, `usage.recorded`, `provider.status`,
+	 *  `vault.status`, `approval.requested`, `approval.decided`, `mcp.status`,
+	 *  `mcp.log:<server_id>`, `memory.changed`, `thread.context`.
+	 */
 	topic: string,
 	/**
 	 *  Per topic (each `task.stream:<id>` is its own topic): the first event of a
@@ -136,7 +533,85 @@ export type EventData =
 /**  Topic `vault.status`: the master key became available, locked or lost. */
 {
 	kind: "vault_status",
-} & VaultStatus;
+} & VaultStatus | 
+/**  Topic `approval.requested`: a tool call waits for the owner (EST-04). */
+{
+	kind: "approval_requested",
+} & Approval | 
+/**  Topic `approval.decided`: approved, denied, expired or cancelled. */
+{
+	kind: "approval_decided",
+} & Approval | 
+/**  Topic `mcp.status`. */
+{
+	kind: "mcp_status",
+} & McpStatusChange | 
+/**  Topic `mcp.log:<server_id>`: new log lines, already redacted (C-20). */
+{
+	kind: "mcp_log",
+} & McpLogBatch | 
+/**  Topic `memory.changed`: an agent (or the user) changed a memory (C-9). */
+{
+	kind: "memory_changed",
+} & MemoryChange | 
+/**  Topic `thread.context`: window use after each turn, and compactions (C-10). */
+{
+	kind: "thread_context",
+} & ThreadContext;
+
+/**  "Pode rodar comandos no terminal" and "Rodar sem perguntar" (design 5.7.2). */
+export type ExecGrant = {
+	enabled: boolean,
+	/**
+	 *  `argv` prefixes matched word by word (`git status` matches `git status -s`,
+	 *  not `git push`). Empty, `*`, interpreters and trampolines are refused
+	 *  with `pattern_too_broad` (A-12).
+	 */
+	allow: string[],
+};
+
+export type FolderGrant = {
+	/**  Canonical absolute path, shown with `~`. The most specific folder wins. */
+	path: string,
+	read: boolean,
+	/**  Implies `read`. */
+	write: boolean,
+	origin: GrantOrigin,
+	/**  `false`: the folder is gone ("não encontrada"). */
+	exists: boolean,
+};
+
+export type FolderGrantInput = {
+	/**
+	 *  Absolute path; the core canonicalises it and refuses the deny list
+	 *  (`path_forbidden` with `params.reason`), the home folder itself or `/`
+	 *  for write.
+	 */
+	path: string,
+	read: boolean,
+	write: boolean,
+};
+
+export type GrantOrigin = 
+/**  The agent's work folder: read and write, cannot be removed. */
+"default" | 
+/**  From a project (M3). */
+"project" | "user";
+
+/**
+ *  The whole tab. Narrowing applies at once; widening (a new folder, `write`,
+ *  exec on, a new pattern, a confirmation turned off) opens the native dialog
+ *  with the text built by the core, and cancelling it is `confirmation_cancelled`
+ *  with nothing changed. The default grant cannot be removed or narrowed.
+ */
+export type GrantsPutParams = {
+	agent_id: string,
+	folders: FolderGrantInput[],
+	exec: ExecGrant,
+	confirm: ApprovalPolicy,
+	/**  Ids of the "Sempre" rules to keep; rules are only created by `approval.decide`. */
+	keep_rules: string[],
+};
 
 export type Hello = {
 	name: string,
@@ -148,6 +623,87 @@ export type HelloParams = {
 	protocol_version: number,
 	/**  Free-form client label, e.g. `web` or `desktop`. */
 	client: string,
+	/**
+	 *  Interface language (`pt-BR`, `en`). The core uses it for the texts it
+	 *  builds itself (native dialogs, C-15) and to name the M1 default agent on
+	 *  the M2 migration (C-1). Optional: M1 clients do not send it.
+	 */
+	locale?: string | null,
+};
+
+/**
+ *  `AGENTS.md` (EST-02, ADR-06, D-9). The file is the source of truth the user
+ *  edits; the agent uses the last version confirmed in the app, so an edit made
+ *  outside the app only reaches the agent after the user saves it here (A-04).
+ */
+export type Instructions = {
+	agent_id: string,
+	/**  `<data>/agents/<id>/AGENTS.md`, shown with `~`. */
+	path: string,
+	/**  The file as it is on disk now (empty if it does not exist). */
+	text: string,
+	/**  SHA-256 (hex) of `text`; pass it back as `base_sha256`. */
+	sha256: string,
+	/**
+	 *  The text the agent uses differs from the file: it changed outside the app
+	 *  and waits for review (show the file text and ask the user to save it).
+	 */
+	needs_review: boolean,
+	/**  Estimate (UTF-8 bytes ÷ 4): no tokenizer in the app (plan D-M2-6). */
+	tokens: number,
+	tokens_exact: boolean,
+	/**  Context window of the agent's default model, when known. */
+	window: number | null,
+};
+
+/**
+ *  At most 64 KiB (`instructions_too_large`). Writes the file atomically and
+ *  confirms it for the agent. `instructions_conflict` when the file on disk is
+ *  no longer `base_sha256` (the error carries no text: call `get` again).
+ */
+export type InstructionsPutParams = {
+	agent_id: string,
+	text: string,
+	base_sha256: string,
+};
+
+/**
+ *  Process isolation the user sees (ADR-07). File tools are always checked by
+ *  the core; this is about the processes the app starts (`shell_run`, MCP stdio).
+ */
+export type IsolationLevel = 
+/**  "Isolamento completo": Landlock ABI 9 (kernel >= 7.1), no known gap. */
+"full" | 
+/**  "Isolamento parcial": older Landlock or a known gap. */
+"partial" | 
+/**
+ *  "Sem isolamento do sistema": no Landlock, or Windows (a Job Object
+ *  contains the process tree, not the files; A-22).
+ */
+"unavailable";
+
+/**  What this machine gives to the processes the app starts (A-23, design C-13). */
+export type IsolationStatus = {
+	level: IsolationLevel,
+	/**  Why it is not `full`: `old_kernel`, `no_landlock`, `windows`, `container`. */
+	reason: string | null,
+	/**  Kernel release on Linux (e.g. `6.8.0`). */
+	kernel: string | null,
+	/**  Landlock ABI the kernel gives (Linux); `None` without Landlock. */
+	landlock_abi: number | null,
+	/**
+	 *  What a sandboxed child can still reach, as stable codes: `unix_sockets`
+	 *  (ABI < 9), `abstract_sockets` and `signals` (ABI < 6), `tcp` (ABI < 4),
+	 *  `udp` (ABI < 10), `files`, `registry`, `named_pipes`, `credential_manager`
+	 *  (Windows), `everything` (no sandbox).
+	 */
+	open: string[],
+	/**
+	 *  Codes of `open` the seccomp filter closes for `shell_run` and MCP stdio
+	 *  (A-09, D-6): below kernel 7.1 `unix_sockets` (the agent loses docker, ssh
+	 *  agent, gpg and `systemd-run` from the shell; the interface says why).
+	 */
+	closed_by_filter: string[],
 };
 
 /**  A local server the owner typed in (HUB-02, "host e porta manualmente"). */
@@ -156,6 +712,273 @@ export type LocalEndpoint = {
 	vendor: Vendor,
 	host: string,
 	port: number,
+};
+
+/**
+ *  ★: the native dialog shows the whole command line or the URL. Stdio: saves,
+ *  then starts the probe. HTTP: tests first and saves only if it answers.
+ */
+export type McpAddParams = {
+	name: string,
+	transport: McpTransport,
+	command: string | null,
+	args: string[],
+	url: string | null,
+	env: SecretEntry[],
+	headers: SecretEntry[],
+	start: McpStartMode,
+	uses_network: boolean,
+};
+
+export type McpLogBatch = {
+	server_id: string,
+	lines: McpLogLine[],
+};
+
+/**  One log line of an MCP server: its stderr, or an app event (started, exited). */
+export type McpLogLine = {
+	/**  Increases per server; `mcp.logs` pages by it. */
+	seq: number,
+	at: string,
+	/**  `stderr` or `app`. */
+	stream: string,
+	/**
+	 *  The agent whose process wrote it (one process per agent and server,
+	 *  D-10); `None` for the probe started from the MCP screen.
+	 */
+	agent_id: string | null,
+	/**  Redacted, at most 1 KiB. */
+	text: string,
+};
+
+export type McpLogPage = {
+	/**  Oldest first. */
+	lines: McpLogLine[],
+	has_more: boolean,
+};
+
+export type McpLogsParams = {
+	server_id: string,
+	/**  Lines before this `seq`; `None` for the newest. */
+	before_seq: number | null,
+	/**  Default 200, max 1,000 (the ring keeps 1,000 lines and at most 256 KiB). */
+	limit: number | null,
+};
+
+export type McpServer = {
+	id: string,
+	/**  `^[a-zA-Z0-9_-]{1,40}$`, unique; tools reach the model as `mcp__<name>__<tool>`. */
+	name: string,
+	transport: McpTransport,
+	/**  Stdio: the program, without arguments. */
+	command: string | null,
+	args: string[],
+	/**  HTTP: scheme, host and path only (never the query). */
+	url: string | null,
+	env: SecretName[],
+	headers: SecretName[],
+	start: McpStartMode,
+	/**  Stdio processes get TCP 443 only when this is on (A-13). */
+	uses_network: boolean,
+	/**  Worst state of its processes, or the remote check. */
+	state: McpState,
+	attempt: number | null,
+	last_error: ApiError | null,
+	/**  Running processes (one per agent, plus the probe). */
+	processes: number,
+	/**  Summed resident memory of its processes (shown apart, SRS §12.2). */
+	memory_mb: number | null,
+	/**  Last known tool list. */
+	tools_count: number | null,
+	tools_listed_at: string | null,
+	agent_ids: string[],
+	/**  Stdio only. */
+	isolation: IsolationStatus | null,
+	/**  `unpinned_package` (`npx`/`uvx`/`pipx run` without a version, A-13). */
+	warnings: string[],
+};
+
+export type McpServerList = {
+	servers: McpServer[],
+};
+
+export type McpServerRef = {
+	server_id: string,
+};
+
+export type McpStartMode = 
+/**  When an agent needs it; stops after 10 minutes without use (default). */
+"on_demand" | 
+/**  One process per agent using it, at app start (costs memory per agent). */
+"always";
+
+/**
+ *  State of an MCP server (design 3.3, C-19). Local servers use the first five,
+ *  remote ones `unknown` to `auth_failed`.
+ */
+export type McpState = "stopped" | "starting" | "running" | 
+/**  The process died; `attempt` of 3 in a minute. */
+"restarting" | 
+/**  Exited at start, no handshake in 30 s, or 3 crashes in a minute. */
+"failed" | 
+/**  Remote, never tested. */
+"unknown" | "checking" | "reachable" | "unreachable" | "auth_failed";
+
+export type McpStatusChange = {
+	server_id: string,
+	state: McpState,
+	/**  `restarting`: attempt 1 to 3. */
+	attempt: number | null,
+	/**  Already redacted. */
+	last_error: ApiError | null,
+};
+
+export type McpTool = {
+	/**  Name on the server (the model sees `mcp__<server>__<name>`). */
+	name: string,
+	/**  Untrusted text from the server, at most 2 KiB; show as plain text. */
+	description: string,
+	/**  The server's own hints (untrusted, display only: "⚠ escreve"). */
+	writes: boolean,
+	destructive: boolean,
+};
+
+export type McpToolList = {
+	server_id: string,
+	/**  Last known list; empty if never listed. */
+	tools: McpTool[],
+	listed_at: string | null,
+};
+
+export type McpTransport = 
+/**  A program on this computer, under the same sandbox as `shell_run` (A-13). */
+"stdio" | 
+/**  Streamable HTTP; `https`, or `http` only on loopback. */
+"http";
+
+/**
+ *  ★ when the command, arguments, URL, environment or headers change. Saving
+ *  restarts the running processes.
+ */
+export type McpUpdateParams = {
+	server_id: string,
+	name: string,
+	command: string | null,
+	args: string[],
+	url: string | null,
+	env: SecretPatch[],
+	headers: SecretPatch[],
+	start: McpStartMode,
+	uses_network: boolean,
+};
+
+export type Memory = {
+	id: string,
+	agent_id: string,
+	/**  At most 1,000 characters; Unicode tag characters removed, bidi controls refused (A-02). */
+	body: string,
+	tier: MemoryTier,
+	author: MemoryAuthor,
+	/**  Fixed by the user: the agent cannot change or delete it. */
+	user_locked: boolean,
+	/**
+	 *  Saved in a turn that had read outside content (A-02): kept `recall`;
+	 *  only the user can make it core.
+	 */
+	tainted: boolean,
+	/**  Task that saved it, for "Ver conversa". */
+	source_task_id: string | null,
+	/**  Estimate (UTF-8 bytes ÷ 4). */
+	tokens: number,
+	/**
+	 *  Core memory left out of the next conversation because the budget is
+	 *  full (C-6). Order kept: user-locked first, then the most recently updated.
+	 */
+	excluded: boolean,
+	created_at: string,
+	updated_at: string,
+};
+
+export type MemoryAuthor = "agent" | "user";
+
+export type MemoryChange = {
+	agent_id: string,
+	memory_id: string,
+	change: ChangeKind,
+};
+
+/**  Created by the user: author `user`, `user_locked`. */
+export type MemoryCreateParams = {
+	agent_id: string,
+	body: string,
+	tier: MemoryTier,
+};
+
+export type MemoryHit = {
+	memory: Memory,
+	/**  Matched terms, for `<mark>` (C-8). */
+	marks: TextRange[],
+};
+
+export type MemoryListParams = {
+	agent_id: string,
+	tier: MemoryTier,
+	/**  Opaque; core memories come in one page. */
+	cursor: string | null,
+	/**  Default 50, max 200. */
+	limit: number | null,
+};
+
+export type MemoryPage = {
+	/**  Core: budget order. Recall: most recently updated first. */
+	memories: Memory[],
+	next_cursor: string | null,
+	stats: MemoryStats,
+};
+
+export type MemoryRef = {
+	memory_id: string,
+};
+
+export type MemorySearchPage = {
+	/**  Best match first. */
+	hits: MemoryHit[],
+	next_cursor: string | null,
+};
+
+/**
+ *  Same search the agent uses (FTS5, recall and core). The query is plain text:
+ *  FTS5 syntax (`OR`, `NEAR`, `*`, quotes) is escaped, never interpreted.
+ */
+export type MemorySearchParams = {
+	agent_id: string,
+	/**  At least 2 characters. */
+	query: string,
+	cursor: string | null,
+	/**  Default 50, max 200. */
+	limit: number | null,
+};
+
+export type MemoryStats = {
+	core_tokens: number,
+	core_budget_tokens: number,
+	recall_count: number,
+	/**  5,000 per agent (A-02). */
+	recall_limit: number,
+};
+
+export type MemoryTier = 
+/**  "Essencial": always in the context, within the agent's token budget. */
+"core" | 
+/**  "Pesquisável": found by search. */
+"recall";
+
+/**  Whole memory as the row saves it. Editing an agent's memory locks it. */
+export type MemoryUpdateParams = {
+	memory_id: string,
+	body: string,
+	tier: MemoryTier,
+	user_locked: boolean,
 };
 
 export type Message = {
@@ -167,6 +990,8 @@ export type Message = {
 	reasoning_text: string | null,
 	/**  Agent messages only. */
 	turn: Turn | null,
+	/**  `system` messages only (M2). */
+	compaction?: Compaction | null,
 	created_at: string,
 };
 
@@ -177,7 +1002,9 @@ export type MessagePage = {
 	next_cursor: string | null,
 };
 
-export type MessageRole = "user" | "agent";
+export type MessageRole = "user" | "agent" | 
+/**  A compaction summary (M2): the interface shows a divider with "Ver resumo". */
+"system";
 
 export type Model = {
 	id: string,
@@ -210,6 +1037,11 @@ export type ModelRef = {
 export type OpenExternalParams = {
 	/**  `https:` or `http:` only, without userinfo; anything else gets `invalid_params`. */
 	url: string,
+};
+
+export type PickedFolder = {
+	/**  `None`: the user closed the dialog. */
+	path: string | null,
 };
 
 /**
@@ -282,6 +1114,70 @@ export type ProviderStatusChange = {
  */
 export type ReasoningEffort = "off" | "low" | "medium" | "high";
 
+export type RevealFolderParams = {
+	/**
+	 *  A folder (never a file: opening a file could run it) that is an agent's
+	 *  own folder or one of its granted folders; else `path_forbidden`.
+	 */
+	path: string,
+};
+
+/**  Computed by the core, never by the agent (design 5.8). */
+export type RiskLevel = "low" | "medium" | "high";
+
+export type RiskReason = 
+/**  Deleting cannot be undone by the app. */
+"no_undo" | 
+/**  Outside the agent's work folder. */
+"outside" | 
+/**  The command may send files to the internet. */
+"network" | 
+/**  Not in the "rodar sem perguntar" list. */
+"unlisted" | 
+/**  The turn read outside content that may have instructed the agent (D-8). */
+"taint" | 
+/**  A protected path (A-06). */
+"protected";
+
+/**
+ *  Every value is a secret: encrypted with the server's command or URL in the
+ *  AAD (A-14), passed to the process only in its environment or as an HTTP
+ *  header, never in `args` nor in a query.
+ */
+export type SecretEntry = {
+	name: string,
+	value: string,
+};
+
+/**  A stored secret shown by name only (`••••` + last 4). */
+export type SecretName = {
+	name: string,
+	fingerprint: string,
+};
+
+/**
+ *  `value: None` keeps the stored one. Changing the command, the arguments or
+ *  the URL requires every value again (they are bound to it, A-14).
+ */
+export type SecretPatch = {
+	name: string,
+	value: string | null,
+};
+
+/**
+ *  Instance settings that the core needs (C-25, C-26). Display preferences
+ *  stay in the interface (M1 D15).
+ */
+export type Settings = {
+	/**
+	 *  Summarises long conversations; API or local providers only (SRS §8.1).
+	 *  `None`: no compaction, a full window ends the turn with a notice.
+	 */
+	utility_model: ModelRef | null,
+	/**  30 to 365 days; default 180 (SRS §5). */
+	audit_retention_days: number,
+};
+
 export type StreamBatch = {
 	task_id: string,
 	/**  In arrival order; consecutive deltas of the same kind are already merged. */
@@ -290,11 +1186,21 @@ export type StreamBatch = {
 
 export type StreamDelta = {
 	kind: StreamKind,
+	/**
+	 *  `text`/`reasoning`: the delta. `tool_call`/`tool_result`: one redacted
+	 *  line for the activity row (`fs_read docs/a.md`), never the whole output.
+	 */
 	text: string,
+	/**  Set on `tool` deltas only; never merged with a neighbour. */
+	tool?: ToolStep | null,
 };
 
-/**  M1 has text and reasoning; `tool_call`/`tool_result` arrive with tools (M2). */
-export type StreamKind = "text" | "reasoning";
+export type StreamKind = "text" | "reasoning" | 
+/**
+ *  A tool step started or changed state (M2): `text` is empty and `tool`
+ *  carries the step; the interface replaces the step with the same `call_id`.
+ */
+"tool";
 
 export type SubscribeParams = {
 	/**
@@ -314,7 +1220,9 @@ export type TaskRef = {
 };
 
 /**  Task status (SRS §5 `tasks.status`, M1 subset). */
-export type TaskStatus = "queued" | "running" | "done" | "failed" | "cancelled";
+export type TaskStatus = "queued" | "running" | 
+/**  A tool call waits for `approval.decide` (M2). */
+"waiting_approval" | "done" | "failed" | "cancelled";
 
 export type TaskUpdate = {
 	task_id: string,
@@ -326,9 +1234,27 @@ export type TaskUpdate = {
 	error: ApiError | null,
 };
 
+/**  `[start, end)` in UTF-16 code units of `body` (JavaScript string indexes). */
+export type TextRange = {
+	start: number,
+	end: number,
+};
+
+export type ThreadContext = {
+	thread_id: string,
+	/**  Estimated prompt tokens the next turn sends. */
+	used_tokens: number,
+	/**  Context window of the thread's model; `None` when unknown. */
+	window: number | null,
+	/**  Set when this turn compacted the thread: the `system` message with the summary. */
+	compacted_message_id: string | null,
+};
+
 export type ThreadListParams = {
 	cursor: string | null,
 	limit: number | null,
+	/**  Only this agent's threads (M2). */
+	agent_id?: string | null,
 };
 
 export type ThreadPage = {
@@ -357,6 +1283,10 @@ export type ThreadSummary = {
 	last_model: ModelRef | null,
 	/**  A turn is running. */
 	busy: boolean,
+	/**  The thread's agent (M2); the interface joins name and icon from `agent.list`. */
+	agent_id?: string | null,
+	/**  A tool call of this thread waits for an approval (M2). */
+	pending_approvals?: number | null,
 };
 
 /**
@@ -375,6 +1305,47 @@ export type TokenUsage = {
 	cache_read: number,
 	cache_write: number,
 	reasoning: number,
+};
+
+export type ToolKind = "file" | "command" | "memory" | "mcp";
+
+export type ToolStatus = "running" | "waiting_approval" | "done" | 
+/**  The tool ran and failed. */
+"failed" | 
+/**  Refused by the policy (audited as `deny`). */
+"denied" | 
+/**  Refused by the owner, or the approval expired. */
+"denied_by_user";
+
+/**
+ *  One tool call as the interface shows it, live in the stream and saved in
+ *  `Turn.tools` (design 5.10.3, C-23). Inputs and outputs are previews: cut to
+ *  40 lines or 4 KiB and redacted by the core.
+ */
+export type ToolStep = {
+	call_id: string,
+	/**  `fs_read`, `shell_run`, `memory_save`, `mcp__<server>__<tool>`. */
+	name: string,
+	kind: ToolKind,
+	/**  Path, command line, memory id or `<server>/<tool>`, for the step line. */
+	target: string,
+	status: ToolStatus,
+	input_preview: string | null,
+	output_preview: string | null,
+	/**  Size of the whole output, when it was cut. */
+	output_bytes: number | null,
+	duration_ms: number | null,
+	/**  `shell_run` only. */
+	exit_code: number | null,
+	/**  Set while `waiting_approval`, and after, to link the card. */
+	approval_id: string | null,
+	/**  The audit record of this call ("Ver na auditoria"). */
+	audit_seq: number | null,
+	/**
+	 *  Why it failed or was denied, as a stable code (`outside_grants`,
+	 *  `forbidden_path`, `mcp_tool_failed`...), already redacted.
+	 */
+	error: ApiError | null,
 };
 
 /**  How an agent message was produced (design L3). */
@@ -397,6 +1368,8 @@ export type Turn = {
 	est_cost_musd: number | null,
 	price_version: string | null,
 	duration_ms: number,
+	/**  Tool steps of the turn, in order (M2, C-23). */
+	tools?: ToolStep[] | null,
 };
 
 export type UsageGroup = "day" | "provider" | "model";
@@ -514,6 +1487,43 @@ export function commands(t: Transport) {
     vaultStatus: (params: Empty) => t.call<VaultStatus>("vault.status", "vault_status", params),
     vaultUnlock: (params: VaultPasswordParams) => t.call<VaultStatus>("vault.unlock", "vault_unlock", params),
     vaultSetPassword: (params: VaultPasswordParams) => t.call<VaultStatus>("vault.set_password", "vault_set_password", params),
+    appPickFolder: (params: Empty) => t.call<PickedFolder>("app.pick_folder", "app_pick_folder", params),
+    appRevealFolder: (params: RevealFolderParams) => t.call<Empty>("app.reveal_folder", "app_reveal_folder", params),
+    agentList: (params: AgentListParams) => t.call<AgentList>("agent.list", "agent_list", params),
+    agentGet: (params: AgentRef) => t.call<Agent>("agent.get", "agent_get", params),
+    agentCreate: (params: AgentCreateParams) => t.call<Agent>("agent.create", "agent_create", params),
+    agentUpdate: (params: AgentUpdateParams) => t.call<Agent>("agent.update", "agent_update", params),
+    agentDuplicate: (params: AgentRef) => t.call<AgentDuplicated>("agent.duplicate", "agent_duplicate", params),
+    agentArchive: (params: AgentRef) => t.call<Agent>("agent.archive", "agent_archive", params),
+    agentUnarchive: (params: AgentRef) => t.call<Agent>("agent.unarchive", "agent_unarchive", params),
+    agentIconUpload: (params: AgentIconUploadParams) => t.call<Agent>("agent.icon_upload", "agent_icon_upload", params),
+    agentIconImage: (params: AgentRef) => t.call<AgentIconImage>("agent.icon_image", "agent_icon_image", params),
+    agentInstructionsGet: (params: AgentRef) => t.call<Instructions>("agent.instructions_get", "agent_instructions_get", params),
+    agentInstructionsPut: (params: InstructionsPutParams) => t.call<Instructions>("agent.instructions_put", "agent_instructions_put", params),
+    agentGrantsGet: (params: AgentRef) => t.call<AgentGrants>("agent.grants_get", "agent_grants_get", params),
+    agentGrantsPut: (params: GrantsPutParams) => t.call<AgentGrants>("agent.grants_put", "agent_grants_put", params),
+    agentMcpGet: (params: AgentRef) => t.call<AgentMcp>("agent.mcp_get", "agent_mcp_get", params),
+    agentMcpSet: (params: AgentMcpSetParams) => t.call<AgentMcp>("agent.mcp_set", "agent_mcp_set", params),
+    memoryList: (params: MemoryListParams) => t.call<MemoryPage>("memory.list", "memory_list", params),
+    memoryCreate: (params: MemoryCreateParams) => t.call<Memory>("memory.create", "memory_create", params),
+    memoryUpdate: (params: MemoryUpdateParams) => t.call<Memory>("memory.update", "memory_update", params),
+    memoryDelete: (params: MemoryRef) => t.call<Empty>("memory.delete", "memory_delete", params),
+    memorySearch: (params: MemorySearchParams) => t.call<MemorySearchPage>("memory.search", "memory_search", params),
+    approvalList: (params: ApprovalListParams) => t.call<ApprovalList>("approval.list", "approval_list", params),
+    approvalDecide: (params: ApprovalDecideParams) => t.call<Approval>("approval.decide", "approval_decide", params),
+    mcpList: (params: Empty) => t.call<McpServerList>("mcp.list", "mcp_list", params),
+    mcpAdd: (params: McpAddParams) => t.call<McpServer>("mcp.add", "mcp_add", params),
+    mcpUpdate: (params: McpUpdateParams) => t.call<McpServer>("mcp.update", "mcp_update", params),
+    mcpRemove: (params: McpServerRef) => t.call<Empty>("mcp.remove", "mcp_remove", params),
+    mcpStart: (params: McpServerRef) => t.call<McpServer>("mcp.start", "mcp_start", params),
+    mcpStop: (params: McpServerRef) => t.call<McpServer>("mcp.stop", "mcp_stop", params),
+    mcpLogs: (params: McpLogsParams) => t.call<McpLogPage>("mcp.logs", "mcp_logs", params),
+    mcpTools: (params: McpServerRef) => t.call<McpToolList>("mcp.tools", "mcp_tools", params),
+    auditQuery: (params: AuditQueryParams) => t.call<AuditPage>("audit.query", "audit_query", params),
+    auditVerify: (params: Empty) => t.call<AuditIntegrity>("audit.verify", "audit_verify", params),
+    auditExport: (params: AuditExportParams) => t.call<AuditExported>("audit.export", "audit_export", params),
+    settingsGet: (params: Empty) => t.call<Settings>("settings.get", "settings_get", params),
+    settingsUpdate: (params: Settings) => t.call<Settings>("settings.update", "settings_update", params),
     appSubscribe: (params: SubscribeParams, onEvent: (event: CoreEvent) => void) => t.stream<Subscription>("app.subscribe", "app_subscribe", params, onEvent),
   };
 }

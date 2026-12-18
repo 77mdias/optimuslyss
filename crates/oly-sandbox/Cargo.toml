@@ -11,6 +11,9 @@ publish = false
 [lints]
 workspace = true
 
+[dependencies]
+tokio = { version = "1.54.1", features = ["process"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4.8"
 libc = "0.2"

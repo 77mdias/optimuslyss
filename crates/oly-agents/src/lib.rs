@@ -2,3 +2,4 @@
 
 pub mod cli;
 pub mod native;
+pub mod tools;

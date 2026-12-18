@@ -428,6 +428,8 @@ impl Core {
             messages,
             max_output_tokens: Some(max_output_tokens),
             reasoning,
+            // M2: the tools of the agent (plan §3).
+            tools: vec![],
         };
         let task_id = sent.task_id.clone();
         let partial = self
@@ -482,12 +484,12 @@ impl Core {
                     .flatten()
                     // A failed or empty turn has nothing to replay.
                     .filter(|m| !m.body.text.is_empty())
-                    .map(|m| ChatMessage {
-                        role: match m.role {
+                    .map(|m| {
+                        let role = match m.role {
                             messages::Role::User => Role::User,
                             messages::Role::Agent => Role::Assistant,
-                        },
-                        text: m.body.text,
+                        };
+                        ChatMessage::text(role, m.body.text)
                     })
                     .collect())
             })

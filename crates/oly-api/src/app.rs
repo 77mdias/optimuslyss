@@ -11,6 +11,12 @@ pub struct HelloParams {
     pub protocol_version: u32,
     /// Free-form client label, e.g. `web` or `desktop`.
     pub client: String,
+    /// Interface language (`pt-BR`, `en`). The core uses it for the texts it
+    /// builds itself (native dialogs, C-15) and to name the M1 default agent on
+    /// the M2 migration (C-1). Optional: M1 clients do not send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(optional)]
+    pub locale: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -80,4 +86,35 @@ pub async fn app_open_external(
 ) -> Result<Empty, ApiError> {
     ctx.core.open_external(&params.url).await?;
     Ok(Empty {})
+}
+
+#[cfg(test)]
+pub(crate) const PENDING: &[&str] = &["app.pick_folder", "app.reveal_folder"];
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct PickedFolder {
+    /// `None`: the user closed the dialog.
+    pub path: Option<String>,
+}
+
+/// `app.pick_folder`: the host's native folder picker ("Adicionar pasta"). The
+/// webview gets no file-system capability; widening still goes through
+/// `agent.grants_put` and its native confirmation. `dialog_unavailable` on the server.
+pub async fn app_pick_folder(_ctx: &CallContext, _params: Empty) -> Result<PickedFolder, ApiError> {
+    Err(ApiError::not_implemented())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct RevealFolderParams {
+    /// A folder (never a file: opening a file could run it) that is an agent's
+    /// own folder or one of its granted folders; else `path_forbidden`.
+    pub path: String,
+}
+
+/// `app.reveal_folder`: opens the folder in the system file manager ("Abrir pasta").
+pub async fn app_reveal_folder(
+    _ctx: &CallContext,
+    _params: RevealFolderParams,
+) -> Result<Empty, ApiError> {
+    Err(ApiError::not_implemented())
 }

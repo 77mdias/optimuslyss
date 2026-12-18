@@ -1,5 +1,6 @@
 //! Conversation with the native agent runtime (M1).
 
+use oly_domain::events::ToolStep;
 use oly_domain::{Billing, ModelRef, ReasoningEffort, TokenUsage};
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -10,10 +11,16 @@ use crate::{ApiError, CallContext, Empty, TaskStatus};
 pub struct ChatSendParams {
     /// `None` starts a new thread.
     pub thread_id: Option<String>,
+    /// Agent of a new thread; `None` is the default agent. Ignored with
+    /// `thread_id`: the agent is fixed after the first message (C-24); a different
+    /// one is `agent_mismatch`. Archived: `agent_archived`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(optional)]
+    pub agent_id: Option<String>,
     pub text: String,
-    /// Model for this message, chosen per thread in M1 (agents arrive in M2);
-    /// switching it mid-thread keeps the history (HUB-05).
-    pub model: ModelRef,
+    /// Model for this message; switching it mid-thread keeps the history
+    /// (HUB-05). `None` (M2): the agent's default model, else `agent_no_model`.
+    pub model: Option<ModelRef>,
     pub reasoning: Option<ReasoningEffort>,
 }
 
@@ -47,6 +54,8 @@ pub struct ChatHistoryParams {
 pub enum MessageRole {
     User,
     Agent,
+    /// A compaction summary (M2): the interface shows a divider with "Ver resumo".
+    System,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -59,7 +68,21 @@ pub struct Message {
     pub reasoning_text: Option<String>,
     /// Agent messages only.
     pub turn: Option<Turn>,
+    /// `system` messages only (M2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(optional)]
+    pub compaction: Option<Compaction>,
     pub created_at: String,
+}
+
+/// A compaction of the thread's context (SRS §10.1, C-10). The messages it
+/// covers stay in the history; only the model stops receiving them.
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct Compaction {
+    pub tokens_before: u32,
+    pub tokens_after: u32,
+    /// The summary came from untrusted content and goes to the model as such (A-03).
+    pub untrusted: bool,
 }
 
 /// How an agent message was produced (design L3).
@@ -81,6 +104,10 @@ pub struct Turn {
     pub est_cost_musd: Option<u32>,
     pub price_version: Option<String>,
     pub duration_ms: u32,
+    /// Tool steps of the turn, in order (M2, C-23).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(optional)]
+    pub tools: Option<Vec<ToolStep>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -95,6 +122,10 @@ pub struct MessagePage {
 pub struct ThreadListParams {
     pub cursor: Option<String>,
     pub limit: Option<u32>,
+    /// Only this agent's threads (M2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(optional)]
+    pub agent_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -108,6 +139,14 @@ pub struct ThreadSummary {
     pub last_model: Option<ModelRef>,
     /// A turn is running.
     pub busy: bool,
+    /// The thread's agent (M2); the interface joins name and icon from `agent.list`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(optional)]
+    pub agent_id: Option<String>,
+    /// A tool call of this thread waits for an approval (M2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(optional)]
+    pub pending_approvals: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -136,14 +175,16 @@ pub struct TaskRef {
 
 /// `chat.send`: saves the user message and starts a turn (SRS §7.2).
 pub async fn chat_send(ctx: &CallContext, params: ChatSendParams) -> Result<ChatSent, ApiError> {
+    // M2 contract: agents and their default model arrive with the core slice.
+    if params.agent_id.is_some() {
+        return Err(ApiError::not_implemented());
+    }
+    let model = params
+        .model
+        .ok_or_else(|| ApiError::new("agent_no_model"))?;
     let sent = ctx
         .core
-        .chat_send(
-            params.thread_id,
-            params.text,
-            params.model,
-            params.reasoning,
-        )
+        .chat_send(params.thread_id, params.text, model, params.reasoning)
         .await?;
     Ok(ChatSent {
         task_id: sent.task_id,
@@ -174,6 +215,7 @@ pub async fn chat_history(
                     Role::User => MessageRole::User,
                     Role::Agent => MessageRole::Agent,
                 },
+                compaction: None,
                 text: m.body.text,
                 reasoning_text: m.body.reasoning_text,
                 turn: m
@@ -208,6 +250,8 @@ pub async fn thread_list(
                 updated_at: t.updated_at,
                 last_model: t.last_model,
                 busy: t.busy,
+                agent_id: None,
+                pending_approvals: None,
             })
             .collect(),
         next_cursor: page.next_cursor,

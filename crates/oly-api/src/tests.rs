@@ -59,16 +59,36 @@ async fn hello_refuses_newer_protocol() {
     assert_eq!(err.code, "protocol_unsupported");
 }
 
+/// M2 commands each slice has not built yet; each module lists its own, so the
+/// slices never edit the same line.
+fn pending() -> Vec<&'static str> {
+    [
+        agent::PENDING,
+        app::PENDING,
+        approval::PENDING,
+        audit::PENDING,
+        mcp::PENDING,
+        memory::PENDING,
+    ]
+    .concat()
+}
+
 #[tokio::test]
-async fn every_m1_command_has_a_body() {
+async fn every_command_has_a_body_except_the_pending_ones() {
     let t = TestCore::start().await;
+    let pending = pending();
     for c in COMMANDS {
-        let err = call(&t, c.method, json!({})).await.err();
-        assert_ne!(
-            err.map(|e| e.code).as_deref(),
-            Some("not_implemented"),
-            "{}",
+        let code = call(&t, c.method, json!({})).await.err().map(|e| e.code);
+        assert!(
+            code.as_deref() != Some("not_implemented") || pending.contains(&c.method),
+            "{} has no body",
             c.method
+        );
+    }
+    for p in &pending {
+        assert!(
+            COMMANDS.iter().any(|c| c.method == *p),
+            "PENDING names {p}, which is not in the catalog"
         );
     }
     let streams: Vec<_> = COMMANDS
