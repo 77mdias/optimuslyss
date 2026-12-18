@@ -93,9 +93,7 @@ impl Core {
                     .read(move |c| threads::agent_of(c, &t))
                     .await
                     .map_err(store_err)?
-                    .ok_or_else(|| {
-                        ApiError::new("invalid_params").with_param("field", "thread_id")
-                    })?
+                    .ok_or_else(thread_not_found)?
                     .unwrap_or_else(|| agents::DEFAULT_ID.to_owned());
                 if agent_id.as_ref().is_some_and(|a| *a != owner) {
                     return Err(ApiError::new("agent_mismatch"));
