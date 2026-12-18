@@ -31,11 +31,34 @@ impl SocketFilter {
     }
 }
 
-/// The program the child installs: `EPERM` for the denied socket families,
-/// `io_uring_setup` and, always, `setsid`, so the whole tree stays in the
-/// session that `Sandboxed::drop` kills (A-08 item 5). Another syscall ABI
-/// than the native one (32-bit `int 0x80`) kills the process.
-pub(crate) fn compile(filter: SocketFilter) -> Result<BpfProgram, seccompiler::BackendError> {
+/// Syscalls always denied with `EPERM` (review of #44): user namespaces
+/// (`unshare`; `clone` with `CLONE_NEWUSER` below) open the kernel's
+/// namespace attack surface, `keyctl` & co. read the user's kernel keyring
+/// (Kerberos tickets), and the rest inspect or poke other processes.
+const ALWAYS_DENIED: &[libc::c_long] = &[
+    libc::SYS_setsid,
+    libc::SYS_unshare,
+    libc::SYS_keyctl,
+    libc::SYS_add_key,
+    libc::SYS_request_key,
+    libc::SYS_bpf,
+    libc::SYS_userfaultfd,
+    libc::SYS_perf_event_open,
+    libc::SYS_ptrace,
+    libc::SYS_process_vm_readv,
+    libc::SYS_process_vm_writev,
+    libc::SYS_pidfd_getfd,
+];
+
+/// The programs the child installs, in order. The first answers `EPERM` for
+/// the denied socket families, `io_uring_setup`, `clone` with `CLONE_NEWUSER`
+/// and [`ALWAYS_DENIED`] (`setsid` keeps the whole tree in the session that
+/// `Sandboxed::drop` kills, A-08 item 5). The second answers `ENOSYS` to
+/// `clone3`, whose flags live in memory a filter cannot read: libc then falls
+/// back to `clone`, which the first filter checks (`EPERM` would break
+/// threads). Another syscall ABI than the native one (32-bit `int 0x80`)
+/// kills the process.
+pub(crate) fn compile(filter: SocketFilter) -> Result<[BpfProgram; 2], seccompiler::BackendError> {
     let domain = |op| SeccompCondition::new(0, SeccompCmpArgLen::Dword, op, libc::AF_UNIX as u64);
     let mut socket = Vec::new();
     if filter.deny_unix {
@@ -53,20 +76,48 @@ pub(crate) fn compile(filter: SocketFilter) -> Result<BpfProgram, seccompiler::B
         }
         rules.insert(nr, chain);
     };
-    deny(libc::SYS_setsid, vec![]);
+    for nr in ALWAYS_DENIED {
+        deny(*nr, vec![]);
+    }
+    // `clone` flags are the first argument on the architectures we ship.
+    let new_user = libc::CLONE_NEWUSER as u64;
+    deny(
+        libc::SYS_clone,
+        vec![SeccompRule::new(vec![SeccompCondition::new(
+            0,
+            SeccompCmpArgLen::Qword,
+            SeccompCmpOp::MaskedEq(new_user),
+            new_user,
+        )?])?],
+    );
     if !socket.is_empty() {
         deny(libc::SYS_socket, socket);
     }
     if filter.deny_io_uring {
         deny(libc::SYS_io_uring_setup, vec![]);
     }
-    SeccompFilter::new(
+    let arch = TargetArch::try_from(std::env::consts::ARCH)?;
+    let eperm: BpfProgram = SeccompFilter::new(
         rules,
         SeccompAction::Allow,
         SeccompAction::Errno(libc::EPERM as u32),
-        TargetArch::try_from(std::env::consts::ARCH)?,
+        arch,
     )?
-    .try_into()
+    .try_into()?;
+
+    let mut clone3 = BTreeMap::new();
+    clone3.insert(libc::SYS_clone3, vec![]);
+    if cfg!(target_arch = "x86_64") {
+        clone3.insert(libc::SYS_clone3 | X32_BIT, vec![]);
+    }
+    let enosys: BpfProgram = SeccompFilter::new(
+        clone3,
+        SeccompAction::Allow,
+        SeccompAction::Errno(libc::ENOSYS as u32),
+        arch,
+    )?
+    .try_into()?;
+    Ok([eperm, enosys])
 }
 
 #[cfg(test)]
@@ -111,7 +162,8 @@ mod tests {
             }
         );
         for (unix, net) in [(false, false), (false, true), (true, false), (true, true)] {
-            assert!(!compile(f(unix, net)).unwrap().is_empty());
+            let [eperm, enosys] = compile(f(unix, net)).unwrap();
+            assert!(!eperm.is_empty() && !enosys.is_empty());
         }
     }
 }

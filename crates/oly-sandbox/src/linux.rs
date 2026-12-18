@@ -90,6 +90,11 @@ fn spawn_with(
         }
     }
     cmd.envs(policy.envs.iter().map(|(k, v)| (k, v)));
+    // The program the policy classified by name must be the one that runs:
+    // no relative, empty or agent-writable entry in `PATH` (review of #44).
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", crate::safe_path(&path, &policy.read_write));
+    }
 
     // A standard stream still pointing where the app's does was not set by the
     // caller (inherited): the child gets /dev/null instead (A-08 item 3).
@@ -163,7 +168,10 @@ fn spawn_with(
                 }
             }
         }
-        seccompiler::apply_filter(&bpf).map_err(|_| io::Error::from_raw_os_error(libc::EPERM))?;
+        for program in &bpf {
+            seccompiler::apply_filter(program)
+                .map_err(|_| io::Error::from_raw_os_error(libc::EPERM))?;
+        }
         if level > Level::Unavailable {
             ll::restrict(&mut ruleset, level)?;
         }
