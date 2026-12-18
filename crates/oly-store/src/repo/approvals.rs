@@ -208,3 +208,12 @@ pub fn expire_due(conn: &Connection, now: &str) -> rusqlite::Result<Vec<Approval
 pub fn cancel_for_task(conn: &Connection, task_id: &str) -> rusqlite::Result<Vec<ApprovalRow>> {
     close(conn, "task_id = ?2", "cancelled", task_id)
 }
+
+/// Cards one task asked since `since` (UTC ISO-8601): the burst brake (A-12).
+pub fn count_since(conn: &Connection, task_id: &str, since: &str) -> rusqlite::Result<u32> {
+    conn.query_row(
+        "SELECT count(*) FROM approvals WHERE task_id = ?1 AND requested_at >= ?2",
+        [task_id, since],
+        |r| r.get(0),
+    )
+}

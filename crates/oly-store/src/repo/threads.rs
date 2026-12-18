@@ -141,3 +141,28 @@ pub fn agent_of(conn: &Connection, id: &str) -> rusqlite::Result<Option<Option<S
         e => Err(e),
     })
 }
+
+/// `threads.context`: what the thread's `system` holds (`ContextSnapshot`).
+pub fn context_get(conn: &Connection, id: &str) -> rusqlite::Result<Option<serde_json::Value>> {
+    let text: Option<String> = conn
+        .query_row("SELECT context FROM threads WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            e => Err(e),
+        })?;
+    text.map(|t| from_json(0, &t)).transpose()
+}
+
+pub fn context_set(
+    conn: &Connection,
+    id: &str,
+    context: &serde_json::Value,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE threads SET context = ?2 WHERE id = ?1",
+        params![id, context.to_string()],
+    )?;
+    Ok(())
+}

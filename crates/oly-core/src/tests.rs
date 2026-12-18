@@ -1299,3 +1299,60 @@ async fn a_turn_calls_a_tool_saves_the_rounds_and_replays_them() {
         Some("e agora?")
     );
 }
+
+#[tokio::test]
+async fn the_system_stays_stable_and_memory_changes_ride_the_new_message() {
+    let t = TestCore::start().await;
+    t.core.hello(Some("pt-BR")).await;
+    let ev = subscribe(&t.core);
+    let pid = local(&t).await;
+    let done = || {
+        vec![
+            text("ok"),
+            Step::Event(ProviderEvent::Finish(FinishReason::EndTurn)),
+        ]
+    };
+    t.connector.push_turn(done());
+    let first = t
+        .core
+        .chat_send(None, "oi".into(), model(&pid, "llama3.2:3b"), None)
+        .await
+        .unwrap();
+    finished(&ev, &first.task_id).await;
+    t.core
+        .memory_create(
+            oly_store::repo::agents::DEFAULT_ID,
+            "Prefere respostas em tópicos.",
+            crate::memory::Tier::Core,
+        )
+        .await
+        .unwrap();
+    t.connector.push_turn(done());
+    let second = t
+        .core
+        .chat_send(
+            Some(first.thread_id),
+            "e agora?".into(),
+            model(&pid, "llama3.2:3b"),
+            None,
+        )
+        .await
+        .unwrap();
+    finished(&ev, &second.task_id).await;
+    let reqs = t.connector.requests();
+    assert_eq!(
+        reqs[0].system, reqs[1].system,
+        "same system: the prompt cache keeps working"
+    );
+    let last = &reqs[1].messages.last().unwrap().text;
+    assert!(
+        last.contains("Prefere respostas em tópicos.") && last.ends_with("e agora?"),
+        "{last}"
+    );
+    assert!(
+        ev.lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e.data, EventData::ThreadContext(_)))
+    );
+}

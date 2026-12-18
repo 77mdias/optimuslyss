@@ -574,6 +574,21 @@ impl CoreToolHost {
                 None => cards.push((*action, vec![*i])),
             }
         }
+        // Brake (A-12): a task that keeps asking stops getting cards.
+        let (task, since) = (
+            self.task_id.clone(),
+            iso(SystemTime::now() - oly_policy::APPROVAL_BURST_WINDOW),
+        );
+        let recent = self
+            .core
+            .store
+            .read(move |c| approvals::count_since(c, &task, &since))
+            .await
+            .unwrap_or(u32::MAX);
+        if recent.saturating_add(cards.len() as u32) > oly_policy::MAX_APPROVALS_PER_BURST {
+            return asks.iter().map(|a| (a.0, Err("approval_limit"))).collect();
+        }
+        self.task_status(oly_domain::events::TaskStatus::WaitingApproval);
         let futures = cards.into_iter().map(|(action, idx)| {
             let members: Vec<_> = asks.iter().filter(|a| idx.contains(&a.0)).collect();
             async move {
@@ -720,7 +735,24 @@ impl CoreToolHost {
                 idx.into_iter().map(|i| (i, verdict)).collect::<Vec<_>>()
             }
         });
-        join_all(futures).await.into_iter().flatten().collect()
+        let verdicts = join_all(futures).await.into_iter().flatten().collect();
+        self.task_status(oly_domain::events::TaskStatus::Running);
+        verdicts
+    }
+
+    /// `task.updated` while the turn waits for the owner (and back).
+    fn task_status(&self, status: oly_domain::events::TaskStatus) {
+        self.core.hub.publish(
+            "task.updated",
+            now_iso(),
+            EventData::TaskUpdated(oly_domain::events::TaskUpdate {
+                task_id: self.task_id.clone(),
+                thread_id: self.thread_id.clone(),
+                status,
+                message_id: None,
+                error: None,
+            }),
+        );
     }
 
     /// Runs one allowed call; `(output, detail for *.done)`.
@@ -1700,6 +1732,46 @@ mod tests {
             statuses,
             [ApprovalStatus::Denied, ApprovalStatus::Cancelled]
         );
+    }
+
+    #[tokio::test]
+    async fn a_task_that_keeps_asking_gets_no_more_cards() {
+        let t = TestCore::start().await;
+        let h = host(&t).await;
+        std::fs::write(h.work_dir.join("a.txt"), "x").unwrap();
+        let (task, agent, thread) = (h.task_id.clone(), h.agent_id.clone(), h.thread_id.clone());
+        t.core
+            .store
+            .write(move |tx| {
+                for _ in 0..oly_policy::MAX_APPROVALS_PER_BURST {
+                    approvals::insert(
+                        tx,
+                        &approvals::NewApproval {
+                            id: new_id("apr"),
+                            task_id: task.clone(),
+                            agent_id: agent.clone(),
+                            thread_id: Some(thread.clone()),
+                            action: ApprovalAction::Delete,
+                            action_hashes: vec!["h".into()],
+                            detail: json!({}),
+                            expires_at: iso(SystemTime::now() + APPROVAL_TTL),
+                        },
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let outs = h
+            .call_batch(
+                &[call("1", "fs_delete", json!({"path": "a.txt"}))],
+                TurnFlags::default(),
+                &cancel,
+            )
+            .await;
+        assert_eq!(outs[0].text, "error: approval_limit");
+        assert!(h.work_dir.join("a.txt").exists());
     }
 
     #[tokio::test]
