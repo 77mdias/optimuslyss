@@ -104,9 +104,9 @@ export type AgentIcon =
  *  One of the built-in avatars in `web/public/avatars/<id>.webp`
  *  (`^[a-z0-9-]{1,32}$`; the list lives in the interface): a white figure on
  *  a transparent background that the interface multiplies by `color`.
- *  `color` is `#rrggbb` (lowercase hex), checked by the core
- *  (`invalid_params` otherwise); the default is the suggested colour of the
- *  role (palette in `docs/arquitetura/m2-plano.md` §3.5).
+ *  `color` is any `#rrggbb` the user picks (full colour picker); the core
+ *  checks only the format (`invalid_params`). New agents start with the
+ *  colour suggested for the avatar (`docs/arquitetura/m2-plano.md` §3.5).
  */
 { kind: "preset"; id: string; color: string } | 
 /**  Exactly one grapheme; no colour. */
