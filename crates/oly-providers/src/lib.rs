@@ -98,8 +98,10 @@ pub enum Role {
 
 /// Opaque vendor state that must go back unchanged in the next request of the
 /// same turn and on later turns (signed thinking blocks, Gemini
-/// `thoughtSignature`). Only the wire format that produced it reads it; another
-/// wire format drops it (switching models mid-thread loses it, by design).
+/// `thoughtSignature`, OpenRouter `reasoning_details`). The provider stamps it
+/// (`data.by`) with the vendor, endpoint and model that made it and sends it
+/// back only to the same three; any other drops it (switching models
+/// mid-thread loses it, by design).
 /// Saved with the message (`oly_agents::transcript`). May hold reasoning text:
 /// never logged.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -132,8 +134,9 @@ pub struct ToolCall {
     /// The vendor's id; Gemini sends none, so the provider makes `call_<ULID>`.
     pub id: String,
     pub name: String,
-    /// Parsed arguments (a JSON object), or the raw text when it is not valid
-    /// JSON: the call still gets a result (`invalid_tool_arguments`), because
+    /// Parsed arguments (a JSON object), or the raw text when it is not a JSON
+    /// object, is over 1 MiB (then only its first KiB), or the turn stopped at
+    /// `MaxTokens` (every call of it): the call still gets a result (`invalid_tool_arguments`), because
     /// every vendor requires one result per call. Untrusted either way.
     pub input: Result<serde_json::Value, String>,
     /// Per-call vendor state (Gemini `thoughtSignature` on the `functionCall` part).

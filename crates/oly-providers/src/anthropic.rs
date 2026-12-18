@@ -7,7 +7,7 @@ use oly_domain::TokenUsage;
 use serde_json::{Value, json};
 
 use crate::provider::{
-    Decoder, call_id, count, cut_short, own_state, parse_json, sent_input, stream_error, tool_input,
+    Args, Decoder, call_id, count, cut_short, own_state, parse_json, sent_input, stream_error,
 };
 use crate::sse::SseEvent;
 use crate::{
@@ -105,10 +105,11 @@ enum Block {
         signature: String,
     },
     Text(String),
+    /// `args` is taken when the call goes out.
     Call {
         id: String,
         name: String,
-        json: String,
+        args: Option<Args>,
     },
     Other,
 }
@@ -143,6 +144,24 @@ impl MessagesDecoder {
         {
             // Informational only, never above the output it is part of (plan §4).
             self.usage.reasoning = count(x).min(self.usage.output);
+        }
+    }
+
+    /// The calls go out once the stop reason is known: at `max_tokens` every call
+    /// of the message may be incomplete, so all of them come out as `Err`.
+    fn flush_calls(&mut self, out: &mut Vec<ProviderEvent>) {
+        let truncated = self.finish == Some(FinishReason::MaxTokens);
+        for (_, b) in &mut self.blocks {
+            if let Block::Call { id, name, args } = b
+                && let Some(a) = args.take()
+            {
+                out.push(ProviderEvent::ToolCall(ToolCall {
+                    id: id.clone(),
+                    name: name.clone(),
+                    input: a.finish(truncated),
+                    state: None,
+                }));
+            }
         }
     }
 
@@ -207,7 +226,7 @@ impl Decoder for MessagesDecoder {
                     Some("tool_use") => Block::Call {
                         id: b["id"].as_str().map_or_else(call_id, str::to_owned),
                         name: s("name"),
-                        json: String::new(),
+                        args: Some(Args::default()),
                     },
                     _ => Block::Other,
                 };
@@ -235,23 +254,10 @@ impl Decoder for MessagesDecoder {
                     (Some("signature_delta"), Some((_, Block::Signed { signature, .. }))) => {
                         signature.push_str(piece("signature"));
                     }
-                    (Some("input_json_delta"), Some((_, Block::Call { json, .. }))) => {
-                        json.push_str(piece("partial_json"));
+                    (Some("input_json_delta"), Some((_, Block::Call { args: Some(a), .. }))) => {
+                        a.push(piece("partial_json"))
                     }
                     _ => {} // citations_delta, unknown future deltas
-                }
-            }
-            "content_block_stop" => {
-                let i = v["index"].as_u64().unwrap_or(0);
-                if let Some((_, Block::Call { id, name, json })) =
-                    self.blocks.iter().rev().find(|(n, _)| *n == i)
-                {
-                    out.push(ProviderEvent::ToolCall(ToolCall {
-                        id: id.clone(),
-                        name: name.clone(),
-                        input: tool_input(json),
-                        state: None,
-                    }));
                 }
             }
             "message_delta" => {
@@ -267,9 +273,11 @@ impl Decoder for MessagesDecoder {
                         "refusal" => FinishReason::ContentFilter,
                         other => FinishReason::Other(other.to_owned()),
                     });
+                    self.flush_calls(out);
                 }
             }
             "message_stop" => {
+                self.flush_calls(out);
                 if let Some(s) = self.state() {
                     out.push(ProviderEvent::State(s));
                 }

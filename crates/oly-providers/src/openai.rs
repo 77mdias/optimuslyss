@@ -10,7 +10,7 @@
 use oly_domain::TokenUsage;
 use serde_json::{Value, json};
 
-use crate::provider::{Decoder, call_id, count, own_state, sent_input, stream_error, tool_input};
+use crate::provider::{Args, Decoder, call_id, count, own_state, sent_input, stream_error};
 use crate::sse::SseEvent;
 use crate::{
     FinishReason, ProviderError, ProviderEvent, RemoteModel, Role, ToolCall, TurnRequest, WireState,
@@ -84,10 +84,11 @@ pub(crate) fn body(req: &TurnRequest, max_tokens_field: &str, max_tokens: u32) -
 
 /// A tool call being streamed: `delta.tool_calls[i]` pieces joined by `index`.
 struct Pending {
-    index: u64,
+    /// `None` when the server sent no `index` (then pieces join by `id`).
+    index: Option<u64>,
     id: String,
     name: String,
-    args: String,
+    args: Args,
 }
 
 #[derive(Default)]
@@ -101,13 +102,15 @@ pub(crate) struct ChatDecoder {
 }
 
 impl ChatDecoder {
-    fn flush_calls(&mut self, out: &mut Vec<ProviderEvent>) {
+    /// `truncated`: the answer stopped at the token limit, so every call of it
+    /// may be incomplete and comes out as `Err`.
+    fn flush_calls(&mut self, truncated: bool, out: &mut Vec<ProviderEvent>) {
         for c in self.calls.drain(..) {
             self.called = true;
             out.push(ProviderEvent::ToolCall(ToolCall {
                 id: if c.id.is_empty() { call_id() } else { c.id },
                 name: c.name,
-                input: tool_input(&c.args),
+                input: c.args.finish(truncated),
                 state: None,
             }));
         }
@@ -115,7 +118,7 @@ impl ChatDecoder {
 
     /// Calls still pending, the reasoning state, then the finish.
     fn close(&mut self, finish: FinishReason, out: &mut Vec<ProviderEvent>) {
-        self.flush_calls(out);
+        self.flush_calls(finish == FinishReason::MaxTokens, out);
         if !self.details.is_empty() {
             out.push(ProviderEvent::State(WireState {
                 wire: WIRE.into(),
@@ -188,15 +191,21 @@ impl Decoder for ChatDecoder {
                 self.add_details(list);
             }
             for tc in delta["tool_calls"].as_array().into_iter().flatten() {
-                let index = tc["index"].as_u64().unwrap_or(0);
-                let c = match self.calls.iter().position(|c| c.index == index) {
+                let index = tc["index"].as_u64();
+                let slot = match (index, tc["id"].as_str()) {
+                    (Some(_), _) => self.calls.iter().position(|c| c.index == index),
+                    // No index: a new id is a new call, no id continues the last one.
+                    (None, Some(id)) => self.calls.iter().position(|c| c.id == id),
+                    (None, None) => self.calls.len().checked_sub(1),
+                };
+                let c = match slot {
                     Some(i) => &mut self.calls[i],
                     None => {
                         self.calls.push(Pending {
                             index,
                             id: String::new(),
                             name: String::new(),
-                            args: String::new(),
+                            args: Args::default(),
                         });
                         self.calls.last_mut().expect("just pushed")
                     }
@@ -209,10 +218,10 @@ impl Decoder for ChatDecoder {
                 if let (true, Some(n)) = (c.name.is_empty(), f["name"].as_str()) {
                     c.name = n.to_owned();
                 }
-                c.args.push_str(f["arguments"].as_str().unwrap_or_default());
+                c.args.push(f["arguments"].as_str().unwrap_or_default());
             }
             if let Some(r) = choice["finish_reason"].as_str() {
-                self.flush_calls(out);
+                self.flush_calls(r == "length", out);
                 self.finish = Some(match r {
                     "stop" => FinishReason::EndTurn,
                     "tool_calls" => FinishReason::ToolUse,

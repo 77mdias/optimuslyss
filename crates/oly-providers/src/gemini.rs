@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::provider::{
     Decoder, call_id, count, cut_short, own_state, parse_json, sent_input, stream_error,
+    whole_input,
 };
 use crate::sse::SseEvent;
 use crate::{
@@ -101,7 +102,8 @@ fn content(m: &ChatMessage, vendor_ids: &HashSet<&str>) -> Value {
 #[derive(Default)]
 pub(crate) struct GenerateDecoder {
     finish: Option<FinishReason>,
-    called: bool,
+    /// Calls wait for the finish reason: at `MAX_TOKENS` they all become `Err`.
+    calls: Vec<(Value, Value)>,
     /// Signature on a non-call part (the last part of an answer without calls,
     /// possibly an empty text part when streaming).
     signature: Option<Value>,
@@ -130,8 +132,7 @@ impl Decoder for GenerateDecoder {
                 .flatten()
             {
                 if let Some(f) = p.get("functionCall") {
-                    out.push(ProviderEvent::ToolCall(call(f, &p["thoughtSignature"])));
-                    self.called = true;
+                    self.calls.push((f.clone(), p["thoughtSignature"].clone()));
                     continue;
                 }
                 if p["thoughtSignature"].is_string() {
@@ -163,6 +164,11 @@ impl Decoder for GenerateDecoder {
 
     fn eof(&mut self, out: &mut Vec<ProviderEvent>) -> Result<(), ProviderError> {
         let f = self.finish.take().ok_or_else(cut_short)?;
+        let truncated = f == FinishReason::MaxTokens;
+        let called = !self.calls.is_empty();
+        for (c, sig) in self.calls.drain(..) {
+            out.push(ProviderEvent::ToolCall(call(&c, &sig, truncated)));
+        }
         if let Some(s) = self.signature.take() {
             out.push(ProviderEvent::State(WireState {
                 wire: WIRE.into(),
@@ -171,7 +177,7 @@ impl Decoder for GenerateDecoder {
         }
         // Gemini says `STOP` after function calls too.
         out.push(ProviderEvent::Finish(match f {
-            FinishReason::EndTurn if self.called => FinishReason::ToolUse,
+            FinishReason::EndTurn if called => FinishReason::ToolUse,
             f => f,
         }));
         Ok(())
@@ -181,7 +187,7 @@ impl Decoder for GenerateDecoder {
 /// A `functionCall` part comes whole (no argument streaming unless asked for).
 /// Without an id the call gets `call_<ULID>`; the vendor's id and the part's
 /// `thoughtSignature` go in the call state, to be sent back as they came.
-fn call(f: &Value, signature: &Value) -> ToolCall {
+fn call(f: &Value, signature: &Value, truncated: bool) -> ToolCall {
     let vendor_id = f["id"].as_str().filter(|i| !i.is_empty());
     let mut state = serde_json::Map::new();
     if let Some(i) = vendor_id {
@@ -193,11 +199,7 @@ fn call(f: &Value, signature: &Value) -> ToolCall {
     ToolCall {
         id: vendor_id.map_or_else(call_id, str::to_owned),
         name: f["name"].as_str().unwrap_or_default().to_owned(),
-        input: match &f["args"] {
-            Value::Null => Ok(json!({})),
-            v if v.is_object() => Ok(v.clone()),
-            v => Err(v.to_string()),
-        },
+        input: whole_input(&f["args"], truncated),
         state: (!state.is_empty()).then(|| WireState {
             wire: WIRE.into(),
             data: Value::Object(state),

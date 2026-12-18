@@ -70,6 +70,7 @@ enum Wire {
 pub struct HttpProvider(Arc<Inner>);
 
 struct Inner {
+    vendor: Vendor,
     wire: Wire,
     base: BaseUrl,
     client: Client,
@@ -137,6 +138,7 @@ impl HttpProvider {
             let _ = pinned.set(c);
         }
         Ok(Self(Arc::new(Inner {
+            vendor: cfg.vendor,
             wire,
             client: http::client(&cfg.base_url, cfg.limits.connect, pinned.clone())?,
             pinned,
@@ -260,7 +262,9 @@ impl Inner {
         }
     }
 
-    async fn open(self: Arc<Self>, req: TurnRequest) -> Result<Open, ProviderError> {
+    async fn open(self: Arc<Self>, mut req: TurnRequest) -> Result<Open, ProviderError> {
+        let mark = mark(self.vendor, &self.base, &req.model);
+        keep_own_state(&mut req, &mark);
         let max = req.max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
         let (url, mut body, decoder): (Url, Value, Box<dyn Decoder>) = match self.wire {
             Wire::Anthropic => (
@@ -317,6 +321,7 @@ impl Inner {
             ));
         }
         Ok(Open {
+            mark,
             deadline: Instant::now() + self.limits.max_turn,
             inner: self,
             resp,
@@ -377,16 +382,60 @@ pub(crate) fn call_id() -> String {
     format!("call_{}", String::from_utf8_lossy(&out))
 }
 
-/// Tool arguments as the model wrote them: a JSON object, or the raw text.
-/// Nothing at all means no arguments (Anthropic streams `""` for an empty input).
-pub(crate) fn tool_input(raw: &str) -> Result<Value, String> {
-    if raw.trim().is_empty() {
-        return Ok(Value::Object(Default::default()));
+/// Most bytes of one call's arguments; past it the call comes out as `Err`.
+pub(crate) const MAX_TOOL_ARGS: usize = 1024 * 1024;
+/// What an over-long argument text keeps (enough for the runtime's error message).
+const KEPT_WHEN_CUT: usize = 1024;
+
+/// Arguments of one call as they stream in, capped at [`MAX_TOOL_ARGS`].
+#[derive(Default)]
+pub(crate) struct Args {
+    text: String,
+    cut: bool,
+}
+
+impl Args {
+    pub(crate) fn push(&mut self, piece: &str) {
+        if self.cut {
+            return;
+        }
+        if self.text.len() + piece.len() > MAX_TOOL_ARGS {
+            let room = KEPT_WHEN_CUT.saturating_sub(self.text.len());
+            self.text
+                .push_str(&piece[..piece.floor_char_boundary(room)]);
+            let keep = self.text.floor_char_boundary(KEPT_WHEN_CUT);
+            self.text.truncate(keep);
+            self.cut = true;
+        } else {
+            self.text.push_str(piece);
+        }
     }
-    match serde_json::from_str::<Value>(raw) {
-        Ok(v) if v.is_object() => Ok(v),
-        _ => Err(raw.to_owned()),
+
+    /// The parsed object, or the raw text when it is cut, not a JSON object, or
+    /// the turn stopped at `max_tokens` (`truncated`: the call may be incomplete
+    /// even if what came parses).
+    pub(crate) fn finish(self, truncated: bool) -> Result<Value, String> {
+        if self.cut || truncated {
+            return Err(self.text);
+        }
+        // Nothing at all means no arguments (Anthropic streams `""` for an empty input).
+        if self.text.trim().is_empty() {
+            return Ok(Value::Object(Default::default()));
+        }
+        match serde_json::from_str::<Value>(&self.text) {
+            Ok(v) if v.is_object() => Ok(v),
+            _ => Err(self.text),
+        }
     }
+}
+
+/// Arguments that came whole (Gemini), under the same rules as [`Args`].
+pub(crate) fn whole_input(v: &Value, truncated: bool) -> Result<Value, String> {
+    let mut a = Args::default();
+    if !v.is_null() {
+        a.push(&v.to_string());
+    }
+    a.finish(truncated)
 }
 
 /// Arguments to send back with a past call. Invalid ones go back as `{}`: the
@@ -396,6 +445,37 @@ pub(crate) fn sent_input(c: &ToolCall) -> Value {
     c.input
         .clone()
         .unwrap_or_else(|_| Value::Object(Default::default()))
+}
+
+/// Who made a piece of state: the vendor, the endpoint and the model. A request
+/// sends state back only to the same three (signatures are bound to the model
+/// that wrote them; OpenRouter, OpenAI and a local server share the wire format
+/// but not the state).
+fn mark(vendor: Vendor, base: &BaseUrl, model: &str) -> Value {
+    serde_json::json!({"vendor": vendor, "origin": base.as_str(), "model": model})
+}
+
+/// Tags `state` with `mark`.
+fn stamp(state: &mut WireState, mark: &Value) {
+    if let Value::Object(d) = &mut state.data {
+        d.insert("by".into(), mark.clone());
+    }
+}
+
+/// Drops from the history every state another vendor, endpoint or model made.
+fn keep_own_state(req: &mut TurnRequest, mark: &Value) {
+    let foreign =
+        |s: &Option<WireState>| s.as_ref().is_some_and(|s| s.data.get("by") != Some(mark));
+    for m in &mut req.messages {
+        if foreign(&m.state) {
+            m.state = None;
+        }
+        for c in &mut m.tool_calls {
+            if foreign(&c.state) {
+                c.state = None;
+            }
+        }
+    }
 }
 
 /// The state's data when `wire` produced it; another wire format's state is dropped.
@@ -435,6 +515,8 @@ enum State {
 
 struct Open {
     inner: Arc<Inner>,
+    /// Stamped on every state this turn makes.
+    mark: Value,
     resp: Response,
     sse: SseParser,
     decoder: Box<dyn Decoder>,
@@ -482,6 +564,34 @@ impl Open {
         self.end(Ok(ProviderEvent::Finish(FinishReason::Other(
             "output_truncated".into(),
         ))));
+    }
+
+    /// Queues decoded events: stamps their state and counts text and tool
+    /// arguments against the turn limit. `false` once the limit is passed.
+    fn accept(&mut self, out: Vec<ProviderEvent>) -> bool {
+        for mut e in out {
+            match &mut e {
+                ProviderEvent::TextDelta(t) | ProviderEvent::ReasoningDelta(t) => {
+                    self.text += t.len();
+                }
+                ProviderEvent::ToolCall(c) => {
+                    self.text += match &c.input {
+                        Ok(v) => v.to_string().len(),
+                        Err(raw) => raw.len(),
+                    };
+                    if let Some(s) = &mut c.state {
+                        stamp(s, &self.mark);
+                    }
+                }
+                ProviderEvent::State(s) => stamp(s, &self.mark),
+                _ => {}
+            }
+            if self.text > http::MAX_TURN_TEXT {
+                return false;
+            }
+            self.queue.push_back(Ok(e));
+        }
+        true
     }
 
     /// Reads one body chunk (first-byte, idle and turn timers) and decodes it.
@@ -533,14 +643,8 @@ impl Open {
         for ev in &events {
             let mut out = Vec::new();
             let result = self.decoder.event(ev, &mut out);
-            for e in out {
-                if let ProviderEvent::TextDelta(t) | ProviderEvent::ReasoningDelta(t) = &e {
-                    self.text += t.len();
-                    if self.text > http::MAX_TURN_TEXT {
-                        return self.truncated();
-                    }
-                }
-                self.queue.push_back(Ok(e));
+            if !self.accept(out) {
+                return self.truncated();
             }
             match result {
                 Ok(false) => {}
@@ -554,7 +658,9 @@ impl Open {
         if chunk.is_none() {
             let mut out = Vec::new();
             let result = self.decoder.eof(&mut out);
-            self.queue.extend(out.into_iter().map(Ok));
+            if !self.accept(out) {
+                return self.truncated();
+            }
             match result {
                 Ok(()) => self.ended = true,
                 Err(e) => self.end(Err(e)),
@@ -589,12 +695,33 @@ mod tests {
         assert!(a.starts_with("call_"));
     }
 
+    fn args(pieces: &[&str], truncated: bool) -> Result<Value, String> {
+        let mut a = Args::default();
+        pieces.iter().for_each(|p| a.push(p));
+        a.finish(truncated)
+    }
+
     #[test]
-    fn tool_input_keeps_raw_text_when_not_an_object() {
-        assert_eq!(tool_input(""), Ok(json!({})));
-        assert_eq!(tool_input(r#"{"a":1}"#), Ok(json!({"a": 1})));
-        assert_eq!(tool_input("{\"a\":"), Err("{\"a\":".into()));
-        assert_eq!(tool_input("[1]"), Err("[1]".into()));
+    fn arguments_keep_raw_text_when_not_an_object_or_truncated() {
+        assert_eq!(args(&[""], false), Ok(json!({})));
+        assert_eq!(args(&["{\"a\"", ":1}"], false), Ok(json!({"a": 1})));
+        assert_eq!(args(&["{\"a\":"], false), Err("{\"a\":".into()));
+        assert_eq!(args(&["[1]"], false), Err("[1]".into()));
+        // Stopped at max_tokens: never `Ok`, not even from nothing or from a whole object.
+        assert_eq!(args(&[], true), Err(String::new()));
+        assert_eq!(args(&["{}"], true), Err("{}".into()));
+        assert_eq!(whole_input(&json!({"a": 1}), true), Err("{\"a\":1}".into()));
+    }
+
+    #[test]
+    fn arguments_past_the_cap_are_cut_to_a_kib() {
+        let big = format!("{{\"a\":\"{}\"}}", "é".repeat(MAX_TOOL_ARGS / 2));
+        let cut = args(&[&big], false).unwrap_err();
+        assert!(cut.len() <= KEPT_WHEN_CUT && cut.starts_with("{\"a\":\"é"));
+        let cut = args(&["{\"a\":\"", &"x".repeat(MAX_TOOL_ARGS), "\"}"], false).unwrap_err();
+        assert_eq!(cut.len(), KEPT_WHEN_CUT);
+        assert!(cut.starts_with("{\"a\":\"xx"));
+        assert!(whole_input(&json!({"a": "x".repeat(MAX_TOOL_ARGS)}), false).is_err());
     }
 
     #[test]

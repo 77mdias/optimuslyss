@@ -86,6 +86,13 @@ fn state(events: &[ProviderEvent]) -> Option<WireState> {
     s
 }
 
+/// The state without the provider's `by` mark.
+fn payload(s: &WireState) -> Value {
+    let mut d = s.data.clone();
+    d.as_object_mut().unwrap().remove("by");
+    d
+}
+
 fn call(id: &str, name: &str, input: Value) -> ToolCall {
     ToolCall {
         id: id.into(),
@@ -414,7 +421,11 @@ async fn openrouter_reasoning_details_are_joined_and_sent_back() {
     assert_eq!(st.wire, "openai");
     let details = json!([{"type": "reasoning.text", "text": "Let me check the weather.",
         "signature": "sha256:abc123def456", "id": "reasoning-text-1", "format": "anthropic-claude-v1", "index": 0}]);
-    assert_eq!(st.data, json!({ "reasoning_details": details }));
+    assert_eq!(payload(&st), json!({ "reasoning_details": details }));
+    assert_eq!(
+        st.data["by"],
+        json!({"vendor": "openrouter", "origin": fake.url("/api/v1"), "model": "m"})
+    );
     let got = calls(&events);
     let results = vec![result(&got[0], "15 C", false)];
     run_ok(&p, second(got, Some(st), results)).await;
@@ -445,13 +456,13 @@ async fn gemini_parallel_calls_signature_on_the_first_part() {
     );
     assert_ne!(got[0].id, got[1].id);
     assert_eq!(got[1].input, Ok(json!({"energetic": true, "loud": true})));
+    let st = got[0].state.as_ref().unwrap();
+    assert_eq!(st.wire, "gemini");
     assert_eq!(
-        got[0].state,
-        Some(WireState {
-            wire: "gemini".into(),
-            data: json!({"thoughtSignature": "CiQBVKhc7pXv9JsFgYmhSc..."})
-        })
+        payload(st),
+        json!({"thoughtSignature": "CiQBVKhc7pXv9JsFgYmhSc..."})
     );
+    assert_eq!(st.data["by"]["vendor"], "gemini");
     assert_eq!(got[1].state, None);
     assert_eq!(
         events.last(),
@@ -537,6 +548,174 @@ async fn gemini_vendor_id_and_text_signature_round_trip() {
         fake.requests()[1].json()["contents"][1],
         json!({"role": "model", "parts": [{"text": "Sunny.", "thoughtSignature": "sigB"}]})
     );
+}
+
+fn errs(events: &[ProviderEvent]) -> Vec<Result<Value, String>> {
+    calls(events).into_iter().map(|c| c.input).collect()
+}
+
+#[tokio::test]
+async fn max_tokens_makes_every_call_of_the_turn_an_error() {
+    let fake = serve(vec![Reply::sse(&fixture("anthropic/tools-truncated.sse"))]).await;
+    let p = provider(Vendor::Anthropic, &fake.url("/v1"), Some("k"));
+    let events = run_ok(&p, ask("Read both")).await;
+    assert_eq!(
+        errs(&events),
+        vec![Err("{\"path\": \"a.py\"}".into()), Err(String::new())]
+    );
+    assert_eq!(
+        events.last(),
+        Some(&ProviderEvent::Finish(FinishReason::MaxTokens))
+    );
+
+    let fake = serve(vec![Reply::sse(&fixture("openai/tools-truncated.sse"))]).await;
+    let p = provider(Vendor::Openai, &fake.url("/v1"), Some("k"));
+    let events = run_ok(&p, ask("Read both")).await;
+    assert_eq!(
+        errs(&events),
+        vec![Err("{\"path\": \"a.py\"}".into()), Err(String::new())]
+    );
+    assert_eq!(
+        events.last(),
+        Some(&ProviderEvent::Finish(FinishReason::MaxTokens))
+    );
+
+    let sse = concat!(
+        r#"data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"read_file","args":{"path":"a.py"}}}],"role":"model"},"finishReason":"MAX_TOKENS","index":0}]}"#,
+        "\n\n"
+    );
+    let fake = serve(vec![Reply::sse(sse)]).await;
+    let p = provider(Vendor::Gemini, &fake.url("/v1beta"), Some("k"));
+    let events = run_ok(&p, ask("Read")).await;
+    assert_eq!(errs(&events), vec![Err("{\"path\":\"a.py\"}".into())]);
+    assert_eq!(
+        events.last(),
+        Some(&ProviderEvent::Finish(FinishReason::MaxTokens))
+    );
+}
+
+#[tokio::test]
+async fn openai_interleaved_pieces_and_missing_index() {
+    let fake = serve(vec![Reply::sse(&fixture("openai/tools-interleaved.sse"))]).await;
+    let p = provider(Vendor::Openai, &fake.url("/v1"), Some("k"));
+    let events = run_ok(&p, ask("Paris and Tokyo?")).await;
+    assert_eq!(
+        calls(&events),
+        vec![
+            call("call_abc123", "get_weather", json!({"city": "Paris"})),
+            call("call_def456", "get_weather", json!({"city": "Tokyo"})),
+        ]
+    );
+
+    // No `index`: a different id is another call; a piece without id continues the last.
+    let chunk = |tc: Value| {
+        format!(
+            "data: {}\n\n",
+            json!({"choices": [{"index": 0, "delta": {"tool_calls": [tc]}, "finish_reason": null}]})
+        )
+    };
+    let sse = [
+        chunk(json!({"id": "call_a", "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}})),
+        chunk(json!({"id": "call_b", "function": {"name": "get_weather", "arguments": "{\"city\": "}})),
+        chunk(json!({"function": {"arguments": "\"Tokyo\"}"}})),
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n".into(),
+    ]
+    .concat();
+    let fake = serve(vec![Reply::sse(&sse)]).await;
+    let p = provider(Vendor::OpenaiCompat, &fake.url("/v1"), Some("k"));
+    assert_eq!(
+        calls(&run_ok(&p, ask("Paris and Tokyo?")).await),
+        vec![
+            call("call_a", "get_weather", json!({"city": "Paris"})),
+            call("call_b", "get_weather", json!({"city": "Tokyo"})),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn arguments_past_one_mib_are_cut() {
+    let piece = |a: &str| {
+        format!(
+            "data: {}\n\n",
+            json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_a",
+                "function": {"name": "write_file", "arguments": a}}]}, "finish_reason": null}]})
+        )
+    };
+    let big = "x".repeat(600 * 1024);
+    let sse = [
+        piece("{\"content\": \""),
+        piece(&big),
+        piece(&big),
+        piece("\"}"),
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n".into(),
+    ]
+    .concat();
+    let fake = serve(vec![Reply::sse(&sse)]).await;
+    let p = provider(Vendor::Openai, &fake.url("/v1"), Some("k"));
+    let events = run_ok(&p, ask("Write it")).await;
+    let raw = errs(&events).remove(0).unwrap_err();
+    assert_eq!(raw.len(), 1024, "only the first KiB is kept");
+    assert!(raw.starts_with("{\"content\": \"xxx"));
+    assert_eq!(
+        events.last(),
+        Some(&ProviderEvent::Finish(FinishReason::ToolUse))
+    );
+}
+
+#[tokio::test]
+async fn state_goes_back_only_to_the_vendor_endpoint_and_model_that_made_it() {
+    let thinking = fixture("anthropic/tools-thinking.sse");
+    let text = fixture("anthropic/text.sse");
+    let fake = serve(vec![Reply::sse(&thinking), Reply::sse(&text)]).await;
+    let p = provider(Vendor::Anthropic, &fake.url("/v1"), Some("k"));
+    let events = run_ok(&p, ask("Why?")).await;
+    let (got, st) = (calls(&events), state(&events).unwrap());
+    assert_eq!(
+        st.data["by"],
+        json!({"vendor": "anthropic", "origin": fake.url("/v1"), "model": "m"})
+    );
+    let next = |model: &str| {
+        let results = got.iter().map(|c| result(c, "ok", false)).collect();
+        let mut r = second(got.clone(), Some(st.clone()), results);
+        r.model = model.into();
+        r
+    };
+    let signed = |body: &str| body.contains("signature") || body.contains("redacted_thinking");
+
+    // Same vendor, endpoint and model: kept (order checked in the thinking test).
+    run_ok(&p, next("m")).await;
+    assert!(signed(&fake.requests()[1].body));
+    // Another model on the same endpoint (e.g. Opus to Sonnet): dropped.
+    run_ok(&p, next("other")).await;
+    let body = fake.requests()[2].json();
+    assert!(!signed(&body.to_string()));
+    assert_eq!(body["messages"][1]["content"][0]["type"], "tool_use");
+    // Same model behind another endpoint: dropped.
+    let elsewhere = serve(vec![Reply::sse(&text)]).await;
+    let p2 = provider(Vendor::Anthropic, &elsewhere.url("/v1"), Some("k"));
+    run_ok(&p2, next("m")).await;
+    assert!(!signed(&elsewhere.requests()[0].body));
+    // Anthropic state on a Gemini request: dropped.
+    let gem = serve(vec![Reply::sse(&fixture("gemini/stream.sse"))]).await;
+    let g = provider(Vendor::Gemini, &gem.url("/v1beta"), Some("k"));
+    run_ok(&g, next("m")).await;
+    assert!(!signed(&gem.requests()[0].body));
+
+    // OpenRouter state on OpenAI, same URL and model: dropped (same wire format, other vendor).
+    let fake = serve(vec![
+        Reply::sse(&fixture("openrouter/tools-reasoning.sse")),
+        Reply::sse(&fixture("openai/stream.sse")),
+    ])
+    .await;
+    let or = provider(Vendor::Openrouter, &fake.url("/v1"), Some("k"));
+    let events = run_ok(&or, ask("Paris?")).await;
+    let (got, st) = (calls(&events), state(&events).unwrap());
+    let results = vec![result(&got[0], "15 C", false)];
+    let oa = provider(Vendor::Openai, &fake.url("/v1"), Some("k"));
+    run_ok(&oa, second(got.clone(), Some(st.clone()), results.clone())).await;
+    assert!(!fake.requests()[1].body.contains("reasoning_details"));
+    run_ok(&or, second(got, Some(st), results)).await;
+    assert!(fake.requests()[2].body.contains("reasoning_details"));
 }
 
 /// Against a real Ollama with `llama3.2:3b`: `cargo test -p oly-providers -- --ignored`.
