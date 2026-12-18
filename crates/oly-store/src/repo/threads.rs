@@ -95,3 +95,11 @@ pub fn delete(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
     conn.execute("DELETE FROM tasks WHERE thread_id = ?1", [id])?;
     Ok(conn.execute("DELETE FROM threads WHERE id = ?1", [id])? == 1)
 }
+
+pub fn exists(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM threads WHERE id = ?1)",
+        [id],
+        |r| r.get(0),
+    )
+}

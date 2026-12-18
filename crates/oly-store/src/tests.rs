@@ -896,3 +896,5 @@ async fn providers_and_secrets() {
             .unwrap()
     );
 }
+
+mod m2;

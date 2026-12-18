@@ -14,10 +14,16 @@ macro_rules! now {
 }
 
 pub mod agents;
+pub mod approvals;
+pub mod audit;
+pub mod grants;
 pub mod instance;
+pub mod mcp;
+pub mod memory;
 pub mod messages;
 pub mod providers;
 pub mod secrets;
+pub mod settings;
 pub mod tasks;
 pub mod threads;
 pub mod usage;
