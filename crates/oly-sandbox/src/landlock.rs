@@ -142,8 +142,6 @@ pub fn apply(cmd: &mut Command, policy: &Policy, min_level: Level) -> Result<Lev
     }
 
     let pre_exec = move || -> io::Result<()> {
-        // EPERM without allocating (async-signal-safe after fork).
-        let denied = || io::Error::from_raw_os_error(1);
         // No controlling terminal: /dev/tty and the parent's terminal are out of reach.
         // SAFETY (see below): setsid(2) is async-signal-safe.
         #[allow(unsafe_code)]
@@ -151,14 +149,7 @@ pub fn apply(cmd: &mut Command, policy: &Policy, min_level: Level) -> Result<Lev
         if sid < 0 {
             return Err(io::Error::last_os_error());
         }
-        // take() runs on the forked child's copy of memory, so the parent keeps
-        // the ruleset and every spawn of `cmd` gets it.
-        let ruleset = ruleset.take().ok_or_else(denied)?;
-        match ruleset.restrict_self() {
-            Ok(s) if s.ruleset == RulesetStatus::FullyEnforced => Ok(()),
-            Ok(s) if level == Level::Partial && s.ruleset != RulesetStatus::NotEnforced => Ok(()),
-            _ => Err(denied()),
-        }
+        restrict(&mut ruleset, level)
     };
     // SAFETY: the closure only calls setsid(2), prctl(2) and
     // landlock_restrict_self(2), and builds errors from raw OS codes: no
@@ -170,7 +161,22 @@ pub fn apply(cmd: &mut Command, policy: &Policy, min_level: Level) -> Result<Lev
     Ok(level)
 }
 
-fn build(policy: &Policy) -> Result<RulesetCreated, Error> {
+/// Restricts the forked child before `exec`; fails unless the kernel enforces
+/// `level`. Only raw syscalls and errors from OS codes: nothing allocates.
+pub(crate) fn restrict(ruleset: &mut Option<RulesetCreated>, level: Level) -> io::Result<()> {
+    // EPERM without allocating (async-signal-safe after fork).
+    let denied = || io::Error::from_raw_os_error(1);
+    // take() runs on the forked child's copy of memory, so the parent keeps
+    // the ruleset and every spawn of the command gets it.
+    let ruleset = ruleset.take().ok_or_else(denied)?;
+    match ruleset.restrict_self() {
+        Ok(s) if s.ruleset == RulesetStatus::FullyEnforced => Ok(()),
+        Ok(s) if level == Level::Partial && s.ruleset != RulesetStatus::NotEnforced => Ok(()),
+        _ => Err(denied()),
+    }
+}
+
+pub(crate) fn build(policy: &Policy) -> Result<RulesetCreated, Error> {
     let fs_all = AccessFs::from_all(FS_ABI);
     let mut ruleset = Ruleset::default().handle_access(fs_all)?;
     if policy.tcp.is_some() {
