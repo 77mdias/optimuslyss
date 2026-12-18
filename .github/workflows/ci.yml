@@ -70,7 +70,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (no release tags; toolchain via input)
         with:
           toolchain: stable
+          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The Linux clippy never sees the cfg(windows) code.
+      - run: cargo clippy -p oly-sandbox -p oly-agents --all-targets --locked -- -D warnings
       - run: cargo test -p oly-store -p oly-secrets -p oly-sandbox -p oly-agents --locked
 
   # ADR-03: the committed TS bindings must match the oly-api catalog.
