@@ -19,6 +19,10 @@ pub struct MessageBody {
     /// for display; the real cost lives in `usage_events`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<serde_json::Value>,
+    /// Agent messages with tool calls: `oly_agents::transcript::SavedRounds`
+    /// (`{"v": 1, "rounds": [...]}`), replayed to the model as it saw them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rounds: Option<serde_json::Value>,
 }
 
 impl MessageBody {
@@ -28,6 +32,7 @@ impl MessageBody {
             text: text.into(),
             reasoning_text: None,
             turn: None,
+            rounds: None,
         }
     }
 }

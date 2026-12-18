@@ -7,7 +7,7 @@ use specta::Type;
 use crate::{ApiError, CallContext};
 
 #[cfg(test)]
-pub(crate) const PENDING: &[&str] = &["approval.list", "approval.decide"];
+pub(crate) const PENDING: &[&str] = &[];
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct ApprovalListParams {
@@ -34,16 +34,18 @@ pub struct ApprovalDecideParams {
 /// dialog (server, until M7): `confirmation_unavailable`. Already decided:
 /// `approval_already_decided`; expired: `approval_expired`.
 pub async fn approval_decide(
-    _ctx: &CallContext,
-    _p: ApprovalDecideParams,
+    ctx: &CallContext,
+    p: ApprovalDecideParams,
 ) -> Result<Approval, ApiError> {
-    Err(ApiError::not_implemented())
+    ctx.core.approval_decide(&p.approval_id, p.decision).await
 }
 
 /// `approval.list`.
 pub async fn approval_list(
-    _ctx: &CallContext,
-    _p: ApprovalListParams,
+    ctx: &CallContext,
+    p: ApprovalListParams,
 ) -> Result<ApprovalList, ApiError> {
-    Err(ApiError::not_implemented())
+    Ok(ApprovalList {
+        approvals: ctx.core.approval_list(p.status, p.thread_id).await?,
+    })
 }

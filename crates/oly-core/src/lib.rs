@@ -30,7 +30,7 @@ pub mod memory;
 pub mod fake;
 mod hub;
 mod providers;
-mod tool_host;
+pub(crate) mod tool_host;
 mod util;
 mod vault;
 
@@ -129,6 +129,8 @@ pub struct Core {
     /// Local providers whose owner could not be checked (Windows) and were
     /// confirmed with `provider.test`: valid for this session only (D6).
     session_confirmed: Mutex<std::collections::HashSet<String>>,
+    /// Pending approvals waited on by a running batch (plan §5).
+    waiters: Mutex<HashMap<String, tokio::sync::oneshot::Sender<tool_host::Verdict>>>,
 }
 
 impl Core {
@@ -146,6 +148,8 @@ impl Core {
             .write(move |tx| {
                 oly_store::repo::agents::ensure_default(tx, &workdir.to_string_lossy())?;
                 chat::fail_running_messages(tx)?;
+                // No turn survives a restart, so no card can be answered (plan §5).
+                oly_store::repo::approvals::expire_pending_at_start(tx)?;
                 oly_store::repo::tasks::fail_running_at_start(tx)
             })
             .await
@@ -185,6 +189,7 @@ impl Core {
             redactor: config.redactor,
             turns: Mutex::default(),
             session_confirmed: Mutex::default(),
+            waiters: Mutex::default(),
         });
         core.sync_secrets().await;
         audit::spawn_prune(&core);

@@ -1218,3 +1218,84 @@ async fn chat_send_follows_the_agent_of_the_thread() {
         .await;
     assert_eq!(archived.unwrap_err().code, "agent_archived");
 }
+
+#[tokio::test]
+async fn a_turn_calls_a_tool_saves_the_rounds_and_replays_them() {
+    use oly_providers::{FinishReason, ToolCall};
+    let t = TestCore::start().await;
+    t.core.hello(Some("pt-BR")).await;
+    let ev = subscribe(&t.core);
+    let pid = local(&t).await;
+    let work = t.dir.join("agents/default/work");
+    std::fs::write(work.join("plano.txt"), "passo 1").unwrap();
+    // Round 1: the model reads a file; round 2: it answers.
+    t.connector.push_turn(vec![
+        Step::Event(ProviderEvent::ToolCall(ToolCall {
+            id: "c1".into(),
+            name: "fs_read".into(),
+            input: Ok(serde_json::json!({"path": "plano.txt"})),
+            state: None,
+        })),
+        Step::Event(ProviderEvent::Finish(FinishReason::ToolUse)),
+    ]);
+    t.connector.push_turn(vec![
+        text("O plano tem 1 passo."),
+        Step::Event(ProviderEvent::Finish(FinishReason::EndTurn)),
+    ]);
+    let sent = t
+        .core
+        .chat_send(
+            None,
+            "leia o plano".into(),
+            model(&pid, "llama3.2:3b"),
+            None,
+        )
+        .await
+        .unwrap();
+    let up = finished(&ev, &sent.task_id).await;
+    assert_eq!(up.status, TaskStatus::Done, "{:?}", up.error);
+    let reqs = t.connector.requests();
+    let second = &reqs[1];
+    assert!(
+        second
+            .system
+            .as_deref()
+            .unwrap_or("")
+            .contains("Assistente")
+    );
+    assert!(!second.tools.is_empty());
+    let result = second
+        .messages
+        .iter()
+        .flat_map(|m| &m.tool_results)
+        .next()
+        .expect("tool result sent");
+    assert!(result.output.contains("passo 1"), "{}", result.output);
+    // Next turn: the saved rounds come back as the model saw them.
+    t.connector.push_turn(vec![
+        text("ok"),
+        Step::Event(ProviderEvent::Finish(FinishReason::EndTurn)),
+    ]);
+    let again = t
+        .core
+        .chat_send(
+            Some(sent.thread_id.clone()),
+            "e agora?".into(),
+            model(&pid, "llama3.2:3b"),
+            None,
+        )
+        .await
+        .unwrap();
+    finished(&ev, &again.task_id).await;
+    let third = &t.connector.requests()[2];
+    assert!(
+        third
+            .messages
+            .iter()
+            .any(|m| m.tool_calls.iter().any(|c| c.name == "fs_read"))
+    );
+    assert_eq!(
+        third.messages.last().map(|m| m.text.as_str()),
+        Some("e agora?")
+    );
+}

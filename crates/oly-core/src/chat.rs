@@ -2,7 +2,10 @@
 
 use std::sync::{Arc, Mutex};
 
-use oly_agents::native::{self, TurnEnd, TurnOutcome};
+use oly_agents::context::{self, PromptInputs, PromptMemory};
+use oly_agents::native::{self, AgentEnd, AgentOutcome, TurnEnd};
+use oly_agents::tools::{ToolHost, TurnFlags};
+use oly_agents::transcript;
 use oly_catalog::cost_musd;
 use oly_domain::events::{EventData, StreamBatch, StreamKind, TaskStatus, TaskUpdate, UsageRecord};
 use oly_domain::{ApiError, ModelRef, ProviderKind, ProviderStatus, ReasoningEffort};
@@ -25,6 +28,8 @@ pub struct Sent {
     pub agent_message_id: String,
     /// The user text as saved (redacted).
     pub text: String,
+    /// The thread's agent.
+    pub agent_id: String,
 }
 
 /// A turn in flight: its thread, its cancel token and what was sent so far
@@ -150,10 +155,11 @@ impl Core {
             let title: String = text.chars().take(80).collect();
             let input = json!({"model": &model, "reasoning": reasoning});
             let running = turn_json(&task_id, &model, reasoning, TaskStatus::Running, p.billing);
+            let owner = agent_id.clone();
             self.store
                 .write(move |tx| {
                     if new_thread {
-                        threads::create(tx, &thr, &agent_id)?;
+                        threads::create(tx, &thr, &owner)?;
                     } else {
                         let exists: bool = tx.query_row(
                             "SELECT EXISTS (SELECT 1 FROM threads WHERE id = ?1)",
@@ -189,7 +195,7 @@ impl Core {
                         tx,
                         &tasks::NewTask {
                             id: tsk,
-                            agent_id: agents::DEFAULT_ID.into(),
+                            agent_id: owner.clone(),
                             thread_id: Some(thr),
                             title,
                             input,
@@ -220,6 +226,7 @@ impl Core {
             message_id,
             agent_message_id,
             text,
+            agent_id: agent_id.clone(),
         };
         let s = sent.clone();
         let turn = tokio::spawn(async move { core.run(s, model, reasoning, token).await });
@@ -403,7 +410,15 @@ impl Core {
         };
         let (out, status, error) = match outcome {
             Ok(out) => {
-                let (status, error) = match &out.end {
+                let end = match &out.end {
+                    AgentEnd::Turn(t) => t.clone(),
+                    AgentEnd::ToolRoundsExceeded => TurnEnd::Done,
+                };
+                let (status, error) = match &end {
+                    _ if out.end == AgentEnd::ToolRoundsExceeded => (
+                        TaskStatus::Failed,
+                        Some(ApiError::new("tool_rounds_exceeded")),
+                    ),
                     TurnEnd::Done => (TaskStatus::Done, None),
                     TurnEnd::Cancelled => (TaskStatus::Cancelled, None),
                     TurnEnd::ContentBlocked => {
@@ -451,14 +466,14 @@ impl Core {
     }
 
     async fn stream_turn(
-        &self,
+        self: &Arc<Self>,
         p: &oly_store::repo::providers::Provider,
         sent: &Sent,
         model: &ModelRef,
         reasoning: Option<ReasoningEffort>,
         token: &CancellationToken,
         topic: &str,
-    ) -> Result<TurnOutcome, ApiError> {
+    ) -> Result<AgentOutcome, ApiError> {
         // D6: the socket owner is checked again before every local turn.
         if p.kind == ProviderKind::Local {
             let owner = self
@@ -472,20 +487,32 @@ impl Core {
             }
         }
         let (client, _) = self.client(p).await?;
-        let messages = self.history(&sent.thread_id).await?;
+        let agent = self.agent_row(&sent.agent_id).await?;
+        let history = self.history(&sent.thread_id, &sent.message_id).await?;
+        let inputs = self.prompt_inputs(&agent, history, &sent.text).await?;
+        let built = context::build(&inputs);
         let max_output_tokens = self
             .catalog
             .model_meta(p.vendor, &model.model_id)
             .and_then(|m| m.max_output)
             .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
+        let host = crate::tool_host::CoreToolHost {
+            core: self.clone(),
+            agent_id: agent.id.clone(),
+            task_id: sent.task_id.clone(),
+            thread_id: sent.thread_id.clone(),
+            work_dir: std::path::PathBuf::from(&agent.workdir),
+            exec: agent.exec_enabled,
+            budget: std::sync::Mutex::default(),
+            denials: std::sync::atomic::AtomicU32::new(0),
+        };
         let req = TurnRequest {
             model: model.model_id.clone(),
-            system: None,
-            messages,
+            system: Some(built.system),
+            messages: built.messages,
             max_output_tokens: Some(max_output_tokens),
             reasoning,
-            // M2: the tools of the agent (plan §3).
-            tools: vec![],
+            tools: host.specs(),
         };
         let task_id = sent.task_id.clone();
         let partial = self
@@ -495,8 +522,14 @@ impl Core {
             .get(&task_id)
             .map(|r| r.partial.clone())
             .unwrap_or_default();
-        Ok(
-            native::run_turn(&*client.model, req, token, &self.redactor, |b| {
+        Ok(native::run_agent(
+            &*client.model,
+            req,
+            &host,
+            TurnFlags::default(),
+            token,
+            &self.redactor,
+            |b| {
                 {
                     let mut partial = partial.lock().unwrap_or_else(|e| e.into_inner());
                     for d in &b.deltas {
@@ -514,14 +547,16 @@ impl Core {
                         deltas: b.deltas,
                     }),
                 );
-            })
-            .await,
+            },
         )
+        .await)
     }
 
     /// Whole thread, oldest first, text only (M1: no compaction).
-    async fn history(&self, thread_id: &str) -> Result<Vec<ChatMessage>, ApiError> {
-        let thread_id = thread_id.to_owned();
+    /// The thread as the model saw it, without the message being answered:
+    /// agent turns with tools are replayed from their saved rounds.
+    async fn history(&self, thread_id: &str, skip: &str) -> Result<Vec<ChatMessage>, ApiError> {
+        let (thread_id, skip) = (thread_id.to_owned(), skip.to_owned());
         self.store
             .read(move |c| {
                 let mut pages = Vec::new();
@@ -534,23 +569,93 @@ impl Core {
                         None => break,
                     }
                 }
-                Ok(pages
-                    .into_iter()
-                    .rev()
-                    .flatten()
+                let mut out = Vec::new();
+                for m in pages.into_iter().rev().flatten() {
+                    if m.id == skip {
+                        continue;
+                    }
+                    if let Some(rounds) = m
+                        .body
+                        .rounds
+                        .as_ref()
+                        .and_then(|r| transcript::SavedRounds::decode(r).ok())
+                    {
+                        out.extend(transcript::to_messages(&rounds));
+                        continue;
+                    }
                     // A failed or empty turn has nothing to replay.
-                    .filter(|m| !m.body.text.is_empty())
-                    .map(|m| {
-                        let role = match m.role {
-                            messages::Role::User => Role::User,
-                            messages::Role::Agent => Role::Assistant,
-                        };
-                        ChatMessage::text(role, m.body.text)
-                    })
-                    .collect())
+                    if m.body.text.is_empty() {
+                        continue;
+                    }
+                    let role = match m.role {
+                        messages::Role::User => Role::User,
+                        messages::Role::Agent => Role::Assistant,
+                    };
+                    out.push(ChatMessage::text(role, m.body.text));
+                }
+                Ok(out)
             })
             .await
             .map_err(store_err)
+    }
+
+    /// Identity, confirmed instructions, core memories in the budget and up to
+    /// three recalls for the user's text (plan §3.3).
+    async fn prompt_inputs(
+        &self,
+        agent: &agents::AgentRow,
+        history: Vec<ChatMessage>,
+        user_text: &str,
+    ) -> Result<PromptInputs, ApiError> {
+        let (id, budget, text) = (
+            agent.id.clone(),
+            agent.memory_budget_tokens,
+            user_text.to_owned(),
+        );
+        let (instructions, core, recall) = self
+            .store
+            .read(move |c| {
+                let instructions = agents::confirmed_instructions(c, &id)?;
+                let (core, _) = oly_store::repo::memory::core_for_prompt(c, &id, budget)?;
+                let hits = oly_store::repo::memory::search(c, &id, &text, None, 10)?;
+                Ok((instructions, core, hits.items))
+            })
+            .await
+            .map_err(store_err)?;
+        let prompt = |m: &oly_store::repo::memory::MemoryRow| PromptMemory {
+            id: m.id.clone(),
+            body: m.body.clone(),
+            updated_at: m.updated_at.clone(),
+            author_is_user: m.author == oly_store::repo::memory::Author::User,
+            tainted: m.tainted,
+        };
+        let core_ids: Vec<&str> = core.iter().map(|m| m.id.as_str()).collect();
+        let mut used = 0;
+        let recall: Vec<PromptMemory> = recall
+            .iter()
+            .map(|(m, _)| m)
+            .filter(|m| !core_ids.contains(&m.id.as_str()))
+            .take_while(|m| {
+                used += m.tokens;
+                used <= context::RECALL_MAX_TOKENS
+            })
+            .take(context::RECALL_MAX)
+            .map(prompt)
+            .collect();
+        Ok(PromptInputs {
+            name: agent.name.clone(),
+            role: agent.role.clone(),
+            description: agent.description.clone(),
+            instructions,
+            core: core.iter().map(prompt).collect(),
+            recall,
+            // shortcut: no `threads.context` yet, so the system is rebuilt every
+            // turn with the current memories (correct, loses the prompt cache).
+            snapshot: None,
+            summary: None,
+            history,
+            user_text: user_text.to_owned(),
+        })
     }
 
     fn error_context(
@@ -577,7 +682,7 @@ impl Core {
         model: ModelRef,
         reasoning: Option<ReasoningEffort>,
         p: Option<oly_store::repo::providers::Provider>,
-        out: Option<TurnOutcome>,
+        out: Option<AgentOutcome>,
         status: TaskStatus,
         error: Option<ApiError>,
     ) {
@@ -603,8 +708,21 @@ impl Core {
         turn["est_cost_musd"] = json!(cost.and_then(|c| u32::try_from(c).ok()));
         turn["price_version"] = json!(price_version);
         turn["duration_ms"] = json!(duration_ms);
-        let (text, reasoning_text) = out
-            .map(|o| (o.text, (!o.reasoning.is_empty()).then_some(o.reasoning)))
+        let (text, reasoning_text, rounds) = out
+            .map(|o| {
+                // Saved only when the turn called tools: plain answers stay text.
+                let rounds = o
+                    .rounds
+                    .iter()
+                    .any(|r| !r.calls.is_empty())
+                    .then(|| serde_json::to_value(transcript::SavedRounds::new(o.rounds)).ok())
+                    .flatten();
+                (
+                    o.text,
+                    (!o.reasoning.is_empty()).then_some(o.reasoning),
+                    rounds,
+                )
+            })
             .unwrap_or_default();
         let new_usage = match (usage, &p) {
             (Some(u), Some(p)) => Some(usage::NewUsage {
@@ -614,7 +732,7 @@ impl Core {
                 vendor: p.vendor,
                 model_id: model.model_id.clone(),
                 billing,
-                agent_id: Some(agents::DEFAULT_ID.into()),
+                agent_id: Some(sent.agent_id.clone()),
                 task_id: Some(sent.task_id.clone()),
                 usage: u,
                 duration_ms,
@@ -634,6 +752,7 @@ impl Core {
             text,
             reasoning_text,
             turn: Some(turn),
+            rounds,
         };
         let saved = self
             .store

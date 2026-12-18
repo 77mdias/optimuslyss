@@ -1,2 +1,1634 @@
-//! `CoreToolHost`: policy, approvals, audit and execution behind
-//! `oly_agents::tools::ToolHost` (plan §1, b4). Filled by (b4).
+//! `CoreToolHost` (plan §1 b4, §5): the core side of a turn's tool calls.
+//! Each call is resolved, decided by `oly_policy`, audited **before** it runs
+//! (in the same transaction as the decision: if the record fails, nothing
+//! runs), asked to the owner when needed (one card per action, 15 minutes,
+//! native dialog), decided again after the answer (no TOCTOU), run, audited
+//! again with its result, and answered with one `ToolOutput`.
+//! MCP tools join with the `mcp.*` slice.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use futures_util::future::{BoxFuture, join_all};
+use oly_agents::tools::{
+    self, Provenance, ToolCall, ToolHost, ToolOutput, ToolSpec, TurnFlags, fs, memory as mtools,
+    shell,
+};
+use oly_domain::ApiError;
+use oly_domain::events::{
+    EventData, StreamBatch, StreamDelta, StreamKind, ToolKind, ToolStatus, ToolStep,
+};
+use oly_domain::policy::{Approval, ApprovalAction, ApprovalStatus, RiskLevel, RiskReason};
+use oly_policy::{AgentRules, AlwaysRule, Decision, FolderRule, Request, TaskState};
+use oly_store::repo::audit::NewAuditRow;
+use oly_store::repo::memory::{self as mrepo, Author, MemoryEdit, NewMemory};
+use oly_store::repo::{approvals, grants};
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
+
+use crate::agents::{sha256_hex, tilde};
+use crate::grants::{exec_always_asks, visible};
+use crate::{Core, iso, new_id, now_iso, store_err};
+
+/// A11 / A-12: an approval waits this long, then the call gets `approval_expired`.
+pub const APPROVAL_TTL: Duration = oly_policy::APPROVAL_TTL;
+/// Read and execute for every command the agent runs (system libraries).
+pub(crate) const SYSTEM_DIRS: &[&str] = &["/usr", "/bin", "/lib", "/lib64", "/etc"];
+
+/// What the owner answered for one card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    Approved,
+    Denied,
+}
+
+/// One call, resolved: what the policy sees and what runs.
+#[derive(Debug, Clone)]
+enum Op {
+    List {
+        root: PathBuf,
+        rel: PathBuf,
+    },
+    Read {
+        root: PathBuf,
+        rel: PathBuf,
+    },
+    Search {
+        root: PathBuf,
+        rel: PathBuf,
+        query: String,
+    },
+    Write {
+        root: PathBuf,
+        rel: PathBuf,
+        content: String,
+    },
+    Edit {
+        root: PathBuf,
+        rel: PathBuf,
+        old: String,
+        new: String,
+    },
+    Delete {
+        root: PathBuf,
+        rel: PathBuf,
+    },
+    Exec {
+        argv: Vec<String>,
+        cwd: PathBuf,
+        network: bool,
+        timeout: Duration,
+        shell_syntax: bool,
+    },
+    MemSave(mtools::SaveArgs),
+    MemFind(mtools::FindArgs),
+    MemFix(mtools::FixArgs),
+    MemDrop(mtools::DropArgs),
+}
+
+/// A call waiting for the owner: index, call, action, risk, reasons, "Sempre" scope.
+type Ask<'a> = (
+    usize,
+    &'a Prepared,
+    ApprovalAction,
+    RiskLevel,
+    Vec<RiskReason>,
+    Option<String>,
+);
+
+struct Prepared {
+    op: Op,
+    /// Agent's reason for the card (untrusted, shown in quotes).
+    reason: Option<String>,
+    /// SHA-256 of the call (name and arguments): what an approval covers.
+    hash: String,
+}
+
+impl Op {
+    fn full(root: &Path, rel: &Path) -> PathBuf {
+        if rel.as_os_str().is_empty() {
+            root.to_owned()
+        } else {
+            root.join(rel)
+        }
+    }
+
+    fn path(&self) -> Option<PathBuf> {
+        match self {
+            Op::List { root, rel }
+            | Op::Read { root, rel }
+            | Op::Search { root, rel, .. }
+            | Op::Write { root, rel, .. }
+            | Op::Edit { root, rel, .. }
+            | Op::Delete { root, rel } => Some(Op::full(root, rel)),
+            _ => None,
+        }
+    }
+
+    /// The audit action and kind.
+    fn action(&self) -> (&'static str, &'static str) {
+        match self {
+            Op::List { .. } => ("fs.list", "file"),
+            Op::Read { .. } | Op::Search { .. } => ("fs.read", "file"),
+            Op::Write { .. } => ("fs.write", "file"),
+            Op::Edit { .. } => ("fs.edit", "file"),
+            Op::Delete { .. } => ("fs.delete", "file"),
+            Op::Exec { .. } => ("exec", "command"),
+            Op::MemSave(_) => ("memory.save", "memory"),
+            Op::MemFind(_) => ("memory.find", "memory"),
+            Op::MemFix(_) => ("memory.fix", "memory"),
+            Op::MemDrop(_) => ("memory.drop", "memory"),
+        }
+    }
+
+    /// Actions with a result get a second `*.done` record (D-M2-13).
+    fn has_done(&self) -> bool {
+        matches!(
+            self,
+            Op::Write { .. } | Op::Edit { .. } | Op::Delete { .. } | Op::Exec { .. }
+        )
+    }
+
+    fn resource(&self) -> String {
+        match self {
+            Op::Exec { argv, .. } => visible(&argv.join(" ")),
+            Op::MemSave(_) | Op::MemFind(_) => "memory".into(),
+            Op::MemFix(a) => a.memory_id.clone(),
+            Op::MemDrop(a) => a.memory_id.clone(),
+            other => visible(&tilde(&other.path().unwrap_or_default().to_string_lossy())),
+        }
+    }
+}
+
+fn output(
+    text: impl Into<String>,
+    is_error: bool,
+    provenance: Provenance,
+    taints: bool,
+) -> ToolOutput {
+    ToolOutput {
+        text: text.into(),
+        is_error,
+        provenance,
+        taints,
+    }
+}
+
+fn refusal(code: &str) -> ToolOutput {
+    output(format!("error: {code}"), true, Provenance::Policy, false)
+}
+
+fn call_hash(call: &ToolCall) -> String {
+    let value = json!({"name": call.name, "input": call.input.as_ref().ok()});
+    sha256_hex(value.to_string().as_bytes())
+}
+
+fn parse<T: serde::de::DeserializeOwned>(call: &ToolCall) -> Result<T, ToolOutput> {
+    let input = call
+        .input
+        .as_ref()
+        .map_err(|_| refusal("invalid_tool_arguments"))?;
+    serde_json::from_value(input.clone()).map_err(|_| refusal("invalid_tool_arguments"))
+}
+
+pub(crate) struct CoreToolHost {
+    pub core: Arc<Core>,
+    pub agent_id: String,
+    pub task_id: String,
+    pub thread_id: String,
+    pub work_dir: PathBuf,
+    pub exec: bool,
+    pub budget: Mutex<mtools::WriteBudget>,
+    pub denials: AtomicU32,
+}
+
+impl CoreToolHost {
+    /// The agent's rules as stored now: read on every batch, so a change of
+    /// the Permissions tab applies to the next call.
+    async fn rules(&self) -> Result<AgentRules, ApiError> {
+        let id = self.agent_id.clone();
+        let g = self
+            .core
+            .store
+            .read(move |c| grants::get(c, &id))
+            .await
+            .map_err(store_err)?
+            .ok_or_else(|| ApiError::new("not_found"))?;
+        let isolation = oly_sandbox::isolation_status();
+        Ok(AgentRules {
+            work_dir: self.work_dir.clone(),
+            folders: g
+                .folders
+                .iter()
+                .map(|f| FolderRule {
+                    path: PathBuf::from(&f.path),
+                    read: f.read || f.write,
+                    write: f.write,
+                })
+                .collect(),
+            deny: self.core.deny_list(),
+            exec_enabled: g.exec_enabled,
+            exec_allow: g
+                .exec_allow
+                .iter()
+                .map(|p| p.split_whitespace().map(str::to_owned).collect())
+                .collect(),
+            confirm: g.confirm,
+            always: g
+                .rules
+                .iter()
+                .map(|r| AlwaysRule {
+                    action: r.action,
+                    scope: r.scope.clone(),
+                })
+                .collect(),
+            exec_always_asks: exec_always_asks(&isolation),
+        })
+    }
+
+    /// Granted roots for `fs::resolve`: the work folder and every granted one.
+    fn roots(&self, rules: &AgentRules) -> Vec<PathBuf> {
+        std::iter::once(self.work_dir.clone())
+            .chain(
+                rules
+                    .folders
+                    .iter()
+                    .filter(|f| f.read)
+                    .map(|f| f.path.clone()),
+            )
+            .collect()
+    }
+
+    fn prepare(&self, call: &ToolCall, rules: &AgentRules) -> Result<Prepared, ToolOutput> {
+        let roots = self.roots(rules);
+        let resolve = |p: Option<&str>| {
+            fs::resolve(p.unwrap_or("."), &self.work_dir, &roots).map_err(|e| refusal(e.code()))
+        };
+        let (op, reason) = match call.name.as_str() {
+            "fs_list" => {
+                let a: fs::PathArgs = parse(call)?;
+                let (root, rel) = resolve(a.path.as_deref())?;
+                (Op::List { root, rel }, a.reason)
+            }
+            "fs_read" => {
+                let a: fs::PathArgs = parse(call)?;
+                let (root, rel) = resolve(a.path.as_deref())?;
+                (Op::Read { root, rel }, a.reason)
+            }
+            "fs_search" => {
+                let a: fs::SearchArgs = parse(call)?;
+                let (root, rel) = resolve(a.path.as_deref())?;
+                (
+                    Op::Search {
+                        root,
+                        rel,
+                        query: a.query,
+                    },
+                    None,
+                )
+            }
+            "fs_write" => {
+                let a: fs::WriteArgs = parse(call)?;
+                let (root, rel) = resolve(Some(&a.path))?;
+                (
+                    Op::Write {
+                        root,
+                        rel,
+                        content: a.content,
+                    },
+                    a.reason,
+                )
+            }
+            "fs_edit" => {
+                let a: fs::EditArgs = parse(call)?;
+                let (root, rel) = resolve(Some(&a.path))?;
+                (
+                    Op::Edit {
+                        root,
+                        rel,
+                        old: a.old,
+                        new: a.new,
+                    },
+                    a.reason,
+                )
+            }
+            "fs_delete" => {
+                let a: fs::PathArgs = parse(call)?;
+                let (root, rel) = resolve(a.path.as_deref())?;
+                (Op::Delete { root, rel }, a.reason)
+            }
+            "shell_run" if self.exec => {
+                let a: shell::ShellArgs = parse(call)?;
+                if a.argv.is_empty() {
+                    return Err(refusal("invalid_tool_arguments"));
+                }
+                let cwd = match &a.cwd {
+                    None => self.work_dir.clone(),
+                    Some(c) => {
+                        let (root, rel) = resolve(Some(c))?;
+                        Op::full(&root, &rel)
+                    }
+                };
+                let writable: Vec<PathBuf> = std::iter::once(self.work_dir.clone())
+                    .chain(
+                        rules
+                            .folders
+                            .iter()
+                            .filter(|f| f.write)
+                            .map(|f| f.path.clone()),
+                    )
+                    .collect();
+                let program = shell::resolve_program(&a.argv[0], &cwd, &writable)
+                    .ok_or_else(|| refusal("command_not_found"))?;
+                let mut argv = a.argv.clone();
+                argv[0] = program.to_string_lossy().into_owned();
+                let shell_syntax = shell::shell_syntax(&a.argv);
+                (
+                    Op::Exec {
+                        argv,
+                        cwd,
+                        network: a.network,
+                        timeout: a.timeout(),
+                        shell_syntax,
+                    },
+                    a.reason,
+                )
+            }
+            "memory_save" => (Op::MemSave(parse(call)?), None),
+            "memory_find" => (Op::MemFind(parse(call)?), None),
+            "memory_fix" => (Op::MemFix(parse(call)?), None),
+            "memory_drop" => (Op::MemDrop(parse(call)?), None),
+            _ => return Err(refusal("unknown_tool")),
+        };
+        Ok(Prepared {
+            op,
+            reason,
+            hash: call_hash(call),
+        })
+    }
+
+    /// The agent's own memories need no policy; everything else is decided.
+    fn decide(&self, p: &Prepared, rules: &AgentRules, tainted: bool) -> Decision {
+        let task = TaskState {
+            tainted,
+            denials: self.denials.load(Ordering::SeqCst),
+        };
+        let decision = |r: Request<'_>| oly_policy::decide(rules, &r, task);
+        match &p.op {
+            Op::List { .. } => decision(Request::List {
+                path: &p.op.path().unwrap_or_default(),
+            }),
+            Op::Read { .. } | Op::Search { .. } => decision(Request::Read {
+                path: &p.op.path().unwrap_or_default(),
+            }),
+            Op::Write { .. } | Op::Edit { .. } => {
+                let path = p.op.path().unwrap_or_default();
+                let exists = std::fs::symlink_metadata(&path).is_ok();
+                decision(Request::Write {
+                    path: &path,
+                    exists,
+                })
+            }
+            Op::Delete { .. } => decision(Request::Delete {
+                path: &p.op.path().unwrap_or_default(),
+            }),
+            Op::Exec {
+                argv,
+                cwd,
+                network,
+                shell_syntax,
+                ..
+            } => decision(Request::Exec {
+                argv,
+                cwd,
+                network: *network,
+                shell_syntax: *shell_syntax,
+            }),
+            Op::MemSave(_) | Op::MemFind(_) | Op::MemFix(_) | Op::MemDrop(_) => Decision::Allow,
+        }
+    }
+
+    fn audit_row(
+        &self,
+        p: &Prepared,
+        decision: &str,
+        reason: Option<&str>,
+        detail: Option<Value>,
+    ) -> NewAuditRow {
+        let (action, kind) = p.op.action();
+        NewAuditRow {
+            actor: format!("agent:{}", self.agent_id),
+            agent_id: Some(self.agent_id.clone()),
+            action: action.into(),
+            kind: kind.into(),
+            resource: p.op.resource(),
+            decision: decision.into(),
+            reason: reason.map(str::to_owned),
+            task_id: Some(self.task_id.clone()),
+            thread_id: Some(self.thread_id.clone()),
+            detail,
+        }
+    }
+
+    async fn append(&self, key: &[u8; 32], rows: Vec<NewAuditRow>) -> Result<(), ApiError> {
+        let key = *key;
+        self.core
+            .store
+            .write(move |tx| {
+                for r in &rows {
+                    oly_store::repo::audit::append(tx, &key, r)?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(store_err)
+    }
+
+    /// The audit record of a file call refused while resolving its path.
+    fn refused_row(&self, call: &ToolCall, out: &ToolOutput) -> Option<NewAuditRow> {
+        let action = match call.name.as_str() {
+            "fs_list" => "fs.list",
+            "fs_read" | "fs_search" => "fs.read",
+            "fs_write" => "fs.write",
+            "fs_edit" => "fs.edit",
+            "fs_delete" => "fs.delete",
+            _ => return None,
+        };
+        let path = call.input.as_ref().ok()?.get("path")?.as_str()?;
+        Some(NewAuditRow {
+            actor: format!("agent:{}", self.agent_id),
+            agent_id: Some(self.agent_id.clone()),
+            action: action.into(),
+            kind: "file".into(),
+            resource: visible(path),
+            decision: "deny".into(),
+            reason: out.text.strip_prefix("error: ").map(str::to_owned),
+            task_id: Some(self.task_id.clone()),
+            thread_id: Some(self.thread_id.clone()),
+            detail: None,
+        })
+    }
+
+    fn step(&self, call: &ToolCall, status: ToolStatus, approval_id: Option<String>) {
+        let kind = if call.name.starts_with("fs_") {
+            ToolKind::File
+        } else if call.name == "shell_run" {
+            ToolKind::Command
+        } else if call.name.starts_with("memory_") {
+            ToolKind::Memory
+        } else {
+            ToolKind::Mcp
+        };
+        let step = ToolStep {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            kind,
+            target: String::new(),
+            status,
+            input_preview: None,
+            output_preview: None,
+            output_bytes: None,
+            duration_ms: None,
+            exit_code: None,
+            approval_id,
+            audit_seq: None,
+            error: None,
+        };
+        self.core.hub.publish(
+            &format!("task.stream:{}", self.task_id),
+            now_iso(),
+            EventData::TaskStream(StreamBatch {
+                task_id: self.task_id.clone(),
+                deltas: vec![StreamDelta {
+                    kind: StreamKind::Tool,
+                    text: String::new(),
+                    tool: Some(step),
+                }],
+            }),
+        );
+    }
+
+    /// One card per action for the asks of this round; waits for each answer,
+    /// the expiry or the cancel. Returns the verdict per prepared index.
+    async fn ask(
+        &self,
+        key: &[u8; 32],
+        calls: &[ToolCall],
+        asks: Vec<Ask<'_>>,
+        cancel: &CancellationToken,
+    ) -> Vec<(usize, Result<Verdict, &'static str>)> {
+        let mut cards: Vec<(ApprovalAction, Vec<usize>)> = Vec::new();
+        for (i, _, action, ..) in &asks {
+            match cards.iter_mut().find(|(a, _)| a == action) {
+                Some((_, v)) => v.push(*i),
+                None => cards.push((*action, vec![*i])),
+            }
+        }
+        let futures = cards.into_iter().map(|(action, idx)| {
+            let members: Vec<_> = asks.iter().filter(|a| idx.contains(&a.0)).collect();
+            async move {
+                let rank = |r: RiskLevel| match r {
+                    RiskLevel::Low => 0,
+                    RiskLevel::Medium => 1,
+                    RiskLevel::High => 2,
+                };
+                let risk = members
+                    .iter()
+                    .map(|m| m.3)
+                    .max_by_key(|r| rank(*r))
+                    .unwrap_or(RiskLevel::Medium);
+                let mut reasons: Vec<RiskReason> = Vec::new();
+                for m in &members {
+                    for r in &m.4 {
+                        if !reasons.contains(r) {
+                            reasons.push(*r);
+                        }
+                    }
+                }
+                let always_scope = if members.len() == 1 {
+                    members[0].5.clone()
+                } else {
+                    None
+                };
+                let id = new_id("apr");
+                let expires_at = iso(SystemTime::now() + APPROVAL_TTL);
+                let resources: Vec<String> = members.iter().map(|m| m.1.op.resource()).collect();
+                let folder = members[0]
+                    .1
+                    .op
+                    .path()
+                    .and_then(|p| p.parent().map(|f| tilde(&f.to_string_lossy())));
+                let agent_reason = members
+                    .iter()
+                    .find_map(|m| m.1.reason.clone())
+                    .map(|r| visible(&r));
+                let approval = Approval {
+                    id: id.clone(),
+                    task_id: self.task_id.clone(),
+                    agent_id: self.agent_id.clone(),
+                    thread_id: Some(self.thread_id.clone()),
+                    action,
+                    resources: resources.clone(),
+                    folder,
+                    agent_reason,
+                    risk,
+                    risk_reasons: reasons,
+                    always_scope,
+                    status: ApprovalStatus::Pending,
+                    requested_at: now_iso(),
+                    expires_at: expires_at.clone(),
+                    decided_at: None,
+                };
+                let (tx, rx) = oneshot::channel();
+                self.core
+                    .waiters
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id.clone(), tx);
+                let new = approvals::NewApproval {
+                    id: id.clone(),
+                    task_id: self.task_id.clone(),
+                    agent_id: self.agent_id.clone(),
+                    thread_id: Some(self.thread_id.clone()),
+                    action,
+                    action_hashes: members.iter().map(|m| m.1.hash.clone()).collect(),
+                    detail: serde_json::to_value(&approval).unwrap_or(Value::Null),
+                    expires_at,
+                };
+                let request = NewAuditRow {
+                    actor: format!("agent:{}", self.agent_id),
+                    agent_id: Some(self.agent_id.clone()),
+                    action: "approval.request".into(),
+                    kind: "approval".into(),
+                    resource: resources.join(", "),
+                    decision: "allow".into(),
+                    task_id: Some(self.task_id.clone()),
+                    thread_id: Some(self.thread_id.clone()),
+                    detail: Some(json!({"approval_id": id, "risk": risk})),
+                    ..NewAuditRow::default()
+                };
+                let k = *key;
+                let saved = self
+                    .core
+                    .store
+                    .write(move |t| {
+                        approvals::insert(t, &new)?;
+                        oly_store::repo::audit::append(t, &k, &request).map(|_| ())
+                    })
+                    .await;
+                if saved.is_err() {
+                    self.core
+                        .waiters
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&id);
+                    return idx
+                        .into_iter()
+                        .map(|i| (i, Err("internal")))
+                        .collect::<Vec<_>>();
+                }
+                for i in &idx {
+                    self.step(&calls[*i], ToolStatus::WaitingApproval, Some(id.clone()));
+                }
+                self.core.hub.publish(
+                    "approval.requested",
+                    now_iso(),
+                    EventData::ApprovalRequested(approval),
+                );
+                let verdict = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err("cancelled"),
+                    r = rx => r.map_err(|_| "cancelled"),
+                    _ = tokio::time::sleep(APPROVAL_TTL) => Err("approval_expired"),
+                };
+                self.core
+                    .waiters
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+                if let Err(why) = verdict {
+                    let task = self.task_id.clone();
+                    let _ = self
+                        .core
+                        .store
+                        .write(move |t| {
+                            if why == "approval_expired" {
+                                // A second of slack: the timer and `expires_at` may round apart.
+                                approvals::expire_due(
+                                    t,
+                                    &iso(SystemTime::now() + Duration::from_secs(1)),
+                                )?;
+                            } else {
+                                approvals::cancel_for_task(t, &task)?;
+                            }
+                            Ok(())
+                        })
+                        .await;
+                    self.core.publish_decided(&id).await;
+                }
+                idx.into_iter().map(|i| (i, verdict)).collect::<Vec<_>>()
+            }
+        });
+        join_all(futures).await.into_iter().flatten().collect()
+    }
+
+    /// Runs one allowed call; `(output, detail for *.done)`.
+    async fn run(
+        &self,
+        p: &Prepared,
+        tainted: bool,
+        cancel: &CancellationToken,
+    ) -> (ToolOutput, Option<Value>) {
+        let file = |path: &Path| Provenance::File(path.to_string_lossy().into_owned());
+        let outside = |path: &Path| !path.starts_with(&self.work_dir);
+        let blocking = |f: Box<dyn FnOnce() -> Result<String, fs::FsError> + Send>| async move {
+            tokio::task::spawn_blocking(f)
+                .await
+                .unwrap_or(Err(fs::FsError::NotFound))
+        };
+        match p.op.clone() {
+            Op::List { root, rel } => {
+                let path = Op::full(&root, &rel);
+                let r = blocking(Box::new(move || fs::list(&root, &rel))).await;
+                (fs_out(r, file(&path), outside(&path)), None)
+            }
+            Op::Read { root, rel } => {
+                let path = Op::full(&root, &rel);
+                let r = blocking(Box::new(move || fs::read(&root, &rel))).await;
+                (fs_out(r, file(&path), outside(&path)), None)
+            }
+            Op::Search { root, rel, query } => {
+                let path = Op::full(&root, &rel);
+                let r = blocking(Box::new(move || fs::search(&root, &rel, &query))).await;
+                (fs_out(r, file(&path), outside(&path)), None)
+            }
+            Op::Write { root, rel, content } => {
+                let path = Op::full(&root, &rel);
+                let (bytes, sha) = (content.len(), sha256_hex(content.as_bytes()));
+                let r = blocking(Box::new(move || fs::write(&root, &rel, &content))).await;
+                let ok = r.is_ok();
+                (
+                    fs_out(r, file(&path), false),
+                    Some(json!({"bytes": bytes, "sha256": sha, "ok": ok})),
+                )
+            }
+            Op::Edit {
+                root,
+                rel,
+                old,
+                new,
+            } => {
+                let path = Op::full(&root, &rel);
+                let r = blocking(Box::new(move || fs::edit(&root, &rel, &old, &new))).await;
+                let ok = r.is_ok();
+                (fs_out(r, file(&path), false), Some(json!({"ok": ok})))
+            }
+            Op::Delete { root, rel } => {
+                let path = Op::full(&root, &rel);
+                let r = blocking(Box::new(move || fs::delete(&root, &rel))).await;
+                let ok = r.is_ok();
+                (fs_out(r, file(&path), false), Some(json!({"ok": ok})))
+            }
+            Op::Exec {
+                argv,
+                cwd,
+                network,
+                timeout,
+                ..
+            } => {
+                let rules = match self.rules().await {
+                    Ok(r) => r,
+                    Err(e) => return (refusal(&e.code), None),
+                };
+                let program = PathBuf::from(&argv[0]);
+                let mut read_exec: Vec<PathBuf> = SYSTEM_DIRS.iter().map(PathBuf::from).collect();
+                read_exec.extend(program.parent().map(PathBuf::from));
+                let policy = oly_sandbox::SpawnPolicy {
+                    read_exec,
+                    read_write: std::iter::once(self.work_dir.clone())
+                        .chain(
+                            rules
+                                .folders
+                                .iter()
+                                .filter(|f| f.write)
+                                .map(|f| f.path.clone()),
+                        )
+                        .collect(),
+                    read_only: rules
+                        .folders
+                        .iter()
+                        .filter(|f| f.read && !f.write)
+                        .map(|f| f.path.clone())
+                        .collect(),
+                    network,
+                    envs: vec![],
+                    limits: oly_sandbox::Limits::AGENT,
+                };
+                let start = Instant::now();
+                match shell::run(
+                    &program,
+                    &argv[1..],
+                    &cwd,
+                    &policy,
+                    oly_sandbox::Level::Unavailable,
+                    timeout,
+                    cancel,
+                )
+                .await
+                {
+                    Ok(r) => {
+                        let detail = json!({
+                            "exit": match r.ended { shell::Ended::Exited(c) => Some(c), _ => None },
+                            "ended": format!("{:?}", r.ended),
+                            "ms": start.elapsed().as_millis() as u64,
+                        });
+                        let prov = Provenance::Shell(
+                            program
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned(),
+                        );
+                        (
+                            output(r.to_model(), r.is_error(), prov, false),
+                            Some(detail),
+                        )
+                    }
+                    Err(e) => (
+                        refusal(match e {
+                            oly_sandbox::SpawnError::BelowMinimum { .. } => {
+                                "isolation_below_minimum"
+                            }
+                            _ => "spawn_failed",
+                        }),
+                        Some(json!({"ok": false})),
+                    ),
+                }
+            }
+            Op::MemSave(a) => self.mem_save(a, tainted).await,
+            Op::MemFind(a) => self.mem_find(a).await,
+            Op::MemFix(a) => self.mem_fix(a, tainted).await,
+            Op::MemDrop(a) => self.mem_drop(a).await,
+        }
+    }
+
+    async fn mem_save(&self, a: mtools::SaveArgs, tainted: bool) -> (ToolOutput, Option<Value>) {
+        if let Err(code) = mtools::check_body(&a.body) {
+            return (refusal(code), None);
+        }
+        if !self.budget.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            return (refusal("memory_write_limit"), None);
+        }
+        let place = mtools::placement(a.tier, tainted);
+        let new = NewMemory {
+            id: new_id("mem"),
+            body: a.body,
+            tier: tier(place.tier),
+            author: Author::Agent,
+            user_locked: false,
+            tainted: place.tainted,
+            source_task_id: Some(self.task_id.clone()),
+        };
+        let agent = self.agent_id.clone();
+        match self
+            .core
+            .store
+            .write(move |t| mrepo::insert(t, &agent, &new))
+            .await
+        {
+            Ok(Ok(m)) => {
+                self.core.memory_changed(
+                    &self.agent_id,
+                    &m.id,
+                    oly_domain::events::ChangeKind::Added,
+                );
+                (
+                    output(
+                        format!("saved {} as {:?}", m.id, m.tier),
+                        false,
+                        Provenance::Memory,
+                        false,
+                    ),
+                    None,
+                )
+            }
+            Ok(Err(r)) => (refusal(&crate::memory::refused(r).code), None),
+            Err(e) => (refusal(&store_err(e).code), None),
+        }
+    }
+
+    async fn mem_find(&self, a: mtools::FindArgs) -> (ToolOutput, Option<Value>) {
+        match self
+            .core
+            .memory_search(&self.agent_id, &a.query, None, Some(20))
+            .await
+        {
+            Ok(page) => {
+                let taints = page
+                    .items
+                    .iter()
+                    .any(|(m, _)| m.tainted || m.author == Author::Agent);
+                let text = page
+                    .items
+                    .iter()
+                    .map(|(m, _)| format!("[{}] {}", m.id, m.body))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let text = if text.is_empty() {
+                    "no memories found".into()
+                } else {
+                    text
+                };
+                (
+                    output(
+                        text,
+                        false,
+                        Provenance::Memory,
+                        taints && page.items.iter().any(|(m, _)| m.tainted),
+                    ),
+                    None,
+                )
+            }
+            Err(e) => (refusal(&e.code), None),
+        }
+    }
+
+    async fn mem_fix(&self, a: mtools::FixArgs, tainted: bool) -> (ToolOutput, Option<Value>) {
+        if !self.budget.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            return (refusal("memory_write_limit"), None);
+        }
+        let (agent, id) = (self.agent_id.clone(), a.memory_id.clone());
+        let current = match self
+            .core
+            .store
+            .read({
+                let (agent, id) = (agent.clone(), id.clone());
+                move |c| mrepo::get(c, &agent, &id)
+            })
+            .await
+        {
+            Ok(Some(m)) => m,
+            Ok(None) => return (refusal("memory_not_found"), None),
+            Err(e) => return (refusal(&store_err(e).code), None),
+        };
+        let body = a.body.unwrap_or(current.body.clone());
+        if let Err(code) = mtools::check_body(&body) {
+            return (refusal(code), None);
+        }
+        let asked = a.tier.or(Some(match current.tier {
+            mrepo::Tier::Core => mtools::Tier::Core,
+            mrepo::Tier::Recall => mtools::Tier::Recall,
+        }));
+        let place = mtools::placement(asked, tainted);
+        let edit = MemoryEdit {
+            body,
+            tier: tier(place.tier),
+            user_locked: false,
+            by: Author::Agent,
+            tainted: place.tainted,
+        };
+        match self
+            .core
+            .store
+            .write(move |t| mrepo::update(t, &agent, &id, &edit))
+            .await
+        {
+            Ok(Ok(m)) => {
+                self.core.memory_changed(
+                    &self.agent_id,
+                    &m.id,
+                    oly_domain::events::ChangeKind::Changed,
+                );
+                (
+                    output(
+                        format!("updated {}", m.id),
+                        false,
+                        Provenance::Memory,
+                        false,
+                    ),
+                    None,
+                )
+            }
+            Ok(Err(r)) => (refusal(&crate::memory::refused(r).code), None),
+            Err(e) => (refusal(&store_err(e).code), None),
+        }
+    }
+
+    async fn mem_drop(&self, a: mtools::DropArgs) -> (ToolOutput, Option<Value>) {
+        if !self.budget.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            return (refusal("memory_write_limit"), None);
+        }
+        let (agent, id) = (self.agent_id.clone(), a.memory_id.clone());
+        match self
+            .core
+            .store
+            .write(move |t| mrepo::delete(t, &agent, &id, Author::Agent))
+            .await
+        {
+            Ok(Ok(())) => {
+                let _ = self.core.store.checkpoint().await;
+                self.core.memory_changed(
+                    &self.agent_id,
+                    &a.memory_id,
+                    oly_domain::events::ChangeKind::Removed,
+                );
+                (
+                    output(
+                        format!("deleted {}", a.memory_id),
+                        false,
+                        Provenance::Memory,
+                        false,
+                    ),
+                    None,
+                )
+            }
+            Ok(Err(r)) => (refusal(&crate::memory::refused(r).code), None),
+            Err(e) => (refusal(&store_err(e).code), None),
+        }
+    }
+
+    async fn batch(
+        &self,
+        calls: &[ToolCall],
+        flags: TurnFlags,
+        cancel: &CancellationToken,
+    ) -> Vec<ToolOutput> {
+        let n = calls.len();
+        let mut outs: Vec<Option<ToolOutput>> = vec![None; n];
+        // No audit, no action (plan §7): a locked vault refuses every call.
+        let key = match self.core.audit_key() {
+            Ok(k) => k,
+            Err(e) => return (0..n).map(|_| refusal(&e.code)).collect(),
+        };
+        let rules = match self.rules().await {
+            Ok(r) => r,
+            Err(e) => return (0..n).map(|_| refusal(&e.code)).collect(),
+        };
+        let mut prepared: Vec<Option<Prepared>> = Vec::with_capacity(n);
+        for (i, call) in calls.iter().enumerate() {
+            match self.prepare(call, &rules) {
+                Ok(p) => prepared.push(Some(p)),
+                Err(o) => {
+                    // A path outside every grant is refused before the policy;
+                    // it is a denial all the same (what did this agent try?).
+                    if let Some(row) = self.refused_row(call, &o) {
+                        self.denials.fetch_add(1, Ordering::SeqCst);
+                        if let Err(e) = self.append(&key, vec![row]).await {
+                            outs[i] = Some(refusal(&e.code));
+                            prepared.push(None);
+                            continue;
+                        }
+                    }
+                    outs[i] = Some(o);
+                    prepared.push(None);
+                }
+            }
+        }
+        // Decide every call; refusals are audited and answered at once.
+        let mut asks = Vec::new();
+        let mut allowed: Vec<usize> = Vec::new();
+        for (i, p) in prepared.iter().enumerate() {
+            let Some(p) = p else { continue };
+            match self.decide(p, &rules, flags.tainted) {
+                Decision::Allow => allowed.push(i),
+                Decision::Deny(reason) => {
+                    self.denials.fetch_add(1, Ordering::SeqCst);
+                    let row = self.audit_row(p, "deny", Some(reason.code()), None);
+                    if let Err(e) = self.append(&key, vec![row]).await {
+                        outs[i] = Some(refusal(&e.code));
+                        continue;
+                    }
+                    outs[i] = Some(refusal(reason.code()));
+                }
+                Decision::Ask {
+                    action,
+                    risk,
+                    reasons,
+                    always_scope,
+                } => {
+                    asks.push((i, p, action, risk, reasons, always_scope));
+                }
+            }
+        }
+        let mut approved: Vec<usize> = Vec::new();
+        if !asks.is_empty() {
+            for (i, verdict) in self.ask(&key, calls, asks, cancel).await {
+                match verdict {
+                    Ok(Verdict::Approved) => approved.push(i),
+                    Ok(Verdict::Denied) => {
+                        let p = prepared[i].as_ref().expect("asked calls are prepared");
+                        let _ = self
+                            .append(&key, vec![self.audit_row(p, "denied_by_user", None, None)])
+                            .await;
+                        outs[i] = Some(refusal("denied_by_user"));
+                    }
+                    Err(why) => {
+                        let p = prepared[i].as_ref().expect("asked calls are prepared");
+                        let _ = self
+                            .append(
+                                &key,
+                                vec![self.audit_row(p, "denied_by_user", Some(why), None)],
+                            )
+                            .await;
+                        outs[i] = Some(refusal(why));
+                    }
+                }
+            }
+        }
+        // Run in order; an approved call is decided again first (no TOCTOU).
+        let mut tainted = flags.tainted;
+        for i in 0..n {
+            if outs[i].is_some() {
+                continue;
+            }
+            let p = prepared[i].as_ref().expect("undecided calls are prepared");
+            if cancel.is_cancelled() {
+                outs[i] = Some(refusal("cancelled"));
+                continue;
+            }
+            let decision = if approved.contains(&i) {
+                let fresh = match self.rules().await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        outs[i] = Some(refusal(&e.code));
+                        continue;
+                    }
+                };
+                match self.decide(p, &fresh, tainted) {
+                    Decision::Deny(reason) => Err(reason.code()),
+                    _ => Ok("approved"),
+                }
+            } else if allowed.contains(&i) {
+                Ok("allow")
+            } else {
+                Err("internal")
+            };
+            let decision = match decision {
+                Ok(d) => d,
+                Err(code) => {
+                    let _ = self
+                        .append(&key, vec![self.audit_row(p, "deny", Some(code), None)])
+                        .await;
+                    outs[i] = Some(refusal(code));
+                    continue;
+                }
+            };
+            // The record goes first: if it fails, the call does not run.
+            if let Err(e) = self
+                .append(&key, vec![self.audit_row(p, decision, None, None)])
+                .await
+            {
+                outs[i] = Some(refusal(&e.code));
+                continue;
+            }
+            let (out, detail) = self.run(p, tainted, cancel).await;
+            if p.op.has_done() {
+                let (action, kind) = p.op.action();
+                let mut row = self.audit_row(
+                    p,
+                    if out.is_error { "error" } else { "allow" },
+                    None,
+                    detail,
+                );
+                row.action = format!("{action}.done");
+                row.kind = kind.into();
+                if cancel.is_cancelled() {
+                    row.reason = Some("cancelled".into());
+                }
+                let _ = self.append(&key, vec![row]).await;
+            }
+            tainted |= out.taints;
+            outs[i] = Some(out);
+        }
+        outs.into_iter()
+            .map(|o| o.unwrap_or_else(|| refusal("internal")))
+            .collect()
+    }
+}
+
+fn tier(t: mtools::Tier) -> mrepo::Tier {
+    match t {
+        mtools::Tier::Core => mrepo::Tier::Core,
+        mtools::Tier::Recall => mrepo::Tier::Recall,
+    }
+}
+
+fn fs_out(r: Result<String, fs::FsError>, provenance: Provenance, taints: bool) -> ToolOutput {
+    match r {
+        Ok(text) => output(text, false, provenance, taints),
+        Err(e) => output(format!("error: {}", e.code()), true, provenance, false),
+    }
+}
+
+impl ToolHost for CoreToolHost {
+    fn specs(&self) -> Vec<ToolSpec> {
+        tools::builtin_specs(self.exec)
+    }
+
+    fn call_batch<'a>(
+        &'a self,
+        calls: &'a [ToolCall],
+        flags: TurnFlags,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Vec<ToolOutput>> {
+        Box::pin(self.batch(calls, flags, cancel))
+    }
+}
+
+impl Core {
+    /// Publishes `approval.decided` with the stored approval.
+    pub(crate) async fn publish_decided(&self, id: &str) {
+        if let Ok(a) = self.approval_view(id).await {
+            self.hub
+                .publish("approval.decided", now_iso(), EventData::ApprovalDecided(a));
+        }
+    }
+
+    /// The card as stored, with its current status.
+    pub(crate) async fn approval_view(&self, id: &str) -> Result<Approval, ApiError> {
+        let key = id.to_owned();
+        let row = self
+            .store
+            .read(move |c| approvals::get(c, &key))
+            .await
+            .map_err(store_err)?
+            .ok_or_else(|| ApiError::new("not_found"))?;
+        let mut a: Approval =
+            serde_json::from_value(row.detail).map_err(|_| ApiError::new("internal"))?;
+        a.status = row.status;
+        a.decided_at = row.decided_at;
+        Ok(a)
+    }
+
+    pub async fn approval_list(
+        &self,
+        status: Option<ApprovalStatus>,
+        thread_id: Option<String>,
+    ) -> Result<Vec<Approval>, ApiError> {
+        let f = approvals::ApprovalFilter { status, thread_id };
+        let rows = self
+            .store
+            .read(move |c| approvals::list(c, &f))
+            .await
+            .map_err(store_err)?;
+        let mut out = Vec::new();
+        for r in rows.into_iter().rev() {
+            if let Ok(mut a) = serde_json::from_value::<Approval>(r.detail) {
+                a.status = r.status;
+                a.decided_at = r.decided_at;
+                out.push(a);
+            }
+        }
+        Ok(out)
+    }
+
+    /// `approval.decide`: `deny` at once; `once`/`always` only through the
+    /// host's native dialog (D-11). `always` also saves the rule (`grants.widen`).
+    pub async fn approval_decide(
+        &self,
+        id: &str,
+        decision: oly_domain::policy::ApprovalDecision,
+    ) -> Result<Approval, ApiError> {
+        use oly_domain::policy::ApprovalDecision as D;
+        let card = self.approval_view(id).await?;
+        if card.status != ApprovalStatus::Pending {
+            return Err(ApiError::new("approval_already_decided"));
+        }
+        let mac = self.audit_key()?;
+        let approve = decision != D::Deny;
+        let always = decision == D::Always && card.always_scope.is_some();
+        if decision == D::Always && card.always_scope.is_none() {
+            return Err(ApiError::new("invalid_params").with_param("field", "decision"));
+        }
+        if approve {
+            let pt = self.locale().starts_with("pt");
+            let title = if pt {
+                "Aprovar ação do agente"
+            } else {
+                "Approve the agent's action"
+            };
+            let mut text = if pt {
+                "O agente quer:\n".to_owned()
+            } else {
+                "The agent wants to:\n".to_owned()
+            };
+            for r in &card.resources {
+                text.push_str(&format!("• {r}\n"));
+            }
+            if let Some(reason) = &card.agent_reason {
+                text.push_str(&if pt {
+                    format!("\nMotivo dado pelo agente: \"{reason}\"\n")
+                } else {
+                    format!("\nReason given by the agent: \"{reason}\"\n")
+                });
+            }
+            if always && let Some(scope) = &card.always_scope {
+                text.push_str(&if pt {
+                    format!("\nE nunca mais perguntar para: {}", visible(scope))
+                } else {
+                    format!("\nAnd never ask again for: {}", visible(scope))
+                });
+            }
+            match self.host.confirm(title.into(), text).await {
+                Ok(true) => {}
+                Ok(false) => return Err(ApiError::new("confirmation_cancelled")),
+                Err(e) if e.code == "dialog_unavailable" => {
+                    return Err(ApiError::new("confirmation_unavailable"));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let status = if approve {
+            ApprovalStatus::Approved
+        } else {
+            ApprovalStatus::Denied
+        };
+        let (key, agent, action, scope) = (
+            id.to_owned(),
+            card.agent_id.clone(),
+            card.action,
+            card.always_scope.clone(),
+        );
+        let resources = card.resources.join(", ");
+        let decided = self
+            .store
+            .write(move |t| {
+                let r = approvals::decide(t, &key, status, "desktop")?;
+                if r.is_ok() {
+                    let row = NewAuditRow {
+                        actor: "owner".into(),
+                        agent_id: Some(agent.clone()),
+                        action: "approval.decide".into(),
+                        kind: "approval".into(),
+                        resource: resources,
+                        decision: if approve {
+                            "approved".into()
+                        } else {
+                            "denied_by_user".into()
+                        },
+                        detail: Some(json!({"approval_id": key, "always": always})),
+                        ..NewAuditRow::default()
+                    };
+                    oly_store::repo::audit::append(t, &mac, &row)?;
+                    if always && let Some(scope) = &scope {
+                        grants::add_rule(t, &new_id("rul"), &agent, action, scope)?;
+                        let widen = crate::audit::owner(
+                            Some(&agent),
+                            "grants.widen",
+                            "permissions",
+                            scope,
+                            Some(json!({"rule": scope})),
+                        );
+                        oly_store::repo::audit::append(t, &mac, &widen)?;
+                    }
+                }
+                Ok(r)
+            })
+            .await
+            .map_err(store_err)?;
+        if let Err(refused) = decided {
+            return Err(ApiError::new(match refused {
+                approvals::DecideRefused::NotFound => "not_found",
+                approvals::DecideRefused::AlreadyDecided => "approval_already_decided",
+                approvals::DecideRefused::Expired => "approval_expired",
+            }));
+        }
+        if let Some(tx) = self
+            .waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id)
+        {
+            let _ = tx.send(if approve {
+                Verdict::Approved
+            } else {
+                Verdict::Denied
+            });
+        }
+        self.publish_decided(id).await;
+        self.approval_view(id).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::TestCore;
+    use oly_domain::policy::ApprovalDecision;
+
+    fn call(id: &str, name: &str, input: Value) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            name: name.into(),
+            input: Ok(input),
+            state: None,
+        }
+    }
+
+    async fn host(t: &TestCore) -> Arc<CoreToolHost> {
+        let c = &t.core;
+        c.hello(Some("pt-BR")).await;
+        let a = c
+            .agent_row(oly_store::repo::agents::DEFAULT_ID)
+            .await
+            .unwrap();
+        let (task_id, thread_id) = (new_id("tsk"), new_id("thr"));
+        let (tk, th, ag) = (task_id.clone(), thread_id.clone(), a.id.clone());
+        c.store
+            .write(move |tx| {
+                oly_store::repo::threads::create(tx, &th, &ag)?;
+                oly_store::repo::tasks::insert(
+                    tx,
+                    &oly_store::repo::tasks::NewTask {
+                        id: tk,
+                        agent_id: ag.clone(),
+                        thread_id: Some(th.clone()),
+                        title: "t".into(),
+                        input: json!({}),
+                        status: oly_domain::events::TaskStatus::Running,
+                    },
+                )
+            })
+            .await
+            .unwrap();
+        Arc::new(CoreToolHost {
+            core: c.clone(),
+            agent_id: a.id.clone(),
+            task_id,
+            thread_id,
+            work_dir: PathBuf::from(&a.workdir),
+            exec: a.exec_enabled,
+            budget: Mutex::default(),
+            denials: AtomicU32::new(0),
+        })
+    }
+
+    async fn actions(t: &TestCore) -> Vec<String> {
+        let (log, _) = t
+            .core
+            .audit_query(Default::default(), None, Some(200))
+            .await
+            .unwrap();
+        log.items
+            .into_iter()
+            .rev()
+            .map(|r| format!("{}:{}", r.action, r.decision))
+            .collect()
+    }
+
+    /// Answers the first pending card once it appears.
+    async fn answer(t: &TestCore, d: ApprovalDecision) -> Result<Approval, ApiError> {
+        for _ in 0..500 {
+            let pending = t
+                .core
+                .approval_list(Some(ApprovalStatus::Pending), None)
+                .await
+                .unwrap();
+            if let Some(a) = pending.first() {
+                return t.core.approval_decide(&a.id, d).await;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no approval card");
+    }
+
+    #[tokio::test]
+    async fn work_folder_reads_run_and_outside_is_denied_and_audited() {
+        let t = TestCore::start().await;
+        let h = host(&t).await;
+        std::fs::write(h.work_dir.join("nota.txt"), "olá").unwrap();
+        let cancel = CancellationToken::new();
+        let outs = h
+            .call_batch(
+                &[
+                    call("1", "fs_read", json!({"path": "nota.txt"})),
+                    call("2", "fs_read", json!({"path": "/etc/hostname"})),
+                    call("3", "fs_write", json!({"path": "novo.txt", "content": "x"})),
+                    call("4", "nope", json!({})),
+                ],
+                TurnFlags::default(),
+                &cancel,
+            )
+            .await;
+        assert_eq!(outs[0].text, "olá");
+        assert!(!outs[0].is_error && !outs[0].taints);
+        assert!(outs[1].is_error, "{}", outs[1].text);
+        assert!(!outs[2].is_error, "{}", outs[2].text);
+        assert_eq!(
+            std::fs::read_to_string(h.work_dir.join("novo.txt")).unwrap(),
+            "x"
+        );
+        assert_eq!(outs[3].text, "error: unknown_tool");
+        let log = actions(&t).await;
+        for want in ["fs.read:allow", "fs.write:allow", "fs.write.done:allow"] {
+            assert!(log.iter().any(|a| a == want), "{want} in {log:?}");
+        }
+        assert!(log.iter().any(|a| a.starts_with("fs.read:deny")), "{log:?}");
+        assert!(t.core.audit_verify().await.unwrap().ok);
+    }
+
+    #[tokio::test]
+    async fn a_delete_waits_for_the_native_approval_then_runs_once() {
+        let t = TestCore::start().await;
+        let h = host(&t).await;
+        std::fs::write(h.work_dir.join("velho.txt"), "x").unwrap();
+        let cancel = CancellationToken::new();
+        let batch = {
+            let h = h.clone();
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                h.call_batch(
+                    &[call(
+                        "1",
+                        "fs_delete",
+                        json!({"path": "velho.txt", "reason": "limpar"}),
+                    )],
+                    TurnFlags::default(),
+                    &cancel,
+                )
+                .await
+            })
+        };
+        // The owner cancels the native dialog: still pending, nothing deleted.
+        t.host.answer.store(false, Ordering::SeqCst);
+        assert_eq!(
+            answer(&t, ApprovalDecision::Once).await.unwrap_err().code,
+            "confirmation_cancelled"
+        );
+        assert!(h.work_dir.join("velho.txt").exists());
+        let text = t
+            .host
+            .confirmations
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap();
+        assert!(
+            text.contains("velho.txt") && text.contains("\"limpar\""),
+            "{text}"
+        );
+        t.host.answer.store(true, Ordering::SeqCst);
+        let a = answer(&t, ApprovalDecision::Once).await.unwrap();
+        assert_eq!(a.status, ApprovalStatus::Approved);
+        let outs = batch.await.unwrap();
+        assert!(!outs[0].is_error, "{}", outs[0].text);
+        assert!(!h.work_dir.join("velho.txt").exists());
+        let log = actions(&t).await;
+        let want = [
+            "approval.request:allow",
+            "approval.decide:approved",
+            "fs.delete:approved",
+            "fs.delete.done:allow",
+        ];
+        let got: Vec<&str> = log
+            .iter()
+            .map(String::as_str)
+            .filter(|a| want.contains(a))
+            .collect();
+        assert_eq!(got, want);
+        // Decided once: a second answer is refused.
+        assert_eq!(
+            t.core
+                .approval_decide(&a.id, ApprovalDecision::Once)
+                .await
+                .unwrap_err()
+                .code,
+            "approval_already_decided"
+        );
+    }
+
+    #[tokio::test]
+    async fn deny_and_cancel_answer_the_model_without_running() {
+        let t = TestCore::start().await;
+        let h = host(&t).await;
+        std::fs::write(h.work_dir.join("a.txt"), "x").unwrap();
+        let cancel = CancellationToken::new();
+        let run = |cancel: CancellationToken| {
+            let h = h.clone();
+            tokio::spawn(async move {
+                h.call_batch(
+                    &[call("1", "fs_delete", json!({"path": "a.txt"}))],
+                    TurnFlags::default(),
+                    &cancel,
+                )
+                .await
+            })
+        };
+        let b = run(cancel.clone());
+        answer(&t, ApprovalDecision::Deny).await.unwrap();
+        assert_eq!(b.await.unwrap()[0].text, "error: denied_by_user");
+        let b = run(cancel.clone());
+        // Wait for the card, then cancel the task.
+        for _ in 0..500 {
+            if !t
+                .core
+                .approval_list(Some(ApprovalStatus::Pending), None)
+                .await
+                .unwrap()
+                .is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        cancel.cancel();
+        assert_eq!(b.await.unwrap()[0].text, "error: cancelled");
+        assert!(h.work_dir.join("a.txt").exists());
+        let all = t.core.approval_list(None, None).await.unwrap();
+        let statuses: Vec<_> = all.iter().map(|a| a.status).collect();
+        assert_eq!(
+            statuses,
+            [ApprovalStatus::Denied, ApprovalStatus::Cancelled]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_agents_memories_follow_the_taint() {
+        let t = TestCore::start().await;
+        let h = host(&t).await;
+        let cancel = CancellationToken::new();
+        let tainted = TurnFlags { tainted: true };
+        let outs = h
+            .call_batch(
+                &[call(
+                    "1",
+                    "memory_save",
+                    json!({"body": "O Jean usa Fedora.", "tier": "core"}),
+                )],
+                tainted,
+                &cancel,
+            )
+            .await;
+        assert!(!outs[0].is_error, "{}", outs[0].text);
+        let (core, _) = t
+            .core
+            .memory_list(&h.agent_id, crate::memory::Tier::Core, None, None)
+            .await
+            .unwrap();
+        assert!(
+            core.items.is_empty(),
+            "a tainted turn keeps it recall (A-02)"
+        );
+        let (recall, _) = t
+            .core
+            .memory_list(&h.agent_id, crate::memory::Tier::Recall, None, None)
+            .await
+            .unwrap();
+        assert!(recall.items[0].tainted);
+        let found = h
+            .call_batch(
+                &[call("2", "memory_find", json!({"query": "Fedora"}))],
+                TurnFlags::default(),
+                &cancel,
+            )
+            .await;
+        assert!(
+            found[0].text.contains("Fedora") && found[0].taints,
+            "a tainted memory taints the turn"
+        );
+    }
+}
