@@ -152,7 +152,7 @@ Formato curto: contexto, decisão, alternativas, consequência.
 - **Quando mudar:** multiusuário ou serviço hospedado → Postgres. Não está no horizonte.
 
 ### ADR-06. Arquivos como fonte da verdade onde o usuário edita
-- Instruções do agente (`AGENTS.md` na pasta do agente, EST-02), itens da biblioteca (BIB-01) e workflows (`*.oflow.json`, WF-04) são arquivos. O banco guarda índice, metadados e histórico.
+- Instruções do agente (`AGENTS.md` na pasta do agente, fora da pasta de trabalho dele, EST-02; o agente usa a última versão confirmada no app, `m2-plano` §3.2), itens da biblioteca (BIB-01) e workflows (`*.oflow.json`, WF-04) são arquivos. O banco guarda índice, metadados e histórico.
 - Mudanças externas (o usuário edita no editor ou no Obsidian) são detectadas por `notify` e reindexadas.
 - **Versões (BIB-02):** repositório próprio de versões endereçado por conteúdo (blobs `zstd` em `data/versions/`, tabela `file_versions`), com diff por `similar`. Não usamos git, para não colidir com um `.git` que o usuário já tenha na pasta.
 
@@ -305,7 +305,7 @@ CREATE TABLE projects (
 CREATE TABLE agents (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT, description TEXT,
   icon TEXT,                           -- emoji ou caminho da imagem
-  workdir TEXT NOT NULL,               -- pasta do agente (AGENTS.md mora aqui)
+  workdir TEXT NOT NULL,               -- pasta de trabalho agents/<id>/work/; o AGENTS.md fica em agents/<id>/, fora da área gravável do agente (D-9, m2-plano §3.1)
   provider_id TEXT REFERENCES providers(id), model_id TEXT, reasoning TEXT,
   approval_policy TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(approval_policy)),
   server_subscription_ack TEXT,        -- JSON {terms_version, at}: aceite do aviso de automação (8.5)
