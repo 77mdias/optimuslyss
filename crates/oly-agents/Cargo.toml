@@ -27,5 +27,9 @@ serde = { version = "1.0.229", features = ["derive"] }
 cap-std = "4.0.3"
 rmcp = { version = "3.16", default-features = false, features = ["client", "transport-async-rw"] }
 
+# fs_* on Windows (A-07): reparse points, final path and volume of a handle.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["macros", "rt", "test-util"] }
