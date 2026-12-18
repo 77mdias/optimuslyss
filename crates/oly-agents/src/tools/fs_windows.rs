@@ -5,6 +5,8 @@
 //!
 //! A refusal is an [`io::Error`] of kind `PermissionDenied` wrapping a
 //! [`Refusal`] (`e.get_ref()` + `downcast_ref`), so the core can audit the reason.
+// Opens by path, then checks the handle (A-07); `tools::fs` calls it on Windows.
+#![allow(clippy::disallowed_methods)]
 
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
