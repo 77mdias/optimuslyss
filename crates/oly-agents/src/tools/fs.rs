@@ -492,3 +492,42 @@ fn write_in(dir: &Dir, rel: &Path, bytes: &[u8]) -> Result<bool, FsError> {
 
 #[cfg(test)]
 mod tests;
+
+/// Arguments of the `fs_*` tools as the model sends them; unknown fields are
+/// refused. `path` is resolved with [`resolve`]; `reason` is the untrusted
+/// "Por quê" of an approval card.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathArgs {
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchArgs {
+    pub query: String,
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WriteArgs {
+    pub path: String,
+    pub content: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditArgs {
+    pub path: String,
+    pub old: String,
+    pub new: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
