@@ -1752,6 +1752,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_granted_root_still_keeps_the_deny_list() {
+        let t = TestCore::start().await;
+        let h = host(&t).await;
+        t.host.answer.store(true, Ordering::SeqCst);
+        let root = crate::grants::FolderInput {
+            path: "/".into(),
+            read: true,
+            write: false,
+        };
+        let input = crate::grants::GrantsInput {
+            folders: vec![root],
+            exec_enabled: false,
+            exec_allow: vec![],
+            confirm: Default::default(),
+            keep_rules: vec![],
+        };
+        t.core
+            .agent_grants_put(&h.agent_id, input)
+            .await
+            .expect("root read-only");
+        let db = t.dir.join("oly.db");
+        let cancel = CancellationToken::new();
+        let outs = h
+            .call_batch(
+                &[call("1", "fs_read", json!({"path": db.to_string_lossy()}))],
+                TurnFlags::default(),
+                &cancel,
+            )
+            .await;
+        assert!(outs[0].is_error, "{}", outs[0].text);
+        assert!(
+            !outs[0].text.contains("SQLite"),
+            "the database never reaches the model"
+        );
+    }
+
+    #[tokio::test]
     async fn the_agents_memories_follow_the_taint() {
         let t = TestCore::start().await;
         let h = host(&t).await;
