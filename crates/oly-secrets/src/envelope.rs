@@ -161,6 +161,12 @@ pub fn dedup_mac(master: &MasterKey, origin: &str, value: &SecretValue) -> Strin
         .collect()
 }
 
+/// Key of the audit chain's HMAC (A-21): HKDF of the master key with
+/// `info = "oly/audit/v1"`, the same subkey function as the envelope (D12).
+pub fn audit_key(master: &MasterKey) -> Zeroizing<[u8; 32]> {
+    derive(master, b"oly/audit/v1")
+}
+
 pub(crate) fn derive(master: &MasterKey, info: &[u8]) -> Zeroizing<[u8; 32]> {
     let mut out = Zeroizing::new([0u8; 32]);
     Hkdf::<Sha256>::new(None, master.expose())

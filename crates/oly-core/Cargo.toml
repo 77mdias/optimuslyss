@@ -27,7 +27,9 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 oly-agents = { version = "0.0.0", path = "../oly-agents" }
 oly-catalog = { version = "0.0.0", path = "../oly-catalog" }
 oly-domain = { version = "0.0.0", path = "../oly-domain" }
+oly-policy = { version = "0.0.0", path = "../oly-policy" }
 oly-providers = { version = "0.0.0", path = "../oly-providers" }
+oly-sandbox = { path = "../oly-sandbox" }
 oly-secrets = { version = "0.0.0", path = "../oly-secrets" }
 oly-store = { version = "0.0.0", path = "../oly-store" }
 rusqlite = "0.44"

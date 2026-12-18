@@ -293,3 +293,36 @@ pub(crate) async fn meta_set(
         .await
         .map_err(store_err)
 }
+
+impl Vault {
+    fn anchor_account(&self) -> String {
+        format!("audit-anchor:{}", self.instance_id)
+    }
+
+    /// `(seq, hash)` of the audit head kept in the OS vault (A-21), outside the
+    /// database. `None` without an OS vault (password mode) or before the first save.
+    pub(crate) async fn audit_anchor(&self) -> Option<(u32, String)> {
+        let ks = self.keystore.read().unwrap().clone()?;
+        let account = self.anchor_account();
+        let raw = tokio::task::spawn_blocking(move || ks.get(&account).ok())
+            .await
+            .ok()
+            .flatten()?;
+        let text = String::from_utf8(raw.to_vec()).ok()?;
+        let (seq, hash) = text.split_once(':')?;
+        Some((seq.parse().ok()?, hash.to_owned()))
+    }
+
+    /// Saves the audit head in the OS vault; without one, nothing happens.
+    pub(crate) async fn set_audit_anchor(&self, seq: u32, hash: &str) {
+        let Some(ks) = self.keystore.read().unwrap().clone() else {
+            return;
+        };
+        let account = self.anchor_account();
+        let value = format!("{seq}:{hash}");
+        let saved = tokio::task::spawn_blocking(move || ks.set(&account, value.as_bytes())).await;
+        if !matches!(saved, Ok(Ok(()))) {
+            tracing::warn!("audit anchor not saved in the OS vault");
+        }
+    }
+}

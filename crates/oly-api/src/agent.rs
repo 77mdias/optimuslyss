@@ -7,18 +7,14 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 
 use oly_core::agents::{AgentView, Icon, InstructionsView, ProfileInput};
+use oly_core::grants::{FolderInput, GrantsInput, GrantsView};
 
 use crate::{ApiError, CallContext};
 
 /// Commands of this module still answering `not_implemented` (the slice that
 /// builds one deletes its line; `tests.rs` checks every other command has a body).
 #[cfg(test)]
-pub(crate) const PENDING: &[&str] = &[
-    "agent.grants_get",
-    "agent.grants_put",
-    "agent.mcp_get",
-    "agent.mcp_set",
-];
+pub(crate) const PENDING: &[&str] = &["agent.mcp_get", "agent.mcp_set"];
 
 /// Agent icon (EST-01, design C-3). `image` is set only by `agent.icon_upload`;
 /// passing it to `agent.update` keeps the current image.
@@ -414,16 +410,34 @@ pub async fn agent_instructions_put(
 }
 
 /// `agent.grants_get`.
-pub async fn agent_grants_get(_ctx: &CallContext, _p: AgentRef) -> Result<AgentGrants, ApiError> {
-    Err(ApiError::not_implemented())
+pub async fn agent_grants_get(ctx: &CallContext, p: AgentRef) -> Result<AgentGrants, ApiError> {
+    ctx.core.agent_grants_get(&p.agent_id).await.map(grants)
 }
 
 /// `agent.grants_put` ★ when it widens.
 pub async fn agent_grants_put(
-    _ctx: &CallContext,
-    _p: GrantsPutParams,
+    ctx: &CallContext,
+    p: GrantsPutParams,
 ) -> Result<AgentGrants, ApiError> {
-    Err(ApiError::not_implemented())
+    let input = GrantsInput {
+        folders: p
+            .folders
+            .into_iter()
+            .map(|f| FolderInput {
+                path: f.path,
+                read: f.read,
+                write: f.write,
+            })
+            .collect(),
+        exec_enabled: p.exec.enabled,
+        exec_allow: p.exec.allow,
+        confirm: p.confirm,
+        keep_rules: p.keep_rules,
+    };
+    ctx.core
+        .agent_grants_put(&p.agent_id, input)
+        .await
+        .map(grants)
 }
 
 /// `agent.mcp_get`.
@@ -484,5 +498,43 @@ fn instructions(i: InstructionsView) -> Instructions {
         tokens: i.tokens,
         tokens_exact: false,
         window: i.window,
+    }
+}
+
+fn grants(g: GrantsView) -> AgentGrants {
+    AgentGrants {
+        agent_id: g.agent_id,
+        folders: g
+            .folders
+            .into_iter()
+            .map(|f| FolderGrant {
+                path: f.path,
+                read: f.read,
+                write: f.write,
+                origin: match f.origin.as_str() {
+                    "default" => GrantOrigin::Default,
+                    "project" => GrantOrigin::Project,
+                    _ => GrantOrigin::User,
+                },
+                exists: f.exists,
+            })
+            .collect(),
+        exec: ExecGrant {
+            enabled: g.exec_enabled,
+            allow: g.exec_allow,
+        },
+        confirm: g.confirm,
+        rules: g
+            .rules
+            .into_iter()
+            .map(|r| ApprovalRule {
+                id: r.id,
+                action: r.action,
+                scope: r.scope,
+                created_at: r.created_at,
+            })
+            .collect(),
+        isolation: g.isolation,
+        exec_always_asks: g.exec_always_asks,
     }
 }
