@@ -62,6 +62,7 @@ jobs:
 
   # S-05: bundled SQLite + sqlite-vec must build with MSVC.
   # oly-secrets: the Credential Manager store (cfg windows) must compile and pass.
+  # oly-sandbox, oly-agents: the Job Object and the fs_* Windows path checks (M2 slice e).
   rust-windows:
     runs-on: windows-latest
     steps:
@@ -70,7 +71,7 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo test -p oly-store -p oly-secrets --locked
+      - run: cargo test -p oly-store -p oly-secrets -p oly-sandbox -p oly-agents --locked
 
   # ADR-03: the committed TS bindings must match the oly-api catalog.
   bindings:
