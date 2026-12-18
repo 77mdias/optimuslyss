@@ -13,6 +13,8 @@ use oly_secrets::{MasterKeySource, Redactor};
 use crate::fake::{FakeConnector, FakeHost, MemoryKeyStore, Step, TestCore, temp_dir};
 use crate::{Core, CoreConfig, CoreEvent, EventSink, FAMILIES, SocketOwner};
 
+mod real_anthropic;
+
 type Events = Arc<Mutex<Vec<CoreEvent>>>;
 
 fn subscribe(core: &Core) -> Events {
