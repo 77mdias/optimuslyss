@@ -87,6 +87,11 @@ enum Op {
     MemFind(mtools::FindArgs),
     MemFix(mtools::FixArgs),
     MemDrop(mtools::DropArgs),
+    /// Index into `CoreToolHost::mcp_tools`, and the arguments object.
+    Mcp {
+        tool: usize,
+        args: Value,
+    },
 }
 
 /// A call waiting for the owner: index, call, action, risk, reasons, "Sempre" scope.
@@ -141,6 +146,7 @@ impl Op {
             Op::MemFind(_) => ("memory.find", "memory"),
             Op::MemFix(_) => ("memory.fix", "memory"),
             Op::MemDrop(_) => ("memory.drop", "memory"),
+            Op::Mcp { .. } => ("mcp.call", "mcp"),
         }
     }
 
@@ -148,7 +154,11 @@ impl Op {
     fn has_done(&self) -> bool {
         matches!(
             self,
-            Op::Write { .. } | Op::Edit { .. } | Op::Delete { .. } | Op::Exec { .. }
+            Op::Write { .. }
+                | Op::Edit { .. }
+                | Op::Delete { .. }
+                | Op::Exec { .. }
+                | Op::Mcp { .. }
         )
     }
 
@@ -158,6 +168,7 @@ impl Op {
             Op::MemSave(_) | Op::MemFind(_) => "memory".into(),
             Op::MemFix(a) => a.memory_id.clone(),
             Op::MemDrop(a) => a.memory_id.clone(),
+            Op::Mcp { .. } => "mcp".into(),
             other => visible(&tilde(&other.path().unwrap_or_default().to_string_lossy())),
         }
     }
@@ -203,6 +214,8 @@ pub(crate) struct CoreToolHost {
     pub exec: bool,
     pub budget: Mutex<mtools::WriteBudget>,
     pub denials: AtomicU32,
+    /// The MCP tools the user allowed for this agent, pinned (plan §6.3).
+    pub mcp_tools: Vec<crate::mcp::BoundTool>,
 }
 
 impl CoreToolHost {
@@ -361,6 +374,21 @@ impl CoreToolHost {
             "memory_find" => (Op::MemFind(parse(call)?), None),
             "memory_fix" => (Op::MemFix(parse(call)?), None),
             "memory_drop" => (Op::MemDrop(parse(call)?), None),
+            name if name.starts_with("mcp__") => {
+                let tool = self
+                    .mcp_tools
+                    .iter()
+                    .position(|t| t.model_name == name)
+                    .ok_or_else(|| refusal("unknown_tool"))?;
+                let args = call
+                    .input
+                    .clone()
+                    .map_err(|_| refusal("invalid_tool_arguments"))?;
+                if !args.is_object() {
+                    return Err(refusal("invalid_tool_arguments"));
+                }
+                (Op::Mcp { tool, args }, None)
+            }
             _ => return Err(refusal("unknown_tool")),
         };
         Ok(Prepared {
@@ -408,6 +436,14 @@ impl CoreToolHost {
                 shell_syntax: *shell_syntax,
             }),
             Op::MemSave(_) | Op::MemFind(_) | Op::MemFix(_) | Op::MemDrop(_) => Decision::Allow,
+            Op::Mcp { tool, .. } => {
+                let t = &self.mcp_tools[*tool];
+                decision(Request::McpTool {
+                    server: &t.server_name,
+                    tool: &t.def.name,
+                    user_read_only: t.read_only,
+                })
+            }
         }
     }
 
@@ -424,7 +460,7 @@ impl CoreToolHost {
             agent_id: Some(self.agent_id.clone()),
             action: action.into(),
             kind: kind.into(),
-            resource: p.op.resource(),
+            resource: self.resource(&p.op),
             decision: decision.into(),
             reason: reason.map(str::to_owned),
             task_id: Some(self.task_id.clone()),
@@ -445,6 +481,17 @@ impl CoreToolHost {
             })
             .await
             .map_err(store_err)
+    }
+
+    /// What a call touches, as shown on cards and in the audit log.
+    fn resource(&self, op: &Op) -> String {
+        match op {
+            Op::Mcp { tool, .. } => {
+                let t = &self.mcp_tools[*tool];
+                format!("mcp:{}/{}", t.server_name, visible(&t.def.name))
+            }
+            other => other.resource(),
+        }
     }
 
     /// The audit record of a file call refused while resolving its path.
@@ -555,7 +602,8 @@ impl CoreToolHost {
                 };
                 let id = new_id("apr");
                 let expires_at = iso(SystemTime::now() + APPROVAL_TTL);
-                let resources: Vec<String> = members.iter().map(|m| m.1.op.resource()).collect();
+                let resources: Vec<String> =
+                    members.iter().map(|m| self.resource(&m.1.op)).collect();
                 let folder = members[0]
                     .1
                     .op
@@ -812,6 +860,65 @@ impl CoreToolHost {
             Op::MemFind(a) => self.mem_find(a).await,
             Op::MemFix(a) => self.mem_fix(a, tainted).await,
             Op::MemDrop(a) => self.mem_drop(a).await,
+            Op::Mcp { tool, args } => self.mcp_call(tool, args, cancel).await,
+        }
+    }
+
+    /// Any MCP result is outside content: it taints the task (A-01, D-8).
+    async fn mcp_call(
+        &self,
+        tool: usize,
+        args: Value,
+        cancel: &CancellationToken,
+    ) -> (ToolOutput, Option<Value>) {
+        let t = &self.mcp_tools[tool];
+        let rules = match self.rules().await {
+            Ok(r) => r,
+            Err(e) => return (refusal(&e.code), None),
+        };
+        let state_dir = self
+            .core
+            .data_dir
+            .join("mcp")
+            .join(&t.server.id)
+            .join(&self.agent_id);
+        if std::fs::create_dir_all(&state_dir).is_err() {
+            return (refusal("internal"), None);
+        }
+        let folders = std::iter::once((self.work_dir.clone(), true))
+            .chain(
+                rules
+                    .folders
+                    .iter()
+                    .filter(|f| f.read)
+                    .map(|f| (f.path.clone(), f.write)),
+            )
+            .collect();
+        let scope = oly_agents::mcp::AgentScope {
+            agent_id: Some(self.agent_id.clone()),
+            folders,
+            state_dir,
+        };
+        let start = Instant::now();
+        let prov = Provenance::Mcp(format!("{}/{}", t.server_name, t.def.name));
+        match self
+            .core
+            .mcp()
+            .call(&t.server, &scope, &t.def.name, &t.def.sha256, args, cancel)
+            .await
+        {
+            Ok(out) => {
+                let detail = json!({"ms": start.elapsed().as_millis() as u64, "sha256": t.def.sha256,
+                                    "bytes": out.text.len(), "is_error": out.is_error});
+                (output(out.text, out.is_error, prov, true), Some(detail))
+            }
+            Err(e) => {
+                let code = e.to_api().code;
+                (
+                    output(format!("error: {code}"), true, prov, false),
+                    Some(json!({"error": code})),
+                )
+            }
         }
     }
 
@@ -1165,7 +1272,15 @@ fn fs_out(r: Result<String, fs::FsError>, provenance: Provenance, taints: bool) 
 
 impl ToolHost for CoreToolHost {
     fn specs(&self) -> Vec<ToolSpec> {
-        tools::builtin_specs(self.exec)
+        let mut specs = tools::builtin_specs(self.exec);
+        let room = tools::MAX_TOOLS.saturating_sub(specs.len());
+        specs.extend(self.mcp_tools.iter().take(room).map(|t| ToolSpec {
+            name: t.model_name.clone(),
+            // Untrusted text from the server (A-16), already capped at 2 KiB.
+            description: t.def.description.clone(),
+            input_schema: t.def.input_schema.clone(),
+        }));
+        specs
     }
 
     fn call_batch<'a>(
@@ -1403,6 +1518,7 @@ mod tests {
             exec: a.exec_enabled,
             budget: Mutex::default(),
             denials: AtomicU32::new(0),
+            mcp_tools: vec![],
         })
     }
 

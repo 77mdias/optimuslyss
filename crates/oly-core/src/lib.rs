@@ -24,6 +24,7 @@ mod avatar;
 mod chat;
 pub mod connector;
 pub mod grants;
+pub mod mcp;
 pub mod memory;
 // Never in a release build: tests (`test-util`) and the dev demo only.
 #[cfg(any(debug_assertions, test, feature = "test-util"))]
@@ -131,6 +132,9 @@ pub struct Core {
     session_confirmed: Mutex<std::collections::HashSet<String>>,
     /// Pending approvals waited on by a running batch (plan §5).
     waiters: Mutex<HashMap<String, tokio::sync::oneshot::Sender<tool_host::Verdict>>>,
+    /// MCP processes and sessions; set right after the `Arc` exists (its
+    /// events go back through the core).
+    mcp: std::sync::OnceLock<oly_agents::mcp::McpManager>,
 }
 
 impl Core {
@@ -190,7 +194,9 @@ impl Core {
             turns: Mutex::default(),
             session_confirmed: Mutex::default(),
             waiters: Mutex::default(),
+            mcp: std::sync::OnceLock::new(),
         });
+        let _ = core.mcp.set(mcp::manager(Arc::downgrade(&core)));
         core.sync_secrets().await;
         audit::spawn_prune(&core);
         util::spawn_memory_report();

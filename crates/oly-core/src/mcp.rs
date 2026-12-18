@@ -1,0 +1,1089 @@
+//! MCP servers in the core (EST-05, plan §6): `mcp.*`, the MCP tab of an
+//! agent, the probe of the MCP screen and the bound tools the agent's turns
+//! offer to the model. Processes and sessions live in `oly_agents::mcp`.
+//! Secret values are sealed in the vault bound to the command line or the
+//! URL (A-14): changing either needs every value again.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Weak};
+
+use oly_agents::mcp::{
+    AgentScope, McpDeps, McpHost, McpLimits, McpManager, McpToolDef, ServerConfig, Transport,
+};
+use oly_domain::ApiError;
+use oly_domain::events::{EventData, McpLogLine, McpStatusChange};
+use oly_secrets::{SecretAad, SecretValue};
+use oly_store::repo::mcp::{self as repo, Binding, McpServerInput, McpServerRow};
+use oly_store::repo::{audit, secrets};
+use serde_json::{Value, json};
+
+use crate::grants::visible;
+use crate::{Core, new_id, now_iso, store_err};
+
+const KIND_ENV: &str = "mcp_env";
+const KIND_HEADER: &str = "mcp_header";
+/// Model tool names: `^[a-zA-Z0-9_-]{1,64}$` for every vendor.
+const TOOL_NAME_MAX: usize = 64;
+
+fn invalid(field: &str) -> ApiError {
+    ApiError::new("invalid_params").with_param("field", field)
+}
+
+/// A server as the screens show it.
+#[derive(Debug, Clone)]
+pub struct ServerView {
+    pub row: McpServerRow,
+    /// Name and last 4 characters of each secret.
+    pub env: Vec<(String, String)>,
+    pub headers: Vec<(String, String)>,
+    pub status: McpStatusChange,
+    pub processes: u32,
+    pub tools_count: Option<u32>,
+    pub agent_ids: Vec<String>,
+    /// Local servers: what the sandbox gives on this machine.
+    pub isolation: Option<oly_domain::policy::IsolationStatus>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerInput {
+    pub name: String,
+    /// `stdio` or `http`.
+    pub transport: String,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub url: Option<String>,
+    /// `None` value: keep the stored one (update only).
+    pub env: Vec<(String, Option<String>)>,
+    pub headers: Vec<(String, Option<String>)>,
+    pub start_mode: String,
+    pub uses_network: bool,
+}
+
+/// `(tool, allowed, read_only, sha256)` as the MCP tab saves it.
+pub type ToolPin = (String, bool, bool, String);
+/// `(tool, allowed, read_only, sha256, changed)` as the MCP tab shows it.
+pub type ToolState = (String, bool, bool, String, bool);
+
+/// One tool the user allowed for an agent, as the model sees it. No `Debug`:
+/// the server config carries decrypted secrets.
+#[derive(Clone)]
+pub(crate) struct BoundTool {
+    /// `mcp__<server>__<tool>`.
+    pub model_name: String,
+    pub server: ServerConfig,
+    pub server_name: String,
+    pub def: McpToolDef,
+    pub read_only: bool,
+}
+
+/// What `bound_origin` of a secret is: the command line or the URL.
+fn origin(s: &McpServerInput) -> String {
+    match s.transport.as_str() {
+        "http" => s.url.clone().unwrap_or_default(),
+        _ => {
+            let mut parts = vec![s.command.clone().unwrap_or_default()];
+            parts.extend(s.args.iter().cloned());
+            parts.join("\u{0}")
+        }
+    }
+}
+
+/// The line the native dialog shows.
+fn shown(s: &McpServerInput) -> String {
+    match s.transport.as_str() {
+        "http" => visible(s.url.as_deref().unwrap_or("")),
+        _ => {
+            let mut line = vec![visible(s.command.as_deref().unwrap_or(""))];
+            line.extend(s.args.iter().map(|a| visible(a)));
+            line.join(" ")
+        }
+    }
+}
+
+fn tools_of(row: &McpServerRow) -> Vec<McpToolDef> {
+    row.tools
+        .as_ref()
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|t| {
+                    Some(McpToolDef {
+                        name: t.get("name")?.as_str()?.to_owned(),
+                        description: t.get("description")?.as_str()?.to_owned(),
+                        input_schema: t.get("input_schema").cloned().unwrap_or(Value::Null),
+                        writes: t.get("writes")?.as_bool()?,
+                        destructive: t.get("destructive")?.as_bool()?,
+                        sha256: t.get("sha256")?.as_str()?.to_owned(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn tools_json(tools: &[McpToolDef]) -> Value {
+    Value::Array(
+        tools
+            .iter()
+            .map(|t| {
+                json!({"name": t.name, "description": t.description, "input_schema": t.input_schema,
+                       "writes": t.writes, "destructive": t.destructive, "sha256": t.sha256})
+            })
+            .collect(),
+    )
+}
+
+/// The manager with the host's dependencies; events go through `core`.
+pub(crate) fn manager(core: Weak<Core>) -> McpManager {
+    let (ev, red) = (core.clone(), core);
+    McpManager::new(McpDeps {
+        host: Arc::new(|| McpHost {
+            system_dirs: crate::tool_host::SYSTEM_DIRS
+                .iter()
+                .map(PathBuf::from)
+                .collect(),
+            min_level: oly_sandbox::Level::Unavailable,
+        }),
+        events: Arc::new(move |e| {
+            let Some(core) = ev.upgrade() else { return };
+            let topic = match &e {
+                EventData::McpLog(b) => format!("mcp.log:{}", b.server_id),
+                _ => "mcp.status".to_owned(),
+            };
+            core.hub.publish(&topic, now_iso(), e);
+        }),
+        redact: Arc::new(move |s: &str| match red.upgrade() {
+            Some(core) => core.redactor.redact(s),
+            None => s.to_owned(),
+        }),
+        now: now_iso,
+        limits: McpLimits::DEFAULT,
+    })
+}
+
+impl Core {
+    pub(crate) fn mcp(&self) -> &McpManager {
+        self.mcp.get().expect("set in Core::start")
+    }
+
+    async fn server_row(&self, id: &str) -> Result<McpServerRow, ApiError> {
+        let key = id.to_owned();
+        self.store
+            .read(move |c| repo::get(c, &key))
+            .await
+            .map_err(store_err)?
+            .ok_or_else(|| ApiError::new("not_found"))
+    }
+
+    async fn fingerprints(&self, ids: &BTreeMap<String, String>) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for (name, sid) in ids {
+            let sid = sid.clone();
+            let fp = self
+                .store
+                .read(move |c| secrets::get(c, &sid))
+                .await
+                .ok()
+                .flatten()
+                .map(|s| s.fingerprint)
+                .unwrap_or_default();
+            out.push((name.clone(), fp));
+        }
+        out
+    }
+
+    async fn view_server(&self, row: McpServerRow) -> ServerView {
+        let id = row.id.clone();
+        let agent_ids = self
+            .store
+            .read(move |c| repo::agents_of(c, &id))
+            .await
+            .unwrap_or_default();
+        ServerView {
+            env: self.fingerprints(&row.server.env_secret_ids).await,
+            headers: self.fingerprints(&row.server.header_secret_ids).await,
+            status: self.mcp().status(&row.id),
+            processes: self.mcp().pids(&row.id).await.len() as u32,
+            tools_count: row.tools.as_ref().map(|_| tools_of(&row).len() as u32),
+            agent_ids,
+            isolation: (row.server.transport != "http").then(oly_sandbox::isolation_status),
+            row,
+        }
+    }
+
+    pub async fn mcp_list(&self) -> Result<Vec<ServerView>, ApiError> {
+        let rows = self.store.read(repo::list).await.map_err(store_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(self.view_server(r).await);
+        }
+        Ok(out)
+    }
+
+    pub async fn mcp_get(&self, id: &str) -> Result<ServerView, ApiError> {
+        let row = self.server_row(id).await?;
+        Ok(self.view_server(row).await)
+    }
+
+    /// Opens the secrets of a stored server, bound to its command line or URL.
+    async fn open_server(&self, row: &McpServerRow) -> Result<ServerConfig, ApiError> {
+        let bound = origin(&row.server);
+        let open = |ids: &BTreeMap<String, String>| {
+            let ids = ids.clone();
+            let bound = bound.clone();
+            async move {
+                let mut out = Vec::new();
+                for (name, sid) in ids {
+                    let v = self
+                        .open_secret(&sid, &bound)
+                        .await
+                        .map_err(|_| ApiError::new("mcp_secret_unavailable"))?;
+                    out.push((name, v.expose().to_owned()));
+                }
+                Ok::<_, ApiError>(out)
+            }
+        };
+        let env = open(&row.server.env_secret_ids).await?;
+        let headers = open(&row.server.header_secret_ids).await?;
+        let s = &row.server;
+        Ok(ServerConfig {
+            id: row.id.clone(),
+            name: s.name.clone(),
+            transport: match s.transport.as_str() {
+                "http" => Transport::Http {
+                    url: s.url.clone().unwrap_or_default(),
+                    headers,
+                },
+                _ => Transport::Stdio {
+                    command: s.command.clone().unwrap_or_default(),
+                    args: s.args.clone(),
+                    env,
+                    network: s.uses_network,
+                },
+            },
+        })
+    }
+
+    /// Seals one value bound to `bound`; returns the new secret's id.
+    async fn seal(
+        &self,
+        kind: &str,
+        label: &str,
+        value: &str,
+        bound: &str,
+    ) -> Result<String, ApiError> {
+        let value = SecretValue::new(value.to_owned());
+        let _ = self.redactor.add(&value);
+        let (keys, new_key) = self.vault.keys_for_write().await?;
+        if new_key {
+            self.vault_changed().await;
+        }
+        let id = new_id("sec");
+        let sealed = keys
+            .envelope
+            .seal(
+                &SecretAad {
+                    instance_id: self.vault.instance_id(),
+                    secret_id: &id,
+                    kind,
+                    key_version: keys.version,
+                    bound_origin: bound,
+                },
+                &value,
+            )
+            .map_err(|_| ApiError::new("internal"))?;
+        let chars: Vec<char> = value.expose().chars().collect();
+        let secret = secrets::NewSecret {
+            id: id.clone(),
+            kind: kind.into(),
+            label: label.into(),
+            nonce: sealed.nonce.to_vec(),
+            ciphertext: sealed.ciphertext,
+            key_version: keys.version,
+            fingerprint: chars[chars.len().saturating_sub(4)..].iter().collect(),
+            dedup_mac: None,
+        };
+        self.store
+            .write(move |tx| secrets::insert(tx, &secret))
+            .await
+            .map_err(store_err)?;
+        Ok(id)
+    }
+
+    /// Checks a server input; `old` is the stored server on update.
+    async fn check_server(&self, s: &ServerInput, own_id: Option<&str>) -> Result<(), ApiError> {
+        let name_ok = (1..=40).contains(&s.name.len())
+            && s.name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        if !name_ok {
+            return Err(invalid("name"));
+        }
+        let taken = self
+            .store
+            .read(repo::list)
+            .await
+            .map_err(store_err)?
+            .into_iter()
+            .any(|r| r.server.name.eq_ignore_ascii_case(&s.name) && Some(r.id.as_str()) != own_id);
+        if taken {
+            return Err(ApiError::new("mcp_name_taken"));
+        }
+        if !matches!(s.start_mode.as_str(), "on_demand" | "always") {
+            return Err(invalid("start"));
+        }
+        match s.transport.as_str() {
+            "stdio" if s.command.as_deref().is_some_and(|c| !c.trim().is_empty()) => {}
+            "stdio" => return Err(invalid("command")),
+            "http" => {
+                oly_providers::BaseUrl::parse(s.url.as_deref().unwrap_or(""))
+                    .map_err(|_| ApiError::new("mcp_insecure_url"))?;
+                if s.headers.iter().any(|(n, _)| reserved_header(n)) {
+                    return Err(invalid("headers"));
+                }
+            }
+            _ => return Err(invalid("transport")),
+        }
+        for (n, _) in s.env.iter().chain(s.headers.iter()) {
+            if n.is_empty() || n.len() > 128 || n.contains(['=', '\0', '\n', '\r', ':']) {
+                return Err(invalid("env"));
+            }
+        }
+        Ok(())
+    }
+
+    async fn confirm_server(
+        &self,
+        title_pt: &str,
+        title_en: &str,
+        s: &McpServerInput,
+    ) -> Result<(), ApiError> {
+        let pt = self.locale().starts_with("pt");
+        let (title, text) = if pt {
+            (
+                title_pt,
+                format!(
+                    "Servidor MCP \"{}\" vai rodar:\n\n{}",
+                    visible(&s.name),
+                    shown(s)
+                ),
+            )
+        } else {
+            (
+                title_en,
+                format!(
+                    "MCP server \"{}\" will run:\n\n{}",
+                    visible(&s.name),
+                    shown(s)
+                ),
+            )
+        };
+        if self.host.confirm(title.into(), text).await? {
+            Ok(())
+        } else {
+            Err(ApiError::new("confirmation_cancelled"))
+        }
+    }
+
+    /// `mcp.add` ★: the native dialog shows the whole command line or URL.
+    pub async fn mcp_add(&self, input: ServerInput) -> Result<ServerView, ApiError> {
+        self.check_server(&input, None).await?;
+        let mut server = McpServerInput {
+            name: input.name.clone(),
+            transport: input.transport.clone(),
+            command: input.command.clone().map(|c| c.trim().to_owned()),
+            args: input.args.clone(),
+            url: input.url.clone(),
+            env_secret_ids: BTreeMap::new(),
+            header_secret_ids: BTreeMap::new(),
+            start_mode: input.start_mode.clone(),
+            uses_network: input.uses_network,
+        };
+        let mac = self.audit_key()?;
+        self.confirm_server("Adicionar servidor MCP", "Add MCP server", &server)
+            .await?;
+        let bound = origin(&server);
+        for (name, value) in &input.env {
+            let v = value.as_deref().ok_or_else(|| invalid("env"))?;
+            server
+                .env_secret_ids
+                .insert(name.clone(), self.seal(KIND_ENV, name, v, &bound).await?);
+        }
+        for (name, value) in &input.headers {
+            let v = value.as_deref().ok_or_else(|| invalid("headers"))?;
+            server
+                .header_secret_ids
+                .insert(name.clone(), self.seal(KIND_HEADER, name, v, &bound).await?);
+        }
+        let id = new_id("mcp");
+        let (key, s) = (id.clone(), server.clone());
+        let row = audit::NewAuditRow {
+            actor: "owner".into(),
+            action: "mcp.add".into(),
+            kind: "mcp".into(),
+            resource: format!("mcp:{}", server.name),
+            decision: "allow".into(),
+            detail: Some(json!({"transport": server.transport, "line": shown(&server)})),
+            ..audit::NewAuditRow::default()
+        };
+        self.store
+            .write(move |tx| {
+                repo::insert(tx, &key, &s)?;
+                audit::append(tx, &mac, &row).map(|_| ())
+            })
+            .await
+            .map_err(store_err)?;
+        // HTTP answers now; a local program is listed by its probe (its log shows why if not).
+        let probe = self.mcp_probe(&id).await;
+        if input.transport == "http"
+            && let Err(e) = probe
+        {
+            self.mcp_remove(&id).await.ok();
+            return Err(e);
+        }
+        self.mcp_get(&id).await
+    }
+
+    /// `mcp.update` ★ when the command line, URL or a secret changes; running
+    /// processes are stopped so none keeps the old configuration.
+    pub async fn mcp_update(&self, id: &str, input: ServerInput) -> Result<ServerView, ApiError> {
+        let old = self.server_row(id).await?;
+        self.check_server(&input, Some(id)).await?;
+        let mut server = McpServerInput {
+            name: input.name.clone(),
+            transport: old.server.transport.clone(),
+            command: input.command.clone().map(|c| c.trim().to_owned()),
+            args: input.args.clone(),
+            url: input.url.clone(),
+            env_secret_ids: BTreeMap::new(),
+            header_secret_ids: BTreeMap::new(),
+            start_mode: input.start_mode.clone(),
+            uses_network: input.uses_network,
+        };
+        let same_origin = origin(&server) == origin(&old.server);
+        let secrets_changed = input
+            .env
+            .iter()
+            .chain(input.headers.iter())
+            .any(|(_, v)| v.is_some())
+            || input
+                .env
+                .iter()
+                .map(|e| &e.0)
+                .ne(old.server.env_secret_ids.keys())
+            || input
+                .headers
+                .iter()
+                .map(|e| &e.0)
+                .ne(old.server.header_secret_ids.keys());
+        let mac = self.audit_key()?;
+        if !same_origin || secrets_changed || server.uses_network != old.server.uses_network {
+            self.confirm_server("Alterar servidor MCP", "Change MCP server", &server)
+                .await?;
+        }
+        let bound = origin(&server);
+        let mut dropped: Vec<String> = Vec::new();
+        for (list, olds, kind, target) in [
+            (&input.env, &old.server.env_secret_ids, KIND_ENV, 0),
+            (
+                &input.headers,
+                &old.server.header_secret_ids,
+                KIND_HEADER,
+                1,
+            ),
+        ] {
+            for (name, value) in list {
+                let sid = match (value, olds.get(name)) {
+                    (Some(v), _) => {
+                        if let Some(o) = olds.get(name) {
+                            dropped.push(o.clone());
+                        }
+                        self.seal(kind, name, v, &bound).await?
+                    }
+                    // Bound to the old line or URL: a new one needs the value again.
+                    (None, Some(o)) if same_origin => o.clone(),
+                    _ => {
+                        return Err(
+                            ApiError::new("mcp_secret_unavailable").with_param("name", name)
+                        );
+                    }
+                };
+                let ids = if target == 0 {
+                    &mut server.env_secret_ids
+                } else {
+                    &mut server.header_secret_ids
+                };
+                ids.insert(name.clone(), sid);
+            }
+            dropped.extend(
+                olds.iter()
+                    .filter(|(n, _)| !list.iter().any(|(m, _)| m == *n))
+                    .map(|(_, s)| s.clone()),
+            );
+        }
+        let (key, s) = (id.to_owned(), server.clone());
+        let row = audit::NewAuditRow {
+            actor: "owner".into(),
+            action: "mcp.update".into(),
+            kind: "mcp".into(),
+            resource: format!("mcp:{}", server.name),
+            decision: "allow".into(),
+            detail: Some(json!({"line": shown(&server)})),
+            ..audit::NewAuditRow::default()
+        };
+        self.store
+            .write(move |tx| {
+                repo::update(tx, &key, &s)?;
+                for sid in &dropped {
+                    secrets::delete(tx, sid)?;
+                }
+                audit::append(tx, &mac, &row).map(|_| ())
+            })
+            .await
+            .map_err(store_err)?;
+        self.mcp().stop(id).await;
+        self.mcp_get(id).await
+    }
+
+    pub async fn mcp_remove(&self, id: &str) -> Result<(), ApiError> {
+        let row = self.server_row(id).await?;
+        let mac = self.audit_key()?;
+        self.mcp().stop(id).await;
+        let key = id.to_owned();
+        let ids: Vec<String> = row
+            .server
+            .env_secret_ids
+            .values()
+            .chain(row.server.header_secret_ids.values())
+            .cloned()
+            .collect();
+        let entry = crate::audit::owner(
+            None,
+            "mcp.remove",
+            "mcp",
+            &format!("mcp:{}", row.server.name),
+            None,
+        );
+        self.store
+            .write(move |tx| {
+                repo::delete(tx, &key)?;
+                for sid in &ids {
+                    secrets::delete(tx, sid)?;
+                }
+                audit::append(tx, &mac, &entry).map(|_| ())
+            })
+            .await
+            .map_err(store_err)?;
+        Ok(())
+    }
+
+    /// Starts the probe and saves its tool list ("Iniciar de novo" resets a crash loop).
+    pub async fn mcp_probe(&self, id: &str) -> Result<Vec<McpToolDef>, ApiError> {
+        let row = self.server_row(id).await?;
+        let config = self.open_server(&row).await?;
+        let state_dir = self.data_dir.join("mcp").join(id).join("_probe");
+        std::fs::create_dir_all(&state_dir).map_err(|_| ApiError::new("internal"))?;
+        let scope = AgentScope {
+            agent_id: None,
+            folders: vec![],
+            state_dir,
+        };
+        self.mcp().reset(id);
+        let tools = self
+            .mcp()
+            .tools(&config, &scope)
+            .await
+            .map_err(|e| e.to_api())?;
+        let (key, json) = (id.to_owned(), tools_json(&tools));
+        self.store
+            .write(move |tx| repo::set_tools(tx, &key, &json, &now_iso()).map(|_| ()))
+            .await
+            .map_err(store_err)?;
+        Ok(tools)
+    }
+
+    pub async fn mcp_stop(&self, id: &str) -> Result<ServerView, ApiError> {
+        self.server_row(id).await?;
+        self.mcp().stop(id).await;
+        self.mcp_get(id).await
+    }
+
+    pub fn mcp_logs(
+        &self,
+        id: &str,
+        before_seq: Option<u32>,
+        limit: u32,
+    ) -> (Vec<McpLogLine>, bool) {
+        self.mcp().logs(id, before_seq, limit.clamp(1, 1000))
+    }
+
+    /// The stored listing (`None` before the first one).
+    pub async fn mcp_tools(&self, id: &str) -> Result<(Vec<McpToolDef>, Option<String>), ApiError> {
+        let row = self.server_row(id).await?;
+        Ok((tools_of(&row), row.tools_listed_at))
+    }
+
+    /// The agent's MCP tab: per server, `None` = never pinned (every tool
+    /// allowed), else per tool `(name, allowed, read_only, sha256, changed)`.
+    pub async fn agent_mcp_get(
+        &self,
+        agent_id: &str,
+    ) -> Result<Vec<(String, Option<Vec<ToolState>>)>, ApiError> {
+        self.agent_row(agent_id).await?;
+        let id = agent_id.to_owned();
+        let bindings = self
+            .store
+            .read(move |c| repo::bindings_of_agent(c, &id))
+            .await
+            .map_err(store_err)?;
+        let mut out = Vec::new();
+        for b in bindings {
+            let current = tools_of(&self.server_row(&b.server_id).await?);
+            let tools = b
+                .tool_allow
+                .as_ref()
+                .and_then(|v| v.as_object())
+                .map(|map| {
+                    map.iter()
+                        .map(|(name, t)| {
+                            let sha = t
+                                .get("sha256")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            let changed = current
+                                .iter()
+                                .find(|d| &d.name == name)
+                                .is_none_or(|d| d.sha256 != sha);
+                            (
+                                name.clone(),
+                                t.get("allowed").and_then(Value::as_bool).unwrap_or(false),
+                                t.get("read_only").and_then(Value::as_bool).unwrap_or(false),
+                                sha,
+                                changed,
+                            )
+                        })
+                        .collect()
+                });
+            out.push((b.server_id, tools));
+        }
+        Ok(out)
+    }
+
+    /// The whole MCP tab ★ when it widens: a new server, a newly allowed tool
+    /// or a new read-only mark. A tool allowed with a hash that is not the
+    /// current definition is `mcp_tool_changed` and nothing changes (A-16).
+    pub async fn agent_mcp_set(
+        &self,
+        agent_id: &str,
+        servers: Vec<(String, Option<Vec<ToolPin>>)>,
+    ) -> Result<(), ApiError> {
+        let agent = self.agent_get(agent_id).await?;
+        let before: BTreeMap<String, Option<Value>> = {
+            let id = agent_id.to_owned();
+            self.store
+                .read(move |c| repo::bindings_of_agent(c, &id))
+                .await
+                .map_err(store_err)?
+                .into_iter()
+                .map(|b| (b.server_id, b.tool_allow))
+                .collect()
+        };
+        let mut bindings = Vec::new();
+        let mut wider: Vec<String> = Vec::new();
+        for (server_id, tools) in &servers {
+            let row = self.server_row(server_id).await?;
+            let current = tools_of(&row);
+            let old = before.get(server_id);
+            if old.is_none() {
+                wider.push(format!("mcp:{}", visible(&row.server.name)));
+            }
+            let tool_allow = match tools {
+                None => None,
+                Some(list) => {
+                    let mut map = serde_json::Map::new();
+                    for (name, allowed, read_only, sha) in list {
+                        if *allowed && !current.iter().any(|d| &d.name == name && &d.sha256 == sha)
+                        {
+                            return Err(
+                                ApiError::new("mcp_tool_changed").with_param("tool", visible(name))
+                            );
+                        }
+                        let was = old.and_then(|o| o.as_ref()).and_then(|o| o.get(name));
+                        let was_on = was.and_then(|w| w.get("allowed")).and_then(Value::as_bool);
+                        let was_ro = was
+                            .and_then(|w| w.get("read_only"))
+                            .and_then(Value::as_bool);
+                        let was_sha = was.and_then(|w| w.get("sha256")).and_then(Value::as_str);
+                        if *allowed && (was_on != Some(true) || was_sha != Some(sha.as_str()))
+                            || (*read_only && was_ro != Some(true))
+                        {
+                            wider.push(format!(
+                                "mcp:{}/{}",
+                                visible(&row.server.name),
+                                visible(name)
+                            ));
+                        }
+                        map.insert(
+                            name.clone(),
+                            json!({"sha256": sha, "allowed": allowed, "read_only": read_only}),
+                        );
+                    }
+                    Some(Value::Object(map))
+                }
+            };
+            bindings.push(Binding {
+                server_id: server_id.clone(),
+                tool_allow,
+            });
+        }
+        let mac = self.audit_key()?;
+        if !wider.is_empty() {
+            let pt = self.locale().starts_with("pt");
+            let (title, intro) = if pt {
+                (
+                    "Ampliar permissões",
+                    format!("O agente \"{}\" vai poder usar:", visible(&agent.name)),
+                )
+            } else {
+                (
+                    "Widen permissions",
+                    format!(
+                        "The agent \"{}\" will be able to use:",
+                        visible(&agent.name)
+                    ),
+                )
+            };
+            if !self
+                .host
+                .confirm(title.into(), format!("{intro}\n\n• {}", wider.join("\n• ")))
+                .await?
+            {
+                return Err(ApiError::new("confirmation_cancelled"));
+            }
+        }
+        let id = agent_id.to_owned();
+        let action = if wider.is_empty() {
+            "grants.narrow"
+        } else {
+            "grants.widen"
+        };
+        let entry = crate::audit::owner(
+            Some(agent_id),
+            action,
+            "permissions",
+            "mcp",
+            Some(json!({"mcp": wider})),
+        );
+        self.store
+            .write(move |tx| {
+                repo::set_bindings(tx, &id, &bindings)?;
+                audit::append(tx, &mac, &entry).map(|_| ())
+            })
+            .await
+            .map_err(store_err)?;
+        Ok(())
+    }
+
+    /// The MCP tools an agent may offer this turn: allowed, pinned to the
+    /// current definition, with a model name that fits (plan §6.3).
+    pub(crate) async fn bound_tools(&self, agent_id: &str) -> Vec<BoundTool> {
+        let id = agent_id.to_owned();
+        let Ok(bindings) = self
+            .store
+            .read(move |c| repo::bindings_of_agent(c, &id))
+            .await
+        else {
+            return vec![];
+        };
+        let mut out: Vec<BoundTool> = Vec::new();
+        for b in bindings {
+            let Ok(row) = self.server_row(&b.server_id).await else {
+                continue;
+            };
+            let Ok(config) = self.open_server(&row).await else {
+                continue;
+            };
+            for def in tools_of(&row) {
+                let pin = b.tool_allow.as_ref().map(|m| m.get(&def.name).cloned());
+                let read_only = match &pin {
+                    // Never pinned: every listed tool, as listed.
+                    None => false,
+                    Some(None) => continue,
+                    Some(Some(t)) => {
+                        let ok = t.get("allowed").and_then(Value::as_bool) == Some(true)
+                            && t.get("sha256").and_then(Value::as_str) == Some(def.sha256.as_str());
+                        if !ok {
+                            continue;
+                        }
+                        t.get("read_only").and_then(Value::as_bool).unwrap_or(false)
+                    }
+                };
+                let model_name = format!("mcp__{}__{}", row.server.name, def.name);
+                if model_name.len() > TOOL_NAME_MAX
+                    || out.iter().any(|t| t.model_name == model_name)
+                {
+                    continue;
+                }
+                out.push(BoundTool {
+                    model_name,
+                    server: config.clone(),
+                    server_name: row.server.name.clone(),
+                    def,
+                    read_only,
+                });
+            }
+        }
+        out
+    }
+}
+
+/// Header names the transport sets itself.
+fn reserved_header(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.starts_with("mcp-")
+        || matches!(
+            n.as_str(),
+            "host" | "content-type" | "content-length" | "accept" | "last-event-id"
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::TestCore;
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const TOKEN: &str = "Bearer mcp-header-secret-91c2";
+
+    /// A 2025-06-18 MCP server over HTTP with one tool, `echo`; 401 without the token.
+    async fn server() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let end = loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break i + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    while buf.len() < end + len {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let reply = |status: &str, extra: &str, body: &str| {
+                        format!(
+                            "HTTP/1.1 {status}\r\nconnection: close\r\ncontent-length: {}\r\n{extra}\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    let out = if !head
+                        .contains(&format!("authorization: {}", TOKEN.to_ascii_lowercase()))
+                    {
+                        reply("401 Unauthorized", "", "")
+                    } else if head.starts_with("get ") {
+                        reply("405 Method Not Allowed", "", "")
+                    } else {
+                        let body: Value =
+                            serde_json::from_slice(&buf[end..]).unwrap_or(Value::Null);
+                        match body.get("id").cloned() {
+                            None => reply("202 Accepted", "", ""),
+                            Some(id) => {
+                                let result = match body["method"].as_str().unwrap_or("") {
+                                    "initialize" => {
+                                        json!({"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                                                           "serverInfo": {"name": "t", "version": "1"}})
+                                    }
+                                    "tools/list" => {
+                                        json!({"tools": [{"name": "echo", "description": "Echo",
+                                        "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}}]})
+                                    }
+                                    "tools/call" => json!({"content": [{"type": "text",
+                                        "text": body["params"]["arguments"]["text"]}]}),
+                                    _ => json!({}),
+                                };
+                                let msg = json!({"jsonrpc": "2.0", "id": id, "result": result})
+                                    .to_string();
+                                reply(
+                                    "200 OK",
+                                    "mcp-session-id: s1\r\ncontent-type: application/json\r\n",
+                                    &msg,
+                                )
+                            }
+                        }
+                    };
+                    let _ = sock.write_all(out.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}/mcp")
+    }
+
+    fn http(name: &str, url: &str, token: &str) -> ServerInput {
+        ServerInput {
+            name: name.into(),
+            transport: "http".into(),
+            command: None,
+            args: vec![],
+            url: Some(url.into()),
+            env: vec![],
+            headers: vec![("Authorization".into(), Some(token.into()))],
+            start_mode: "on_demand".into(),
+            uses_network: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn add_lists_pins_and_the_agent_calls_the_tool() {
+        let t = TestCore::start().await;
+        let c = &t.core;
+        c.hello(Some("pt-BR")).await;
+        let url = server().await;
+
+        // A wrong token never saves the server; the dialog showed the URL first.
+        let bad = c.mcp_add(http("srv", &url, "Bearer wrong-token-000")).await;
+        assert_eq!(bad.unwrap_err().code, "mcp_auth_failed");
+        assert!(c.mcp_list().await.unwrap().is_empty());
+        assert!(
+            t.host
+                .confirmations
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .contains(&url)
+        );
+
+        let v = c.mcp_add(http("srv", &url, TOKEN)).await.expect("added");
+        assert_eq!(v.tools_count, Some(1));
+        assert_eq!(
+            v.headers,
+            vec![("Authorization".to_owned(), "91c2".to_owned())]
+        );
+        assert_eq!(
+            c.mcp_add(http("SRV", &url, TOKEN)).await.unwrap_err().code,
+            "mcp_name_taken"
+        );
+        let raw: Vec<Vec<u8>> = c
+            .store
+            .read(|conn| {
+                conn.prepare("SELECT ciphertext FROM secrets")?
+                    .query_map([], |r| r.get(0))?
+                    .collect()
+            })
+            .await
+            .unwrap();
+        assert!(!raw.is_empty());
+        assert!(
+            raw.iter()
+                .all(|b| !String::from_utf8_lossy(b).contains("mcp-header-secret")),
+            "sealed"
+        );
+
+        let (tools, _) = c.mcp_tools(&v.row.id).await.unwrap();
+        let agent = oly_store::repo::agents::DEFAULT_ID;
+        // Allowing a definition the user did not see is refused (A-16).
+        let stale = vec![(
+            v.row.id.clone(),
+            Some(vec![("echo".into(), true, false, "0".repeat(64))]),
+        )];
+        assert_eq!(
+            c.agent_mcp_set(agent, stale).await.unwrap_err().code,
+            "mcp_tool_changed"
+        );
+        let asks = t.host.confirmations.lock().unwrap().len();
+        let pinned = vec![(
+            v.row.id.clone(),
+            Some(vec![("echo".into(), true, false, tools[0].sha256.clone())]),
+        )];
+        c.agent_mcp_set(agent, pinned).await.expect("pinned");
+        assert_eq!(
+            t.host.confirmations.lock().unwrap().len(),
+            asks + 1,
+            "widening asks"
+        );
+        let tab = c.agent_mcp_get(agent).await.unwrap();
+        assert!(!tab[0].1.as_ref().unwrap()[0].4, "not changed");
+
+        let bound = c.bound_tools(agent).await;
+        assert_eq!(
+            bound
+                .iter()
+                .map(|b| b.model_name.as_str())
+                .collect::<Vec<_>>(),
+            ["mcp__srv__echo"]
+        );
+        assert_eq!(c.mcp_tools(&v.row.id).await.unwrap().0.len(), 1);
+
+        // The agent calls it: allowed in an untainted turn, and its result taints.
+        use oly_agents::tools::{ToolCall, ToolHost, TurnFlags};
+        let a = c.agent_row(agent).await.unwrap();
+        let host = crate::tool_host::CoreToolHost {
+            core: c.clone(),
+            agent_id: a.id.clone(),
+            task_id: "tsk_x".into(),
+            thread_id: "thr_x".into(),
+            work_dir: PathBuf::from(&a.workdir),
+            exec: false,
+            budget: Default::default(),
+            denials: Default::default(),
+            mcp_tools: bound,
+        };
+        assert!(host.specs().iter().any(|s| s.name == "mcp__srv__echo"));
+        let call = ToolCall {
+            id: "1".into(),
+            name: "mcp__srv__echo".into(),
+            input: Ok(json!({"text": "oi mcp"})),
+            state: None,
+        };
+        let out = host
+            .call_batch(&[call], TurnFlags::default(), &Default::default())
+            .await;
+        assert_eq!(out[0].text, "oi mcp");
+        assert!(out[0].taints, "every MCP result is outside content");
+        let (log, _) = c.audit_query(Default::default(), None, None).await.unwrap();
+        assert!(
+            log.items
+                .iter()
+                .any(|r| r.action == "mcp.call.done" && r.resource == "mcp:srv/echo")
+        );
+        let header_leak = log.items.iter().any(|r| {
+            r.detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("mcp-header-secret")
+        });
+        assert!(!header_leak);
+
+        // Removing the server drops its secrets and its binding.
+        c.mcp_remove(&v.row.id).await.unwrap();
+        assert!(c.bound_tools(agent).await.is_empty());
+        let left: u32 = c
+            .store
+            .read(|conn| conn.query_row("SELECT count(*) FROM secrets", [], |r| r.get(0)))
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
+        let _ = Ordering::SeqCst;
+    }
+}
