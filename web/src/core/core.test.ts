@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { CoreEvent } from "../api/bindings";
 import { MockTransport, turnCost } from "../api/mock";
 import { errorText, hasKey, translate, type Params } from "../i18n";
-import { parseRoute } from "../lib/router";
+import { parseRoute, routePath } from "../lib/router";
 import { fmtMoney as fmtMoneyRaw, fmtTokens as fmtTokensRaw } from "../lib/format";
 import { EventBus } from "./events";
 import { StreamStore } from "./stream";
@@ -116,6 +116,16 @@ describe("router", () => {
   it("falls back to chat on a malformed hash", () => {
     expect(parseRoute("#/chat/%E0%A4%A")).toEqual({ page: "chat" });
     expect(parseRoute("#/providers/prv_1")).toEqual({ page: "providers", id: "prv_1" });
+  });
+
+  it("M2 routes keep the agent tab and the query, and round-trip", () => {
+    const r = parseRoute("#/agents/agt_1/permissions?add=%2Fhome%2Fx");
+    expect(r).toEqual({ page: "agents", id: "agt_1", tab: "permissions", q: "add=%2Fhome%2Fx" });
+    expect(routePath(r)).toBe("/agents/agt_1/permissions?add=%2Fhome%2Fx");
+    expect(parseRoute("#/agents/agt_1/nope")).toEqual({ page: "agents", id: "agt_1", tab: undefined, q: undefined });
+    expect(parseRoute("#/settings/audit?decision=deny")).toEqual({ page: "settings", section: "audit", q: "decision=deny" });
+    expect(parseRoute("#/settings/other")).toEqual({ page: "settings" });
+    expect(routePath({ page: "mcp", id: "mcp 1" })).toBe("/mcp/mcp%201");
   });
 });
 

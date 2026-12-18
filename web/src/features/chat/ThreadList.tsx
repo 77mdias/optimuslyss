@@ -2,15 +2,18 @@ import { useRef, useState, type KeyboardEvent } from "react";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import { Ellipsis, LoaderCircle, Plus } from "lucide-react";
 import type { ThreadSummary } from "../../api/bindings";
-import { useCore } from "../../core/core";
+import { sortAgents, useCore } from "../../core/core";
 import { useT, type MessageKey } from "../../i18n";
 import { fmtDate, fmtTime, isToday, localDay } from "../../lib/format";
-import { usePrefs } from "../../lib/prefs";
+import { setPrefs, usePrefs } from "../../lib/prefs";
 import { navigate } from "../../lib/router";
 import { cn } from "../../lib/utils";
 import { Button } from "../../components/ui/button";
 import { ConfirmDialog } from "../../components/ui/dialog";
-import { IconButton, menuItemClass, popoverClass, Skeleton } from "../../components/ui/misc";
+import { Banner, IconButton, menuItemClass, popoverClass, Skeleton } from "../../components/ui/misc";
+import { inputClass } from "../../components/ui/field";
+import { AgentAvatar } from "../../components/agent-avatar";
+import { agentOf, defaultAgent } from "./ApprovalCard";
 import { arrowNav } from "../../lib/keys";
 
 type Group = "today" | "yesterday" | "week" | "month" | "older";
@@ -28,13 +31,18 @@ export function groupOf(iso: string, now = new Date()): Group {
 
 export function ThreadList({ active }: { active?: string }) {
   const t = useT();
-  const { lang } = usePrefs();
+  const prefs = usePrefs();
+  const { lang } = prefs;
   const core = useCore();
+  const [filter, setFilter] = useState("");
   const [renaming, setRenaming] = useState<string>();
   const [deleting, setDeleting] = useState<ThreadSummary>();
   const [busy, setBusy] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
-  const threads = core.threads;
+  const activeAgents = sortAgents((core.agents ?? []).filter((a) => !a.archived_at), lang);
+  const filterOn = activeAgents.length >= 2 && !!filter;
+  const threads = filterOn ? core.threads?.filter((th) => agentOf(core.agents, th.agent_id)?.id === filter) : core.threads;
+  const assistant = defaultAgent(core.agents);
   // Roving focus: the list is one tab stop, the active (or first) thread.
   const tabbable = threads?.some((x) => x.id === active) ? active : threads?.[0]?.id;
 
@@ -91,6 +99,37 @@ export function ThreadList({ active }: { active?: string }) {
           <Plus aria-hidden />
         </IconButton>
       </div>
+      {/* One-time M2 notice (C-1): M1 chats now belong to the migrated default agent. */}
+      {!prefs.m2IntroSeen && assistant?.is_default && !!core.threads?.length && (
+        <Banner
+          tone="info"
+          live={false}
+          className="m-2 mb-0"
+          onDismiss={() => setPrefs({ m2IntroSeen: true })}
+          actions={
+            <Button size="sm" onClick={() => navigate({ page: "agents", id: assistant.id, tab: "profile" })}>
+              {t("chat.m2intro.open")}
+            </Button>
+          }
+        >
+          {t("chat.m2intro.body", { agent: assistant.name })}
+        </Banner>
+      )}
+      {activeAgents.length >= 2 && (
+        <div className="px-2 pt-2">
+          <label htmlFor="thread-agent-filter" className="sr-only">
+            {t("chat.list.filterLabel")}
+          </label>
+          <select id="thread-agent-filter" value={filter} onChange={(e) => setFilter(e.target.value)} className={cn(inputClass, "h-control-sm text-sm")}>
+            <option value="">{t("chat.list.filterAgent")}</option>
+            {activeAgents.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.name}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
       <div
         ref={listRef}
         className="flex-1 overflow-y-auto p-2"
@@ -153,7 +192,18 @@ export function ThreadList({ active }: { active?: string }) {
                           th.id === active && "bg-accent-soft hover:bg-accent-soft",
                         )}
                       >
+                        {(() => {
+                          const agent = agentOf(core.agents, th.agent_id);
+                          return agent ? <AgentAvatar agent={agent} size={20} /> : null;
+                        })()}
                         <span className="flex-1 truncate">{th.title}</span>
+                        {agentOf(core.agents, th.agent_id)?.archived_at && <span className="text-xs text-muted">{t("common.archived")}</span>}
+                        {!!th.pending_approvals && (
+                          <>
+                            <span aria-hidden className="size-2 shrink-0 rounded-full bg-primary" />
+                            <span className="sr-only">{t("chat.list.pending")}</span>
+                          </>
+                        )}
                         {th.busy && (
                           <>
                             <LoaderCircle aria-hidden className="spin size-3.5 text-muted" />

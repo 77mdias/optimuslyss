@@ -3,16 +3,24 @@ import type { Vendor } from "../api/bindings";
 import { usePrefs, type Lang } from "../lib/prefs";
 import { vendorName } from "../lib/vendor";
 import { en } from "./en";
-import { ptBR, type MessageKey } from "./pt-BR";
+import { ptBR, type MessageKey as BaseKey } from "./pt-BR";
+import type { StudioKey } from "./studio.pt-BR";
 
-export type { MessageKey };
+/** Base keys ship with the landing screen; studio keys arrive with their route chunk (i18n/studio.ts). */
+export type MessageKey = BaseKey | StudioKey;
 export type Params = Record<string, string | number>;
 /** Plural keys are called by their base: `t("providers.add.success", { count })`. */
 type PluralBase<K> = K extends `${infer B}_other` ? B : never;
 export type Key = MessageKey | PluralBase<MessageKey>;
 export type T = (key: Key, params?: Params) => string;
 
-const dicts: Record<Lang, Record<string, string>> = { "pt-BR": ptBR, en };
+const dicts: Record<Lang, Record<string, string>> = { "pt-BR": { ...ptBR }, en: { ...en } };
+
+/** Adds the strings of a lazily loaded screen (studio chunk). */
+export function addStrings(pt: Record<string, string>, english: Record<string, string>) {
+  Object.assign(dicts["pt-BR"], pt);
+  Object.assign(dicts.en, english);
+}
 
 /**
  * `{{name}}` interpolation and `_one`/`_other` plurals on `count`, the same key format as
@@ -34,7 +42,7 @@ export function translate(lang: Lang, key: string, params?: Params): string {
 
 /** Translated text for a key the core sent (`message_key`), if this build knows it. */
 export function hasKey(key: string): key is MessageKey {
-  return key in ptBR;
+  return key in dicts["pt-BR"];
 }
 
 /** Text of a core error (design §9). `context` fills params the core left out (vendor, host). */

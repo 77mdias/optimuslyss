@@ -1,21 +1,26 @@
-import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
-import { Coins, Hexagon, MessagesSquare, PlugZap, Settings, TriangleAlert } from "lucide-react";
-import { useCore } from "../core/core";
+import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
+import { Blocks, Coins, Hexagon, MessagesSquare, PlugZap, Settings, SquareUser, TriangleAlert } from "lucide-react";
+import { useCore, useCoreEvent } from "../core/core";
 import { useT, type MessageKey } from "../i18n";
 import { navigate, useRoute, type Route } from "../lib/router";
 import { cn } from "../lib/utils";
 import { Button } from "../components/ui/button";
 import { Dialog } from "../components/ui/dialog";
-import { Skeleton } from "../components/ui/misc";
-import { ShellCtx, useTitle } from "./shell-context";
+import { Skeleton, useAnnouncer } from "../components/ui/misc";
+import { setTitlePending, ShellCtx, useTitle } from "./shell-context";
 import { VaultScreen } from "./VaultScreen";
 import { LocalAddressDialog } from "../features/providers/LocalAddressDialog";
 import { ChatPage } from "../features/chat/ChatPage";
+import { agentOf, approvalTitle, focusApproval } from "../features/chat/ApprovalCard";
+import { nextView } from "../features/chat/session";
 
 // Chat is the landing screen; the rest loads on first use (route chunks).
 const ProvidersPage = lazy(() => import("../features/providers/ProvidersPage").then((m) => ({ default: m.ProvidersPage })));
 const CostsPage = lazy(() => import("../features/costs/CostsPage").then((m) => ({ default: m.CostsPage })));
 const SettingsPage = lazy(() => import("../features/settings/SettingsPage").then((m) => ({ default: m.SettingsPage })));
+const AgentsPage = lazy(() => import("../features/agents/AgentsPage").then((m) => ({ default: m.AgentsPage })));
+const McpPage = lazy(() => import("../features/mcp/McpPage").then((m) => ({ default: m.McpPage })));
+const AuditSettingsPage = lazy(() => import("../features/audit/AuditSettingsPage").then((m) => ({ default: m.AuditSettingsPage })));
 const AddProviderDialog = lazy(() => import("../features/providers/AddProviderDialog").then((m) => ({ default: m.AddProviderDialog })));
 
 /** Moves focus to the next (or previous) landmark marked `data-region` (F6, design §4.4). */
@@ -36,14 +41,46 @@ export function Shell() {
   const [add, setAdd] = useState<{ open: boolean; providerId?: string; loaded?: boolean }>({ open: false });
   const [local, setLocal] = useState(false);
   const [shortcuts, setShortcuts] = useState(false);
+  const assertive = useRef<HTMLDivElement>(null);
+  const [politeRef, announce] = useAnnouncer();
+  const pendingRef = useRef(core.pending);
+  useEffect(() => {
+    pendingRef.current = core.pending;
+    setTitlePending(core.pending.length);
+  }, [core.pending]);
+
+  // The app's only assertive region (design 5.8): a new approval request, once; focus stays put.
+  useCoreEvent((e) => {
+    const d = e.data;
+    if (d.kind === "approval_requested") {
+      const agent = agentOf(core.agents, d.agent_id)?.name ?? "";
+      const el = assertive.current;
+      if (!el) return;
+      el.textContent = "";
+      setTimeout(() => (el.textContent = t("a11y.approval.requested", { agent, title: approvalTitle(t, d, agent) })), 50);
+    } else if (d.kind === "approval_decided" && d.status === "expired") announce(t("a11y.approval.expired"));
+  });
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const ctrl = e.ctrlKey || e.metaKey;
-      if (ctrl && !e.shiftKey && e.key.toLowerCase() === "n") {
+      if (ctrl && e.key.toLowerCase() === "n") {
+        // Ctrl+Shift+N: a new chat with the agent picker open (design §7).
         e.preventDefault();
+        if (e.shiftKey) nextView.pickAgent = true;
         navigate({ page: "chat" });
-        setTimeout(() => document.getElementById("composer")?.focus(), 0);
+        // Already on a new chat: no remount, so the open view is told directly.
+        if (e.shiftKey) dispatchEvent(new Event("oly-pick-agent"));
+        if (!e.shiftKey) setTimeout(() => document.getElementById("composer")?.focus(), 0);
+      } else if (ctrl && e.shiftKey && e.key.toLowerCase() === "a") {
+        // The oldest pending approval, from any screen: open its chat and focus the card's title.
+        const oldest = pendingRef.current[0];
+        if (!oldest?.thread_id) return;
+        e.preventDefault();
+        nextView.approvalId = oldest.id;
+        navigate({ page: "chat", id: oldest.thread_id });
+        if (focusApproval(oldest.id)) delete nextView.approvalId;
+        else dispatchEvent(new Event("oly-focus-approval"));
       } else if (ctrl && e.key === ",") {
         e.preventDefault();
         navigate({ page: "settings" });
@@ -92,6 +129,8 @@ export function Shell() {
       )}
       <LocalAddressDialog open={local} onOpenChange={setLocal} />
       <ShortcutsDialog open={shortcuts} onOpenChange={setShortcuts} />
+      <div ref={assertive} aria-live="assertive" aria-atomic="true" className="sr-only" />
+      <div ref={politeRef} role="status" className="sr-only" />
     </ShellCtx.Provider>
   );
 }
@@ -101,14 +140,28 @@ function Page() {
   if (route.page === "chat") return <ChatPage id={route.id} />;
   return (
     <Suspense fallback={<ContentSkeleton />}>
-      {route.page === "providers" ? <ProvidersPage id={route.id} /> : route.page === "costs" ? <CostsPage /> : <SettingsPage />}
+      {route.page === "providers" ? (
+        <ProvidersPage id={route.id} />
+      ) : route.page === "agents" ? (
+        <AgentsPage id={route.id} tab={route.tab} q={route.q} />
+      ) : route.page === "mcp" ? (
+        <McpPage id={route.id} />
+      ) : route.page === "costs" ? (
+        <CostsPage />
+      ) : route.section === "audit" ? (
+        <AuditSettingsPage q={route.q} />
+      ) : (
+        <SettingsPage />
+      )}
     </Suspense>
   );
 }
 
-const railItems: { route: Route; icon: typeof MessagesSquare; label: "nav.chat" | "nav.providers" | "nav.costs" | "nav.settings" }[] = [
+const railItems: { route: Route; icon: typeof MessagesSquare; label: "nav.chat" | "nav.agents" | "nav.providers" | "nav.mcp" | "nav.costs" | "nav.settings" }[] = [
   { route: { page: "chat" }, icon: MessagesSquare, label: "nav.chat" },
+  { route: { page: "agents" }, icon: SquareUser, label: "nav.agents" },
   { route: { page: "providers" }, icon: PlugZap, label: "nav.providers" },
+  { route: { page: "mcp" }, icon: Blocks, label: "nav.mcp" },
   { route: { page: "costs" }, icon: Coins, label: "nav.costs" },
   { route: { page: "settings" }, icon: Settings, label: "nav.settings" },
 ];
@@ -116,24 +169,33 @@ const railItems: { route: Route; icon: typeof MessagesSquare; label: "nav.chat" 
 function Rail() {
   const t = useT();
   const route = useRoute();
+  const pending = useCore().pending.length;
   const item = ({ route: r, icon: Icon, label }: (typeof railItems)[number]) => {
     const active = route.page === r.page;
+    const badge = label === "nav.chat" && pending > 0;
     return (
       <li key={label}>
         <a
           href={`#/${r.page}`}
           aria-current={active ? "page" : undefined}
           className={cn(
-            "flex w-16 flex-col items-center gap-1 rounded-md py-2 text-xs text-muted hover:bg-background",
+            "relative flex w-16 flex-col items-center gap-1 rounded-md py-2 text-xs text-muted hover:bg-background",
             active && "bg-accent-soft text-primary hover:bg-accent-soft",
           )}
         >
           <Icon aria-hidden className="size-5" />
+          {/* Pending approvals (design 4.1): a number on the icon; the name says it in words. */}
+          {badge && (
+            <span aria-hidden className="tabular absolute right-3 top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-xs leading-none text-primary-foreground">
+              {pending}
+            </span>
+          )}
           {/* The visible text is the name (no aria-label to disagree with it, WCAG 2.5.3); soft hyphens
               only break words wider than the rail. Under 720 px it stays for screen readers only. */}
-          <span className="max-w-full text-center leading-tight max-[719px]:sr-only">
+          <span aria-hidden={badge || undefined} className="max-w-full text-center leading-tight max-[719px]:sr-only">
             {t(`${label}.rail`)}
           </span>
+          {badge && <span className="sr-only">{t("nav.chat.pending", { count: pending })}</span>}
         </a>
       </li>
     );
@@ -144,8 +206,8 @@ function Rail() {
       <div aria-hidden className="mb-2 flex h-10 items-center text-primary">
         <Hexagon className="size-6" />
       </div>
-      <ul className="flex flex-col gap-1">{railItems.slice(0, 1).map(item)}</ul>
-      <ul className="mt-auto flex flex-col gap-1">{railItems.slice(1).map(item)}</ul>
+      <ul className="flex flex-col gap-1">{railItems.slice(0, 2).map(item)}</ul>
+      <ul className="mt-auto flex flex-col gap-1">{railItems.slice(2).map(item)}</ul>
     </nav>
   );
 }
@@ -201,6 +263,14 @@ function BootFailed({ code }: { code: string }) {
 
 const SHORTCUTS: [string, MessageKey][] = [
   ["Ctrl+N", "shortcuts.newChat"],
+  ["Ctrl+Shift+N", "shortcuts.newChatAgent"],
+  ["Ctrl+Shift+A", "shortcuts.approval"],
+  ["Ctrl+S", "shortcuts.save"],
+  ["Ctrl+Shift+P", "shortcuts.preview"],
+  ["Ctrl+F", "shortcuts.search"],
+  ["Ctrl+Enter / Esc", "shortcuts.inlineSave"],
+  ["← / →, Home / End", "shortcuts.tabs"],
+  ["↑ / ↓", "shortcuts.items"],
   ["Ctrl+,", "shortcuts.settings"],
   ["Ctrl+/", "shortcuts.help"],
   ["F6 / Shift+F6", "shortcuts.regions"],

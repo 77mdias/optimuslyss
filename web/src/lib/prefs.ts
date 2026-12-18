@@ -4,8 +4,15 @@ import { useSyncExternalStore } from "react";
 export type Theme = "system" | "light" | "dark";
 export type Lang = "pt-BR" | "en";
 /** `lastRoute` is a page only (`/chat`), never a thread or provider id: nothing about content on disk. */
-export type Prefs = { theme: Theme; lang: Lang; dismissedLocalFound: boolean; lastRoute: string };
-const PAGES = ["/chat", "/providers", "/costs", "/settings"];
+export type Prefs = {
+  theme: Theme;
+  lang: Lang;
+  dismissedLocalFound: boolean;
+  lastRoute: string;
+  /** The one-time M2 banner "Suas conversas agora são com o agente…" was closed (plan C-1). */
+  m2IntroSeen: boolean;
+};
+const PAGES = ["/chat", "/agents", "/providers", "/mcp", "/costs", "/settings"];
 
 const KEY = "oly.prefs";
 
@@ -16,7 +23,7 @@ function systemLang(): Lang {
 }
 
 function load(): Prefs {
-  const base: Prefs = { theme: "system", lang: systemLang(), dismissedLocalFound: false, lastRoute: "/chat" };
+  const base: Prefs = { theme: "system", lang: systemLang(), dismissedLocalFound: false, lastRoute: "/chat", m2IntroSeen: false };
   try {
     const p = { ...base, ...(JSON.parse(localStorage.getItem(KEY) ?? "{}") as Partial<Prefs>) };
     return PAGES.includes(p.lastRoute) ? p : { ...p, lastRoute: base.lastRoute };

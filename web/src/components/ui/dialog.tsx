@@ -135,6 +135,7 @@ export function ConfirmDialog({
   confirm,
   onConfirm,
   busy,
+  confirmVariant = "destructive",
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -143,6 +144,8 @@ export function ConfirmDialog({
   confirm: string;
   onConfirm: () => void;
   busy?: boolean;
+  /** `secondary` when nothing is lost (archiving an agent, M2 5.3). */
+  confirmVariant?: "destructive" | "secondary";
 }) {
   const t = useT();
   const returnFocus = useReturnFocus(open);
@@ -158,7 +161,7 @@ export function ConfirmDialog({
               <Button>{t("common.cancel")}</Button>
             </A.Cancel>
             <Button
-              variant="destructive"
+              variant={confirmVariant}
               loading={busy}
               onClick={(e) => {
                 e.preventDefault();
