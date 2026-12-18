@@ -20,6 +20,30 @@ pub use local::{LocalServer, SocketOwner, detect_local, probe_local, socket_owne
 pub use provider::{
     DEFAULT_MAX_OUTPUT_TOKENS, HttpProvider, ProviderConfig, ReasoningWire, default_base_url,
 };
+pub use sse::{SseEvent, SseParser};
+
+/// An HTTP client for `base`'s host under the M1 rules, for other HTTP users
+/// such as the MCP client (A-15): no redirects (S-10), the guarded resolver
+/// against rebinding pinned to `class` or to the first lookup (S-11), TLS 1.2+
+/// with the OS roots and no `danger_*` (S-13). The returned lock holds the
+/// address class once known, to store with the server.
+pub fn guarded_client(
+    base: &BaseUrl,
+    connect: std::time::Duration,
+    class: Option<AddrClass>,
+) -> Result<
+    (
+        reqwest::Client,
+        std::sync::Arc<std::sync::OnceLock<AddrClass>>,
+    ),
+    ProviderError,
+> {
+    let pinned = std::sync::Arc::new(std::sync::OnceLock::new());
+    if let Some(c) = base.ip_class().or(class) {
+        let _ = pinned.set(c);
+    }
+    Ok((http::client(base, connect, pinned.clone())?, pinned))
+}
 
 use futures_core::future::BoxFuture;
 use futures_core::stream::BoxStream;

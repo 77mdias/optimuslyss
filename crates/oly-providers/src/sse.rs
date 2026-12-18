@@ -3,14 +3,15 @@
 pub(crate) const MAX_EVENT_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct SseEvent {
+pub struct SseEvent {
     /// `event:` field; empty when absent.
     pub event: String,
     pub data: String,
 }
 
-#[derive(Default)]
-pub(crate) struct SseParser {
+pub struct SseParser {
+    /// Cap of one line and of one event's data.
+    max: usize,
     buf: Vec<u8>,
     /// Bytes of `buf` already searched for a newline.
     scanned: usize,
@@ -18,14 +19,28 @@ pub(crate) struct SseParser {
     has_data: bool,
 }
 
+impl Default for SseParser {
+    /// Capped at [`MAX_EVENT_BYTES`] (model streams).
+    fn default() -> Self {
+        Self::with_max(MAX_EVENT_BYTES)
+    }
+}
+
 impl SseParser {
+    /// A parser whose lines and events may reach `max` bytes (MCP results: 8 MiB, A-17).
+    pub fn with_max(max: usize) -> Self {
+        Self {
+            max,
+            buf: Vec::new(),
+            scanned: 0,
+            current: SseEvent::default(),
+            has_data: false,
+        }
+    }
+
     /// Feeds bytes; complete events land in `out`. `Err` when a line or event
-    /// passes [`MAX_EVENT_BYTES`] or is not UTF-8.
-    pub(crate) fn push(
-        &mut self,
-        chunk: &[u8],
-        out: &mut Vec<SseEvent>,
-    ) -> Result<(), &'static str> {
+    /// passes the cap or is not UTF-8.
+    pub fn push(&mut self, chunk: &[u8], out: &mut Vec<SseEvent>) -> Result<(), &'static str> {
         self.buf.extend_from_slice(chunk);
         let mut start = 0;
         let mut from = self.scanned;
@@ -43,7 +58,7 @@ impl SseParser {
         }
         self.buf.drain(..start);
         self.scanned = self.buf.len();
-        if self.buf.len() > MAX_EVENT_BYTES {
+        if self.buf.len() > self.max {
             return Err("SSE line too long");
         }
         Ok(())
@@ -51,7 +66,7 @@ impl SseParser {
 
     /// End of body: an event without its closing blank line is dropped (SSE spec),
     /// so a cut connection never yields half an event.
-    pub(crate) fn finish(&mut self) {
+    pub fn finish(&mut self) {
         self.buf.clear();
         self.scanned = 0;
         self.current = SseEvent::default();
@@ -80,7 +95,7 @@ impl SseParser {
                 }
                 self.current.data.push_str(value);
                 self.has_data = true;
-                if self.current.data.len() > MAX_EVENT_BYTES {
+                if self.current.data.len() > self.max {
                     return Err("SSE event too large");
                 }
             }
@@ -102,6 +117,21 @@ mod tests {
         }
         p.finish();
         out
+    }
+
+    #[test]
+    fn with_max_caps_lines_and_events() {
+        let mut p = SseParser::with_max(16);
+        let mut out = Vec::new();
+        assert!(
+            p.push(b"data: 0123456789\ndata: 0123456789\n", &mut out)
+                .is_err()
+        );
+        let mut p = SseParser::with_max(16);
+        assert!(p.push(&[b'a'; 17], &mut out).is_err());
+        let mut p = SseParser::with_max(16);
+        p.push(b"data: short\n\n", &mut out).unwrap();
+        assert_eq!(out.len(), 1);
     }
 
     #[test]

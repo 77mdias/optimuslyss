@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use oly_agents::mcp::{
     AgentScope, McpDeps, McpError, McpHost, McpLimits, McpManager, McpToolDef, ServerConfig,
+    Transport,
 };
 use oly_domain::events::EventData;
 use oly_domain::policy::McpState;
@@ -66,13 +67,19 @@ fn fast() -> McpLimits {
 }
 
 fn server(id: &str, args: &[&str]) -> ServerConfig {
+    stdio(id, &fixture().to_string_lossy(), args, vec![])
+}
+
+fn stdio(id: &str, command: &str, args: &[&str], env: Vec<(String, String)>) -> ServerConfig {
     ServerConfig {
         id: id.into(),
         name: id.into(),
-        command: fixture().to_string_lossy().into_owned(),
-        args: args.iter().map(|s| s.to_string()).collect(),
-        env: vec![],
-        network: false,
+        transport: Transport::Stdio {
+            command: command.into(),
+            args: args.iter().map(|s| s.to_string()).collect(),
+            env,
+            network: false,
+        },
     }
 }
 
@@ -275,9 +282,13 @@ async fn d10_one_process_per_agent() {
 async fn a14_secrets_stay_out_of_argv_and_the_log() {
     let base = dir("a14");
     let (m, _) = manager(Level::Unavailable, fast());
-    let mut s = server("fx", &[]);
     let secret = "mcp-secret-7f3a9c";
-    s.env = vec![("MCP_SECRET".into(), secret.into())];
+    let s = stdio(
+        "fx",
+        &fixture().to_string_lossy(),
+        &[],
+        vec![("MCP_SECRET".into(), secret.into())],
+    );
     let a = scope(&base, "a1", vec![]);
     let pid = call(&m, &s, &a, "whoami", json!({})).await.expect("whoami");
     let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).expect("cmdline");
@@ -334,8 +345,7 @@ async fn start_failures_are_reported() {
         matches!(r, Err(McpError::Exited(_) | McpError::Handshake(_))),
         "{r:?}"
     );
-    let mut missing = server("z", &[]);
-    missing.command = "no-such-mcp-server-oly".into();
+    let missing = stdio("z", "no-such-mcp-server-oly", &[], vec![]);
     let r = m.tools(&missing, &a).await;
     assert!(matches!(r, Err(McpError::CommandNotFound)), "{r:?}");
     assert_eq!(m.status("z").state, McpState::Failed);

@@ -2892,10 +2892,12 @@ dependencies = [
  "oly-providers",
  "oly-sandbox",
  "oly-secrets",
+ "reqwest 0.12.28",
  "rmcp",
  "serde",
  "serde_json",
  "sha2",
+ "sse-stream",
  "tokio",
  "tokio-util",
  "windows-sys 0.61.2",
@@ -3731,7 +3733,10 @@ version = "3.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0bd0df65c02a8f9ea22a93879a9dffb1636f1ec5fb248b932067c1f2d7e7e50"
 dependencies = [
+ "base64 0.23.1",
+ "bytes",
  "futures",
+ "http",
  "indexmap 2.14.2",
  "jiff",
  "libc",
@@ -3740,6 +3745,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "sse-stream",
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
@@ -4384,6 +4390,19 @@ checksum = "041d3b724dec5e8a8d664028967a027b9a02b304101e83f4db79af17efc8d860"
 dependencies = [
  "cc",
  "rsqlite-vfs",
+]
+
+[[package]]
+name = "sse-stream"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c25ac7aff0abd1dbc474536e40416e1102c7dd9bfba0b9861c6d357f835dcfb4"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "http-body",
+ "http-body-util",
+ "pin-project-lite",
 ]
 
 [[package]]
