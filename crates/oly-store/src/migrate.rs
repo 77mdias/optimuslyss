@@ -10,10 +10,16 @@ use crate::{StoreError, create_private_file, private_dir};
 
 /// `(up, down)` per version; index 0 is v1. `down` is for development and tests:
 /// in production the rollback is the backup.
-pub(crate) const MIGRATIONS: &[(&str, &str)] = &[(
-    include_str!("migrations/0001_m1.sql"),
-    include_str!("migrations/0001_m1.down.sql"),
-)];
+pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
+    (
+        include_str!("migrations/0001_m1.sql"),
+        include_str!("migrations/0001_m1.down.sql"),
+    ),
+    (
+        include_str!("migrations/0002_m2.sql"),
+        include_str!("migrations/0002_m2.down.sql"),
+    ),
+];
 pub(crate) const LATEST: usize = MIGRATIONS.len();
 /// Backups kept in `<dir>/backups`.
 pub(crate) const KEEP_BACKUPS: usize = 3;

@@ -153,7 +153,8 @@ fn migration_goes_up_down_up() {
     };
     migrate::migrate(&mut c).unwrap();
     let n = tables(&c);
-    assert_eq!(n, 11);
+    // 11 of M1; M2 adds 7 tables plus the FTS5 index and its 4 shadow tables.
+    assert_eq!(n, 23);
     migrate::migrate_to(&mut c, 0).unwrap();
     assert_eq!((migrate::version(&c).unwrap(), tables(&c)), (0, 0));
     migrate::migrate(&mut c).unwrap();
