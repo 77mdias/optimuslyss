@@ -56,6 +56,16 @@ impl Core {
     }
 }
 
+/// A thread as the model sees it (see `Core::history`).
+#[derive(Default)]
+pub(crate) struct Thread {
+    /// `(stored message id, message)`, oldest first, after the last compaction.
+    pub messages: Vec<(String, ChatMessage)>,
+    pub summary: Option<context::Summary>,
+    /// The last compaction cut less than 20 % (two in a row stall, §3.4).
+    pub last_low_gain: bool,
+}
+
 /// `max_tokens` when the catalog has none for the model (plan §4: always sent).
 const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 8_192;
 
@@ -488,11 +498,36 @@ impl Core {
         }
         let (client, _) = self.client(p).await?;
         let agent = self.agent_row(&sent.agent_id).await?;
-        let history = self.history(&sent.thread_id, &sent.message_id).await?;
-        let inputs = self
-            .prompt_inputs(&agent, &sent.thread_id, history, &sent.text)
+        let mut thread = self.history(&sent.thread_id, &sent.message_id).await?;
+        let window = self
+            .catalog
+            .model_meta(p.vendor, &model.model_id)
+            .and_then(|m| m.context_window);
+        let mut inputs = self
+            .prompt_inputs(&agent, &sent.thread_id, &thread, &sent.text)
             .await?;
-        let built = context::build(&inputs);
+        let mut built = context::build(&inputs);
+        let mut compacted = None;
+        if let Some(w) = window
+            && u64::from(built.tokens) * 100
+                > u64::from(w) * u64::from(context::COMPACT_ABOVE_PERCENT)
+        {
+            if self
+                .compact(sent, &mut thread, w, built.tokens, token)
+                .await?
+            {
+                compacted = thread.summary.as_ref().map(|s| s.message_id.clone());
+                inputs = self
+                    .prompt_inputs(&agent, &sent.thread_id, &thread, &sent.text)
+                    .await?;
+                // The system is rebuilt whole after a compaction (§3.4).
+                inputs.snapshot = None;
+                built = context::build(&inputs);
+            }
+            if built.tokens > w {
+                return Err(ApiError::new("context_length_exceeded"));
+            }
+        }
         // The system stays as built until the instructions change, so the
         // provider's prompt cache keeps working (SRS §10.1).
         if inputs.snapshot.as_ref() != Some(&built.snapshot)
@@ -504,10 +539,6 @@ impl Core {
                 .await
                 .map_err(store_err)?;
         }
-        let window = self
-            .catalog
-            .model_meta(p.vendor, &model.model_id)
-            .and_then(|m| m.context_window);
         self.hub.publish(
             "thread.context",
             now_iso(),
@@ -515,7 +546,7 @@ impl Core {
                 thread_id: sent.thread_id.clone(),
                 used_tokens: built.tokens,
                 window,
-                compacted_message_id: None,
+                compacted_message_id: compacted,
             }),
         );
         let max_output_tokens = self
@@ -580,10 +611,11 @@ impl Core {
         .await)
     }
 
-    /// Whole thread, oldest first, text only (M1: no compaction).
-    /// The thread as the model saw it, without the message being answered:
-    /// agent turns with tools are replayed from their saved rounds.
-    async fn history(&self, thread_id: &str, skip: &str) -> Result<Vec<ChatMessage>, ApiError> {
+    /// The thread as the model sees it, without the message being answered:
+    /// what comes after the last compaction (and its summary), agent turns with
+    /// tools replayed from their saved rounds. Each message keeps the id of the
+    /// stored message it comes from (a compaction cuts at one).
+    pub(crate) async fn history(&self, thread_id: &str, skip: &str) -> Result<Thread, ApiError> {
         let (thread_id, skip) = (thread_id.to_owned(), skip.to_owned());
         self.store
             .read(move |c| {
@@ -597,9 +629,39 @@ impl Core {
                         None => break,
                     }
                 }
-                let mut out = Vec::new();
+                let mut thread = Thread::default();
                 for m in pages.into_iter().rev().flatten() {
                     if m.id == skip {
+                        continue;
+                    }
+                    if m.role == messages::Role::System {
+                        let Some(cx) = &m.body.compaction else {
+                            continue;
+                        };
+                        let covers = cx
+                            .get("covers_until")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if let Some(at) = thread.messages.iter().rposition(|(id, _)| id == covers) {
+                            thread.messages.drain(..=at);
+                        }
+                        let untrusted = cx
+                            .get("untrusted")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true);
+                        thread.summary = Some(context::Summary {
+                            message_id: m.id.clone(),
+                            text: m.body.text.clone(),
+                            trust: if untrusted {
+                                context::Trust::Untrusted
+                            } else {
+                                context::Trust::User
+                            },
+                        });
+                        thread.last_low_gain = cx
+                            .get("low_gain")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
                         continue;
                     }
                     if let Some(rounds) = m
@@ -608,7 +670,12 @@ impl Core {
                         .as_ref()
                         .and_then(|r| transcript::SavedRounds::decode(r).ok())
                     {
-                        out.extend(transcript::to_messages(&rounds));
+                        let id = m.id.clone();
+                        thread.messages.extend(
+                            transcript::to_messages(&rounds)
+                                .into_iter()
+                                .map(|x| (id.clone(), x)),
+                        );
                         continue;
                     }
                     // A failed or empty turn has nothing to replay.
@@ -617,14 +684,135 @@ impl Core {
                     }
                     let role = match m.role {
                         messages::Role::User => Role::User,
-                        messages::Role::Agent => Role::Assistant,
+                        _ => Role::Assistant,
                     };
-                    out.push(ChatMessage::text(role, m.body.text));
+                    thread
+                        .messages
+                        .push((m.id, ChatMessage::text(role, m.body.text)));
                 }
-                Ok(out)
+                Ok(thread)
             })
             .await
             .map_err(store_err)
+    }
+
+    /// §3.4: above 75 % of the window, the oldest part goes to a summary by the
+    /// utility model. `Ok(false)`: nothing done (no utility model, or nothing to cut).
+    pub(crate) async fn compact(
+        self: &Arc<Self>,
+        sent: &Sent,
+        thread: &mut Thread,
+        window: u32,
+        used: u32,
+        token: &CancellationToken,
+    ) -> Result<bool, ApiError> {
+        let Some(utility) = self.settings_get().await?.utility_model else {
+            return Ok(false);
+        };
+        // The previous summary is summarised again with what follows it.
+        let mut seen: Vec<ChatMessage> = Vec::new();
+        if let Some(sm) = &thread.summary {
+            seen.push(ChatMessage::text(
+                Role::User,
+                context::envelope("compaction", sm.trust, &sm.text),
+            ));
+        }
+        let offset = seen.len();
+        seen.extend(thread.messages.iter().map(|(_, m)| m.clone()));
+        let Some(plan) = context::plan_compaction(&seen, window, used) else {
+            return Ok(false);
+        };
+        let cut = plan.keep_from.saturating_sub(offset);
+        let Some(covers_until) = cut.checked_sub(1).map(|i| thread.messages[i].0.clone()) else {
+            return Ok(false);
+        };
+        let p = self.provider(&utility.provider_id).await?;
+        let (client, _) = self.client(&p).await?;
+        let failed = || ApiError::new("utility_model_failed");
+        let out = native::run_turn(
+            &*client.model,
+            context::compaction_request(&plan, &utility.model_id),
+            token,
+            &self.redactor,
+            |_| {},
+        )
+        .await;
+        if !matches!(out.end, TurnEnd::Done) || out.text.trim().is_empty() {
+            return Err(failed());
+        }
+        self.record_usage(&p, &utility, out.usage, out.duration, sent)
+            .await;
+        let summary = self.redactor.redact(&out.text);
+        let after = context::estimate_tokens(&summary);
+        let low = context::low_gain(plan.tokens_before, after);
+        if context::check_progress(plan.tokens_before, after, u32::from(thread.last_low_gain))
+            .is_err()
+        {
+            return Err(ApiError::new("compaction_stalled"));
+        }
+        let untrusted = plan.trust == context::Trust::Untrusted;
+        let id = new_id("msg");
+        let body = messages::MessageBody {
+            compaction: Some(json!({
+                "tokens_before": plan.tokens_before, "tokens_after": after,
+                "untrusted": untrusted, "covers_until": covers_until, "low_gain": low,
+            })),
+            ..messages::MessageBody::text(summary.clone())
+        };
+        let (mid, thr) = (id.clone(), sent.thread_id.clone());
+        self.store
+            .write(move |tx| {
+                messages::insert(
+                    tx,
+                    &messages::NewMessage {
+                        id: mid,
+                        thread_id: thr,
+                        role: messages::Role::System,
+                        body,
+                    },
+                )
+            })
+            .await
+            .map_err(store_err)?;
+        thread.messages.drain(..cut);
+        thread.summary = Some(context::Summary {
+            message_id: id,
+            text: summary,
+            trust: plan.trust,
+        });
+        thread.last_low_gain = low;
+        Ok(true)
+    }
+
+    /// Records a utility-model call (a compaction) under the turn's task.
+    async fn record_usage(
+        &self,
+        p: &oly_store::repo::providers::Provider,
+        model: &ModelRef,
+        usage: Option<oly_domain::TokenUsage>,
+        duration: std::time::Duration,
+        sent: &Sent,
+    ) {
+        let Some(u) = usage else { return };
+        let price = self.catalog.price(p.vendor, &model.model_id);
+        let cost = price.and_then(|pr| cost_musd(&u, &pr));
+        let row = usage::NewUsage {
+            id: new_id("use"),
+            at: now_iso(),
+            provider_id: p.id.clone(),
+            vendor: p.vendor,
+            model_id: model.model_id.clone(),
+            billing: p.billing,
+            agent_id: Some(sent.agent_id.clone()),
+            task_id: Some(sent.task_id.clone()),
+            usage: u,
+            duration_ms: u32::try_from(duration.as_millis()).unwrap_or(u32::MAX),
+            est_cost_musd: cost,
+            price_version: price.map(|_| self.catalog.version().to_owned()),
+        };
+        if let Err(e) = self.store.write(move |tx| usage::insert(tx, &row)).await {
+            let _ = store_err(e);
+        }
     }
 
     /// Identity, confirmed instructions, core memories in the budget and up to
@@ -633,7 +821,7 @@ impl Core {
         &self,
         agent: &agents::AgentRow,
         thread_id: &str,
-        history: Vec<ChatMessage>,
+        thread: &Thread,
         user_text: &str,
     ) -> Result<PromptInputs, ApiError> {
         let (id, budget, text) = (
@@ -641,11 +829,11 @@ impl Core {
             agent.memory_budget_tokens,
             user_text.to_owned(),
         );
-        let thread = thread_id.to_owned();
+        let tid = thread_id.to_owned();
         let (instructions, core, recall, snapshot) = self
             .store
             .read(move |c| {
-                let snapshot = threads::context_get(c, &thread)?;
+                let snapshot = threads::context_get(c, &tid)?;
                 let instructions = agents::confirmed_instructions(c, &id)?;
                 let (core, _) = oly_store::repo::memory::core_for_prompt(c, &id, budget)?;
                 let hits = oly_store::repo::memory::search(c, &id, &text, None, 10)?;
@@ -682,8 +870,8 @@ impl Core {
             recall,
             // A snapshot of another version is ignored: the system is rebuilt.
             snapshot: snapshot.and_then(|v| serde_json::from_value(v).ok()),
-            summary: None,
-            history,
+            summary: thread.summary.clone(),
+            history: thread.messages.iter().map(|(_, m)| m.clone()).collect(),
             user_text: user_text.to_owned(),
         })
     }
@@ -783,6 +971,7 @@ impl Core {
             reasoning_text,
             turn: Some(turn),
             rounds,
+            compaction: None,
         };
         let saved = self
             .store

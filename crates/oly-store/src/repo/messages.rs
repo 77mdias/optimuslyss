@@ -23,6 +23,10 @@ pub struct MessageBody {
     /// (`{"v": 1, "rounds": [...]}`), replayed to the model as it saw them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rounds: Option<serde_json::Value>,
+    /// `system` messages: `{tokens_before, tokens_after, untrusted, covers_until,
+    /// low_gain}` of a compaction; the summary is `text`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<serde_json::Value>,
 }
 
 impl MessageBody {
@@ -33,6 +37,7 @@ impl MessageBody {
             reasoning_text: None,
             turn: None,
             rounds: None,
+            compaction: None,
         }
     }
 }
@@ -42,6 +47,8 @@ impl MessageBody {
 pub enum Role {
     User,
     Agent,
+    /// A compaction summary (M2, plan §3.4).
+    System,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -67,8 +74,9 @@ pub fn insert(conn: &Connection, m: &NewMessage) -> rusqlite::Result<()> {
         concat!(
             "INSERT INTO messages (id, thread_id, role, principal, provenance, body, created_at)
              SELECT ?1, x.id, ?3,
-                    CASE ?3 WHEN 'user' THEN 'owner' ELSE 'agent:' || COALESCE(t.agent_id, '') END,
-                    CASE ?3 WHEN 'user' THEN 'human' ELSE 'agent' END,
+                    CASE ?3 WHEN 'user' THEN 'owner' WHEN 'system' THEN 'app'
+                         ELSE 'agent:' || COALESCE(t.agent_id, '') END,
+                    CASE ?3 WHEN 'user' THEN 'human' WHEN 'system' THEN 'app' ELSE 'agent' END,
                     ?4, ",
             now!(),
             " FROM (SELECT ?2 AS id) x LEFT JOIN threads t ON t.id = x.id"
