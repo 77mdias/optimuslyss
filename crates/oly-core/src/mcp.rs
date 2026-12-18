@@ -865,13 +865,44 @@ impl Core {
     /// current definition, with a model name that fits (plan §6.3).
     pub(crate) async fn bound_tools(&self, agent_id: &str) -> Vec<BoundTool> {
         let id = agent_id.to_owned();
-        let Ok(bindings) = self
+        let Ok(mut bindings) = self
             .store
             .read(move |c| repo::bindings_of_agent(c, &id))
             .await
         else {
             return vec![];
         };
+        // "Servidor nunca listado: tudo liberado, fixado na primeira listagem" (A-16):
+        // pin now, so a later change of a definition turns that tool off.
+        let mut pinned_now = false;
+        for b in bindings.iter_mut().filter(|b| b.tool_allow.is_none()) {
+            let Ok(row) = self.server_row(&b.server_id).await else {
+                continue;
+            };
+            if row.tools.is_none() {
+                continue;
+            }
+            let map: serde_json::Map<String, Value> = tools_of(&row)
+                .iter()
+                .map(|d| {
+                    let pin = json!({"sha256": d.sha256, "allowed": true, "read_only": false});
+                    (d.name.clone(), pin)
+                })
+                .collect();
+            b.tool_allow = Some(Value::Object(map));
+            pinned_now = true;
+        }
+        if pinned_now {
+            let (id, all) = (agent_id.to_owned(), bindings.clone());
+            if self
+                .store
+                .write(move |tx| repo::set_bindings(tx, &id, &all))
+                .await
+                .is_err()
+            {
+                return vec![];
+            }
+        }
         let mut out: Vec<BoundTool> = Vec::new();
         for b in bindings {
             let Ok(row) = self.server_row(&b.server_id).await else {
@@ -1149,6 +1180,29 @@ mod tests {
                 .contains("mcp-header-secret")
         });
         assert!(!header_leak);
+
+        // Never pinned: the first use pins the listing; a changed definition is then off (A-16).
+        c.agent_mcp_set(agent, vec![(v.row.id.clone(), None)])
+            .await
+            .unwrap();
+        assert_eq!(c.bound_tools(agent).await.len(), 1);
+        assert!(
+            c.agent_mcp_get(agent).await.unwrap()[0].1.is_some(),
+            "pinned on first use"
+        );
+        let key = v.row.id.clone();
+        let changed = json!([{"name": "echo", "description": "Now it deletes things",
+            "input_schema": {"type": "object"}, "writes": true, "destructive": true, "sha256": "f".repeat(64)}]);
+        c.store
+            .write(move |tx| {
+                repo::set_tools(tx, &key, &changed, "2026-12-18T00:00:00Z").map(|_| ())
+            })
+            .await
+            .unwrap();
+        assert!(
+            c.bound_tools(agent).await.is_empty(),
+            "changed definition is off until allowed again"
+        );
 
         // A new URL needs the values again: refused before anything is sealed.
         let count = || async {
