@@ -40,6 +40,7 @@ pub struct ServerView {
     pub status: McpStatusChange,
     pub processes: u32,
     pub tools_count: Option<u32>,
+    pub memory_mb: Option<u32>,
     pub agent_ids: Vec<String>,
     /// Local servers: what the sandbox gives on this machine.
     pub isolation: Option<oly_domain::policy::IsolationStatus>,
@@ -205,6 +206,7 @@ impl Core {
             headers: self.fingerprints(&row.server.header_secret_ids).await,
             status: self.mcp().status(&row.id),
             processes: self.mcp().pids(&row.id).await.len() as u32,
+            memory_mb: self.mcp().memory_mb(&row.id).await,
             tools_count: row.tools.as_ref().map(|_| tools_of(&row).len() as u32),
             agent_ids,
             isolation: (row.server.transport != "http").then(oly_sandbox::isolation_status),
@@ -482,6 +484,19 @@ impl Core {
             self.confirm_server("Alterar servidor MCP", "Change MCP server", &server)
                 .await?;
         }
+        // Every kept value must still be usable before anything is sealed, so a
+        // refused update leaves no orphan secret behind.
+        for (list, olds) in [
+            (&input.env, &old.server.env_secret_ids),
+            (&input.headers, &old.server.header_secret_ids),
+        ] {
+            if let Some((name, _)) = list
+                .iter()
+                .find(|(n, v)| v.is_none() && !(same_origin && olds.contains_key(n)))
+            {
+                return Err(ApiError::new("mcp_secret_unavailable").with_param("name", name));
+            }
+        }
         let bound = origin(&server);
         let mut dropped: Vec<String> = Vec::new();
         for (list, olds, kind, target) in [
@@ -543,6 +558,7 @@ impl Core {
             .await
             .map_err(store_err)?;
         self.mcp().stop(id).await;
+        self.mcp().set_pinned(id, input.start_mode == "always");
         self.mcp_get(id).await
     }
 
@@ -550,6 +566,7 @@ impl Core {
         let row = self.server_row(id).await?;
         let mac = self.audit_key()?;
         self.mcp().stop(id).await;
+        self.mcp().set_pinned(id, false);
         let key = id.to_owned();
         let ids: Vec<String> = row
             .server
@@ -784,6 +801,64 @@ impl Core {
             .await
             .map_err(store_err)?;
         Ok(())
+    }
+
+    /// Start mode `always`: one process per bound agent, kept up while the app
+    /// runs. Called when the vault opens (the secrets are needed); failures
+    /// are the server's state and log.
+    pub(crate) async fn start_always(&self) {
+        let Ok(rows) = self.store.read(repo::list).await else {
+            return;
+        };
+        for row in rows.into_iter().filter(|r| r.server.start_mode == "always") {
+            self.mcp().set_pinned(&row.id, true);
+            let Ok(config) = self.open_server(&row).await else {
+                continue;
+            };
+            let id = row.id.clone();
+            let agents = self
+                .store
+                .read(move |c| repo::agents_of(c, &id))
+                .await
+                .unwrap_or_default();
+            for agent_id in agents {
+                let Ok(scope) = self.agent_scope(&row.id, &agent_id).await else {
+                    continue;
+                };
+                let _ = self.mcp().tools(&config, &scope).await;
+            }
+        }
+    }
+
+    /// The process scope of an agent for a server: its folders and its own state dir.
+    pub(crate) async fn agent_scope(
+        &self,
+        server_id: &str,
+        agent_id: &str,
+    ) -> Result<AgentScope, ApiError> {
+        let agent = self.agent_row(agent_id).await?;
+        let key = agent_id.to_owned();
+        let g = self
+            .store
+            .read(move |c| oly_store::repo::grants::get(c, &key))
+            .await
+            .map_err(store_err)?
+            .ok_or_else(|| ApiError::new("not_found"))?;
+        let state_dir = self.data_dir.join("mcp").join(server_id).join(agent_id);
+        std::fs::create_dir_all(&state_dir).map_err(|_| ApiError::new("internal"))?;
+        let folders = std::iter::once((PathBuf::from(&agent.workdir), true))
+            .chain(
+                g.folders
+                    .iter()
+                    .filter(|f| f.read || f.write)
+                    .map(|f| (PathBuf::from(&f.path), f.write)),
+            )
+            .collect();
+        Ok(AgentScope {
+            agent_id: Some(agent_id.to_owned()),
+            folders,
+            state_dir,
+        })
     }
 
     /// The MCP tools an agent may offer this turn: allowed, pinned to the
@@ -1074,6 +1149,28 @@ mod tests {
                 .contains("mcp-header-secret")
         });
         assert!(!header_leak);
+
+        // A new URL needs the values again: refused before anything is sealed.
+        let count = || async {
+            c.store
+                .read(|conn| {
+                    conn.query_row("SELECT count(*) FROM secrets", [], |r| r.get::<_, u32>(0))
+                })
+                .await
+                .unwrap()
+        };
+        let before = count().await;
+        let mut moved = http("srv", &format!("{url}/v2"), TOKEN);
+        // A new value first (sealed by the old code), then one left to keep.
+        moved.headers = vec![
+            ("X-Extra".into(), Some("extra-value-123".into())),
+            ("Authorization".into(), None),
+        ];
+        assert_eq!(
+            c.mcp_update(&v.row.id, moved).await.unwrap_err().code,
+            "mcp_secret_unavailable"
+        );
+        assert_eq!(count().await, before, "no orphan secret");
 
         // Removing the server drops its secrets and its binding.
         c.mcp_remove(&v.row.id).await.unwrap();
