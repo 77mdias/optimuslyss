@@ -597,6 +597,11 @@ async fn deleted_memory_leaves_index_file_and_wal() {
                     Author::User,
                 ),
             );
+            save(
+                c,
+                "agt_a",
+                mem("mem_3", "antes frobnicatexyz", Tier::Recall, Author::User),
+            );
             Ok(())
         })
         .await
@@ -613,13 +618,26 @@ async fn deleted_memory_leaves_index_file_and_wal() {
         .write(|c| {
             memory::delete(c, "agt_a", "mem_1", Author::User)?.unwrap();
             c.execute("DELETE FROM agents WHERE id = 'agt_b'", [])?;
+            let edit = MemoryEdit {
+                body: "depois".into(),
+                tier: Tier::Recall,
+                user_locked: true,
+                by: Author::User,
+                tainted: false,
+            };
+            memory::update(c, "agt_a", "mem_3", &edit)?.unwrap();
             Ok(())
         })
         .await
         .unwrap();
     assert!(store.checkpoint().await.unwrap());
-    let rows = store.read(move |c| Ok(fts_rows(c, term))).await.unwrap();
+    let rows = store
+        .read(move |c| Ok(fts_rows(c, term) + fts_rows(c, "frobnicatexyz")))
+        .await
+        .unwrap();
     assert_eq!(rows, 0);
+    // An edit leaves no trace of the old text either.
+    assert!(!file_has(&db, b"frobnicatexyz") && !file_has(&wal, b"frobnicatexyz"));
     assert!(
         !file_has(&db, term.as_bytes()),
         "term left in the database file"
@@ -689,7 +707,21 @@ fn approvals_are_decided_once() {
         Err(DecideRefused::NotFound)
     );
 
+    assert!(
+        approvals::decide(&c, "apr_1", ApprovalStatus::Expired, "web").is_err(),
+        "only approved or denied"
+    );
+
     approvals::insert(&c, &new("apr_2", "tsk_1", "2000-01-01T00:00:00.000Z")).unwrap();
+    // Past expires_at before expire_due ran: a refusal, not an approval (A-12).
+    assert_eq!(
+        approvals::decide(&c, "apr_2", ApprovalStatus::Approved, "desktop").unwrap(),
+        Err(DecideRefused::Expired)
+    );
+    assert_eq!(
+        approvals::get(&c, "apr_2").unwrap().unwrap().status,
+        ApprovalStatus::Pending
+    );
     approvals::insert(&c, &new("apr_3", "tsk_2", "2999-01-01T00:00:00.000Z")).unwrap();
     approvals::insert(&c, &new("apr_4", "tsk_1", "2999-01-01T00:00:00.000Z")).unwrap();
     let due = approvals::expire_due(&c, "2026-12-17T00:00:00.000Z").unwrap();
@@ -698,6 +730,10 @@ fn approvals_are_decided_once() {
         ["apr_2"]
     );
     assert_eq!(due[0].status, ApprovalStatus::Expired);
+    assert_eq!(
+        approvals::decide(&c, "apr_2", ApprovalStatus::Denied, "desktop").unwrap(),
+        Err(DecideRefused::Expired)
+    );
     let cancelled = approvals::cancel_for_task(&c, "tsk_2").unwrap();
     assert_eq!(cancelled[0].status, ApprovalStatus::Cancelled);
     let pending = ApprovalFilter {
@@ -705,6 +741,11 @@ fn approvals_are_decided_once() {
         ..Default::default()
     };
     assert_eq!(approvals::list(&c, &pending).unwrap().len(), 1);
+    let in_thread = ApprovalFilter {
+        thread_id: Some("thr_none".into()),
+        ..pending.clone()
+    };
+    assert!(approvals::list(&c, &in_thread).unwrap().is_empty());
     assert_eq!(approvals::expire_pending_at_start(&c).unwrap().len(), 1);
     assert!(approvals::list(&c, &pending).unwrap().is_empty());
     assert_eq!(
@@ -740,9 +781,12 @@ fn audit_chain_detects_tampering() {
             i
         );
     }
-    let ok = audit::verify(&c, &KEY).unwrap();
+    let ok = audit::verify(&c, &KEY, None).unwrap();
     assert_eq!((ok.ok, ok.checked, ok.first_bad_seq), (true, 3, None));
-    assert_eq!(audit::verify(&c, &[8; 32]).unwrap().first_bad_seq, Some(1));
+    assert_eq!(
+        audit::verify(&c, &[8; 32], None).unwrap().first_bad_seq,
+        Some(1)
+    );
 
     let (prev, at): (String, String) = c
         .query_row(
@@ -778,30 +822,149 @@ fn audit_chain_detects_tampering() {
         [&plain],
     )
     .unwrap();
-    let bad = audit::verify(&c, &KEY).unwrap();
+    let bad = audit::verify(&c, &KEY, None).unwrap();
     assert_eq!((bad.ok, bad.first_bad_seq), (false, Some(2)));
+}
+
+fn audit_hash(c: &Connection, seq: u32) -> String {
+    c.query_row("SELECT hash FROM audit_log WHERE seq = ?1", [seq], |r| {
+        r.get(0)
+    })
+    .unwrap()
+}
+
+fn chain_of_three() -> (TempDir, Connection) {
+    let (d, c) = db();
+    for i in 1..=3 {
+        audit::append(&c, &KEY, &audit_row("agt_a", &format!("/f{i}"), "allow")).unwrap();
+    }
+    (d, c)
+}
+
+/// A-21: removing a record in the middle, swapping two, or removing the tail
+/// (the tail also with `audit_head` rewritten: then only the vault anchor sees it).
+#[test]
+fn audit_chain_detects_removal_and_reordering() {
+    let (_d, c) = chain_of_three();
+    let v = audit::verify(&c, &KEY, None).unwrap();
+    assert_eq!(
+        (v.head_seq, v.head_hash.clone()),
+        (Some(3), Some(audit_hash(&c, 3)))
+    );
+    let anchor = (3, audit_hash(&c, 3));
+    assert!(
+        audit::verify(&c, &KEY, Some((anchor.0, &anchor.1)))
+            .unwrap()
+            .ok
+    );
+    c.execute("DELETE FROM audit_log WHERE seq = 2", [])
+        .unwrap();
+    assert_eq!(
+        audit::verify(&c, &KEY, None).unwrap().first_bad_seq,
+        Some(2)
+    );
+
+    let (_d, c) = chain_of_three();
+    c.execute_batch(
+        "UPDATE audit_log SET seq = 100 WHERE seq = 2;
+         UPDATE audit_log SET seq = 2 WHERE seq = 3;
+         UPDATE audit_log SET seq = 3 WHERE seq = 100;",
+    )
+    .unwrap();
+    assert_eq!(
+        audit::verify(&c, &KEY, None).unwrap().first_bad_seq,
+        Some(2)
+    );
+
+    let (_d, c) = chain_of_three();
+    let anchor = (3, audit_hash(&c, 3));
+    c.execute("DELETE FROM audit_log WHERE seq = 3", [])
+        .unwrap();
+    let v = audit::verify(&c, &KEY, None).unwrap();
+    assert_eq!(
+        (v.ok, v.first_bad_seq),
+        (false, Some(3)),
+        "audit_head sees it"
+    );
+    // The seq of the removed record is never handed out again.
+    assert_eq!(
+        audit::append(&c, &KEY, &audit_row("agt_a", "/f4", "allow")).unwrap(),
+        4
+    );
+    c.execute("DELETE FROM audit_log WHERE seq >= 3", [])
+        .unwrap();
+    instance::meta_set(&c, "audit_head", &format!("2:{}", audit_hash(&c, 2))).unwrap();
+    assert!(
+        audit::verify(&c, &KEY, None).unwrap().ok,
+        "without the anchor it passes"
+    );
+    let v = audit::verify(&c, &KEY, Some((anchor.0, &anchor.1))).unwrap();
+    assert_eq!((v.ok, v.first_bad_seq), (false, Some(3)));
+
+    c.execute_batch("DELETE FROM audit_log; DELETE FROM instance_meta WHERE key = 'audit_head';")
+        .unwrap();
+    let v = audit::verify(&c, &KEY, Some((anchor.0, &anchor.1))).unwrap();
+    assert_eq!((v.ok, v.checked, v.first_bad_seq), (false, 0, Some(1)));
 }
 
 #[test]
 fn audit_prune_writes_a_checkpoint_and_still_verifies() {
     let (_d, c) = db();
-    for i in 1..=4 {
-        audit::append(&c, &KEY, &audit_row("agt_a", &format!("/f{i}"), "allow")).unwrap();
+    for i in 1..=3 {
+        audit::append_at(
+            &c,
+            &KEY,
+            &audit_row("agt_a", &format!("/f{i}"), "allow"),
+            format!("2020-01-0{i}T00:00:00.000Z"),
+        )
+        .unwrap();
     }
-    // Everything is older than year 9999, but the newest record stays.
-    assert_eq!(audit::prune(&c, &KEY, "9999").unwrap(), 3);
-    assert_eq!(audit::prune(&c, &KEY, "2000").unwrap(), 0);
-    let v = audit::verify(&c, &KEY).unwrap();
-    assert_eq!((v.ok, v.checked, v.pruned_before), (true, 2, Some(4)));
-    audit::append(&c, &KEY, &audit_row("agt_a", "/f6", "allow")).unwrap();
-    assert_eq!(audit::prune(&c, &KEY, "9999").unwrap(), 2);
-    let v = audit::verify(&c, &KEY).unwrap();
-    assert_eq!((v.ok, v.checked, v.pruned_before), (true, 2, Some(6)));
+    audit::append(&c, &KEY, &audit_row("agt_a", "/f4", "allow")).unwrap();
+    // Newer than the 30-day floor (C-26).
+    assert!(audit::prune(&c, &KEY, "9999").is_err());
+    assert_eq!(audit::prune(&c, &KEY, "2019-01-01").unwrap(), 0);
+    assert_eq!(audit::prune(&c, &KEY, "2021-01-01").unwrap(), 3);
+    let v = audit::verify(&c, &KEY, None).unwrap();
+    assert_eq!(
+        (v.ok, v.checked, v.pruned_before, v.head_seq),
+        (true, 2, Some(4), Some(5))
+    );
+    let cut: String = c
+        .query_row(
+            "SELECT json_extract(detail, '$.older_than') FROM audit_log WHERE seq = 5",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(cut, "2021-01-01");
 
     // Deleting the oldest rows without a checkpoint is caught.
-    c.execute("DELETE FROM audit_log WHERE seq = 6", [])
+    c.execute("DELETE FROM audit_log WHERE seq = 4", [])
         .unwrap();
-    assert_eq!(audit::verify(&c, &KEY).unwrap().first_bad_seq, Some(7));
+    assert_eq!(
+        audit::verify(&c, &KEY, None).unwrap().first_bad_seq,
+        Some(4)
+    );
+}
+
+#[test]
+fn approvals_and_audit_queries_use_their_indexes() {
+    let (_d, c) = db();
+    let plan = |sql: &str| -> String {
+        c.prepare(&["EXPLAIN QUERY PLAN ", sql].concat())
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let p = plan("SELECT id FROM approvals WHERE status = 'pending' AND 'pending' = 'pending'");
+    assert!(p.contains("approvals_pending"), "{p}");
+    let p = plan("SELECT id FROM approvals WHERE thread_id = 'x' ORDER BY requested_at DESC");
+    assert!(p.contains("approvals_by_thread"), "{p}");
+    let p = plan("SELECT seq FROM audit_log WHERE at >= '2026' ORDER BY at, seq LIMIT 1");
+    assert!(p.contains("audit_by_at"), "{p}");
 }
 
 #[test]
@@ -824,6 +987,36 @@ fn audit_query_filters_and_pages_newest_first() {
         ..Default::default()
     };
     assert_eq!(q(agent_a()), [3, 1]);
+    let at2: String = c
+        .query_row("SELECT at FROM audit_log WHERE seq = 2", [], |r| r.get(0))
+        .unwrap();
+    let period = q(AuditFilter {
+        from: Some(at2.clone()),
+        to: Some(at2.clone()),
+        ..Default::default()
+    });
+    assert!(period.is_empty(), "to is exclusive");
+    assert!(
+        q(AuditFilter {
+            from: Some("9999".into()),
+            ..Default::default()
+        })
+        .is_empty()
+    );
+    assert_eq!(
+        q(AuditFilter {
+            to: Some("2000".into()),
+            ..Default::default()
+        }),
+        Vec::<u32>::new()
+    );
+    assert_eq!(
+        q(AuditFilter {
+            from: Some("2000".into()),
+            ..Default::default()
+        }),
+        [3, 2, 1]
+    );
     assert_eq!(
         q(AuditFilter {
             decisions: vec!["deny".into()],

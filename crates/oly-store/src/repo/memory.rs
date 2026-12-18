@@ -28,7 +28,7 @@ pub enum Author {
     User,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct MemoryRow {
     pub id: String,
     pub agent_id: String,
@@ -45,6 +45,22 @@ pub struct MemoryRow {
     pub excluded: bool,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// Without the body: memories hold personal data and must not reach logs.
+impl std::fmt::Debug for MemoryRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemoryRow")
+            .field("id", &self.id)
+            .field("agent_id", &self.agent_id)
+            .field("tier", &self.tier)
+            .field("author", &self.author)
+            .field("user_locked", &self.user_locked)
+            .field("tainted", &self.tainted)
+            .field("tokens", &self.tokens)
+            .field("excluded", &self.excluded)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

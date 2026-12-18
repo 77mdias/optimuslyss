@@ -43,6 +43,8 @@ pub enum DecideRefused {
     NotFound,
     /// `approval_already_decided`.
     AlreadyDecided,
+    /// `approval_expired`: past `expires_at`, decided or not by `expire_due`.
+    Expired,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -103,19 +105,29 @@ pub fn get(conn: &Connection, id: &str) -> rusqlite::Result<Option<ApprovalRow>>
         .optional()
 }
 
-/// `pending` → `status` (`approved` or `denied`), once.
+/// `pending` → `approved` or `denied`, once and only before `expires_at`: an
+/// expired approval counts as a refusal even if [`expire_due`] has not run
+/// yet (A-12). Any other `status` is a caller bug (`InvalidParameterName`).
+///
+/// Binding the approval to the exact action (`action_hashes`) and consuming it
+/// once when the action runs is the core's job (A-11).
 pub fn decide(
     conn: &Connection,
     id: &str,
     status: ApprovalStatus,
     via: &str,
 ) -> rusqlite::Result<Result<ApprovalRow, DecideRefused>> {
+    if !matches!(status, ApprovalStatus::Approved | ApprovalStatus::Denied) {
+        return Err(rusqlite::Error::InvalidParameterName("status".into()));
+    }
     let done = conn
         .query_row(
             &[
                 "UPDATE approvals SET status = ?2, decided_via = ?3, decided_at = ",
                 now!(),
-                " WHERE id = ?1 AND status = 'pending' RETURNING ",
+                " WHERE id = ?1 AND status = 'pending' AND expires_at > ",
+                now!(),
+                " RETURNING ",
                 FIELDS,
             ]
             .concat(),
@@ -123,21 +135,35 @@ pub fn decide(
             row,
         )
         .optional()?;
-    Ok(match done {
-        Some(a) => Ok(a),
-        None if get(conn, id)?.is_some() => Err(DecideRefused::AlreadyDecided),
-        None => Err(DecideRefused::NotFound),
+    Ok(match (done, get(conn, id)?) {
+        (Some(a), _) => Ok(a),
+        (None, None) => Err(DecideRefused::NotFound),
+        (None, Some(a))
+            if matches!(a.status, ApprovalStatus::Pending | ApprovalStatus::Expired) =>
+        {
+            Err(DecideRefused::Expired)
+        }
+        (None, Some(_)) => Err(DecideRefused::AlreadyDecided),
     })
 }
 
 /// Newest first.
 pub fn list(conn: &Connection, f: &ApprovalFilter) -> rusqlite::Result<Vec<ApprovalRow>> {
+    // Static variants so each filter uses its index.
+    let filter = match (&f.thread_id, f.status) {
+        (Some(_), _) => " WHERE thread_id = ?2 AND (?1 IS NULL OR status = ?1)",
+        (None, Some(ApprovalStatus::Pending)) => {
+            " WHERE status = 'pending' AND ?1 = 'pending' AND ?2 IS NULL"
+        }
+        (None, _) => " WHERE (?1 IS NULL OR status = ?1) AND ?2 IS NULL",
+    };
     conn.prepare_cached(
         &[
             "SELECT ",
             FIELDS,
-            " FROM approvals WHERE (?1 IS NULL OR status = ?1) AND (?2 IS NULL OR thread_id = ?2)
-              ORDER BY requested_at DESC, id DESC",
+            " FROM approvals",
+            filter,
+            " ORDER BY requested_at DESC, id DESC",
         ]
         .concat(),
     )?

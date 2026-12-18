@@ -97,6 +97,7 @@ CREATE TABLE approvals (
 );
 CREATE INDEX approvals_pending ON approvals(status, requested_at) WHERE status = 'pending';
 CREATE INDEX approvals_by_task ON approvals(task_id);
+CREATE INDEX approvals_by_thread ON approvals(thread_id, requested_at);
 
 -- MCP (EST-05). Secret ids are JSON maps name -> sec_...; the secrets carry the
 -- command or URL in their AAD (A-14).
