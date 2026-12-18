@@ -86,3 +86,128 @@ pub trait ToolHost: Send + Sync {
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Vec<ToolOutput>>;
 }
+
+/// The built-in tools the model is offered, in this order; `shell_run` only
+/// when the agent may run commands. Every schema refuses extra fields.
+pub fn builtin_specs(exec: bool) -> Vec<ToolSpec> {
+    use serde_json::json;
+    let path = json!({"type": "string", "description": "Relative to your work folder, or absolute inside a folder you were granted."});
+    let reason = json!({"type": "string", "description": "Why, in one sentence, for the owner."});
+    let obj = |props: serde_json::Value, required: &[&str]| json!({"type": "object", "properties": props, "required": required, "additionalProperties": false});
+    let spec = |name: &str, description: &str, schema: serde_json::Value| ToolSpec {
+        name: name.into(),
+        description: description.into(),
+        input_schema: schema,
+    };
+    let mut out = vec![
+        spec(
+            "fs_list",
+            "List a folder (links are shown, never followed).",
+            obj(json!({"path": path}), &[]),
+        ),
+        spec(
+            "fs_read",
+            "Read a text file (up to 1 MiB; the model gets 256 KiB).",
+            obj(json!({"path": path}), &["path"]),
+        ),
+        spec(
+            "fs_search",
+            "Find lines containing a literal text in the files of a folder.",
+            obj(
+                json!({"query": {"type": "string"}, "path": path}),
+                &["query"],
+            ),
+        ),
+        spec(
+            "fs_write",
+            "Create or replace a whole text file (up to 10 MiB). The folder must exist.",
+            obj(
+                json!({"path": path, "content": {"type": "string"}, "reason": reason}),
+                &["path", "content"],
+            ),
+        ),
+        spec(
+            "fs_edit",
+            "Replace one exact piece of text that appears once in a file.",
+            obj(
+                json!({"path": path, "old": {"type": "string"}, "new": {"type": "string"}, "reason": reason}),
+                &["path", "old", "new"],
+            ),
+        ),
+        spec(
+            "fs_delete",
+            "Delete a file (not a folder).",
+            obj(json!({"path": path, "reason": reason}), &["path"]),
+        ),
+    ];
+    if exec {
+        out.push(spec(
+            "shell_run",
+            "Run one program with its arguments, without a shell: pipes, ; and $() are not interpreted.",
+            obj(
+                json!({
+                    "argv": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                    "cwd": path,
+                    "network": {"type": "boolean", "description": "Needs ports 80/443."},
+                    "timeout_s": {"type": "integer", "minimum": 1, "maximum": 1800},
+                    "reason": reason
+                }),
+                &["argv"],
+            ),
+        ));
+    }
+    let tier = json!({"type": "string", "enum": ["core", "recall"], "description": "core: in every conversation; recall: found by search."});
+    out.extend([
+        spec(
+            "memory_save",
+            "Remember something for later conversations.",
+            obj(json!({"body": {"type": "string", "maxLength": memory::BODY_MAX}, "tier": tier, "reason": reason}), &["body"]),
+        ),
+        spec("memory_find", "Search your memories.", obj(json!({"query": {"type": "string"}}), &["query"])),
+        spec(
+            "memory_fix",
+            "Change one of your memories.",
+            obj(json!({"memory_id": {"type": "string"}, "body": {"type": "string"}, "tier": tier}), &["memory_id"]),
+        ),
+        spec("memory_drop", "Forget one of your memories.", obj(json!({"memory_id": {"type": "string"}}), &["memory_id"])),
+    ]);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_specs_are_valid_and_refuse_extra_fields() {
+        let all = builtin_specs(true);
+        assert!(builtin_specs(false).iter().all(|s| s.name != "shell_run"));
+        assert!(all.len() <= MAX_TOOLS);
+        for s in &all {
+            let ok = !s.name.is_empty()
+                && s.name.len() <= 64
+                && s.name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            assert!(ok, "{}", s.name);
+            assert_eq!(s.input_schema["additionalProperties"], false, "{}", s.name);
+        }
+        // The schemas and the argument types agree on a sample call each.
+        let parse = |json: &str| serde_json::from_str::<serde_json::Value>(json).unwrap();
+        serde_json::from_value::<fs::WriteArgs>(parse(
+            r#"{"path":"a","content":"b","reason":"c"}"#,
+        ))
+        .unwrap();
+        serde_json::from_value::<fs::EditArgs>(parse(r#"{"path":"a","old":"b","new":"c"}"#))
+            .unwrap();
+        serde_json::from_value::<fs::SearchArgs>(parse(r#"{"query":"a","path":"b"}"#)).unwrap();
+        serde_json::from_value::<fs::PathArgs>(parse(r#"{"path":"a"}"#)).unwrap();
+        serde_json::from_value::<shell::ShellArgs>(parse(
+            r#"{"argv":["ls"],"cwd":"a","network":false,"timeout_s":5}"#,
+        ))
+        .unwrap();
+        serde_json::from_value::<memory::SaveArgs>(parse(r#"{"body":"a","tier":"core"}"#)).unwrap();
+        serde_json::from_value::<memory::FixArgs>(parse(r#"{"memory_id":"m","tier":"recall"}"#))
+            .unwrap();
+    }
+}

@@ -10,11 +10,14 @@ use futures_util::StreamExt;
 use oly_domain::TokenUsage;
 use oly_domain::events::{StreamDelta, StreamKind};
 use oly_providers::{
-    FinishReason, ModelProvider, ProviderError, ProviderErrorKind, ProviderEvent, TurnRequest,
-    UntrustedDetail,
+    FinishReason, ModelProvider, ProviderError, ProviderErrorKind, ProviderEvent, ToolCall,
+    TurnRequest, UntrustedDetail, WireState,
 };
 use oly_secrets::{Redactor, StreamRedactor};
 use tokio_util::sync::CancellationToken;
+
+mod agent;
+pub use agent::{AgentEnd, AgentOutcome, run_agent};
 
 /// A batch opens with its first delta and goes out this long after (SRS §12.2: 16–33 ms).
 pub const BATCH_WINDOW: Duration = Duration::from_millis(16);
@@ -53,6 +56,10 @@ pub struct TurnOutcome {
     pub usage: Option<TokenUsage>,
     pub end: TurnEnd,
     pub duration: Duration,
+    /// Tool calls of this turn (M2), in order; run only when `end` is `Done`.
+    pub calls: Vec<ToolCall>,
+    /// Vendor state to send back with this assistant message (M2).
+    pub state: Option<WireState>,
 }
 
 /// Runs one turn. `emit` gets every batch, in order, the last one before this returns.
@@ -83,6 +90,8 @@ async fn run_turn_with_clock(
     let mut got_any = false;
     let mut arrived = clock();
     let mut in_reasoning = false;
+    let mut calls = Vec::new();
+    let mut state = None;
     let end = loop {
         let deadline = acc.deadline;
         let window = async move {
@@ -126,6 +135,8 @@ async fn run_turn_with_clock(
                             acc.push(StreamKind::Reasoning, out, at, &mut emit)
                         }
                         ProviderEvent::Usage(u) => usage = Some(u),
+                        ProviderEvent::ToolCall(c) => calls.push(c),
+                        ProviderEvent::State(s) => state = Some(s),
                         ProviderEvent::Finish(FinishReason::ContentFilter) => break TurnEnd::ContentBlocked,
                         ProviderEvent::Finish(_) => break TurnEnd::Done,
                         _ => {}
@@ -146,6 +157,8 @@ async fn run_turn_with_clock(
         usage,
         end,
         duration: start.elapsed(),
+        calls,
+        state,
     }
 }
 
