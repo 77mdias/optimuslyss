@@ -175,16 +175,15 @@ pub struct TaskRef {
 
 /// `chat.send`: saves the user message and starts a turn (SRS §7.2).
 pub async fn chat_send(ctx: &CallContext, params: ChatSendParams) -> Result<ChatSent, ApiError> {
-    // M2 contract: agents and their default model arrive with the core slice.
-    if params.agent_id.is_some() {
-        return Err(ApiError::not_implemented());
-    }
-    let model = params
-        .model
-        .ok_or_else(|| ApiError::new("agent_no_model"))?;
     let sent = ctx
         .core
-        .chat_send(params.thread_id, params.text, model, params.reasoning)
+        .chat_send_with(
+            params.thread_id,
+            params.agent_id,
+            params.text,
+            params.model,
+            params.reasoning,
+        )
         .await?;
     Ok(ChatSent {
         task_id: sent.task_id,

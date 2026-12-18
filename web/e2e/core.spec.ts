@@ -57,7 +57,8 @@ test("add a key, chat with streaming, switch model, see the cost", async ({ page
   await page.getByRole("button", { name: "Começar conversa" }).click();
   await send(page, "Olá, núcleo real");
   await expect(page).toHaveURL(/#\/chat\/.+/);
-  const replies = page.getByRole("article").filter({ has: page.getByRole("heading", { name: /^Resposta de / }) });
+  // M2: the heading names the agent ("Assistente · fake-model, 09:37").
+  const replies = page.getByRole("article").filter({ has: page.getByRole("heading", { name: /fake-model, / }) });
   await expect(replies.last()).toContainText("Olá, núcleo real", { timeout: 20_000 });
   await expect(page.getByTestId("chat-status")).toHaveText("Resposta pronta.", { timeout: 20_000 });
   await expect(replies.last()).toContainText(/entrada · .* saída/);

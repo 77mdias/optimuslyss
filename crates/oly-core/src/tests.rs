@@ -1167,3 +1167,54 @@ async fn http_connector_runs_a_turn_on_a_local_server() {
     drop(core);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn chat_send_follows_the_agent_of_the_thread() {
+    use crate::agents::{Icon, ProfileInput};
+    let t = TestCore::start().await;
+    let ev = subscribe(&t.core);
+    let pid = local(&t).await;
+    let c = &t.core;
+    let input = |name: &str, m: Option<ModelRef>| ProfileInput {
+        name: name.into(),
+        role: None,
+        description: None,
+        icon: Icon::Emoji {
+            value: "🦊".into()
+        },
+        model: m,
+        reasoning: None,
+        memory_budget_tokens: None,
+    };
+    let a = c
+        .agent_create(input("A", Some(model(&pid, "llama3.2:3b"))))
+        .await
+        .unwrap();
+    let b = c.agent_create(input("B", None)).await.unwrap();
+    // No model given: the agent's default; B has none.
+    let sent = c
+        .chat_send_with(None, Some(a.id.clone()), "olá".into(), None, None)
+        .await
+        .expect("agent default model");
+    finished(&ev, &sent.task_id).await;
+    let none = c
+        .chat_send_with(None, Some(b.id.clone()), "olá".into(), None, None)
+        .await;
+    assert_eq!(none.unwrap_err().code, "agent_no_model");
+    // The thread stays with A (C-24).
+    let other = c
+        .chat_send_with(
+            Some(sent.thread_id.clone()),
+            Some(b.id.clone()),
+            "x".into(),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(other.unwrap_err().code, "agent_mismatch");
+    c.agent_set_archived(&a.id, true).await.unwrap();
+    let archived = c
+        .chat_send_with(Some(sent.thread_id.clone()), None, "x".into(), None, None)
+        .await;
+    assert_eq!(archived.unwrap_err().code, "agent_archived");
+}

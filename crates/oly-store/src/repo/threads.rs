@@ -128,3 +128,16 @@ pub fn last_model(conn: &Connection) -> rusqlite::Result<Option<ModelRef>> {
         })?;
     model.map(|m| from_json(0, &m)).transpose()
 }
+
+/// The thread's agent: `None` if the thread does not exist, `Some(None)` for
+/// an M1 thread without one (the default agent's).
+pub fn agent_of(conn: &Connection, id: &str) -> rusqlite::Result<Option<Option<String>>> {
+    conn.query_row("SELECT agent_id FROM threads WHERE id = ?1", [id], |r| {
+        r.get(0)
+    })
+    .map(Some)
+    .or_else(|e| match e {
+        rusqlite::Error::QueryReturnedNoRows => Ok(None),
+        e => Err(e),
+    })
+}
