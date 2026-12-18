@@ -129,3 +129,15 @@ pub fn delete(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
     }
     Ok(true)
 }
+
+/// Merges `patch` into `config` (`json_patch`, RFC 7396). `false` if the id does not exist.
+pub fn merge_config(
+    conn: &Connection,
+    id: &str,
+    patch: &serde_json::Value,
+) -> rusqlite::Result<bool> {
+    Ok(conn.execute(
+        "UPDATE providers SET config = json_patch(config, ?2) WHERE id = ?1",
+        params![id, to_json(patch)?],
+    )? == 1)
+}

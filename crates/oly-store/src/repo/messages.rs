@@ -118,3 +118,26 @@ pub fn page(
     let items = rows.into_iter().rev().map(|(_, m)| m).collect();
     Ok(Page { items, next_cursor })
 }
+
+/// Replaces the body. `false` if the id does not exist.
+pub fn set_body(conn: &Connection, id: &str, body: &MessageBody) -> rusqlite::Result<bool> {
+    Ok(conn.execute(
+        "UPDATE messages SET body = ?2 WHERE id = ?1",
+        params![id, to_json(body)?],
+    )? == 1)
+}
+
+/// Agent messages still `running` become `failed` with `error_json` (an
+/// `ApiError` as JSON): message `id`, or every one at start after a crash.
+pub fn fail_running(
+    conn: &Connection,
+    id: Option<&str>,
+    error_json: &str,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE messages SET body = json_set(body, '$.turn.status', 'failed', '$.turn.error', json(?2))
+         WHERE role = 'agent' AND json_extract(body, '$.turn.status') = 'running'
+           AND (?1 IS NULL OR id = ?1)",
+        params![id, error_json],
+    )
+}

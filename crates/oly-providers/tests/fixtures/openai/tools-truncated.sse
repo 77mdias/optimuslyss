@@ -1,0 +1,11 @@
+# Constructed on 2026-12-17 from https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events.md
+# (delta.tool_calls; finish_reason "length": "the maximum number of tokens specified in the request was reached").
+# The first call's arguments look whole, the second has none yet: both may be incomplete.
+data: {"id":"chatcmpl-123","object":"chat.completion.chunk","created":1694268190,"model":"gpt-6.3-astra","choices":[{"index":0,"delta":{"role":"assistant","content":null,"tool_calls":[{"index":0,"id":"call_abc123","type":"function","function":{"name":"read_file","arguments":"{\"path\": \"a.py\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-123","object":"chat.completion.chunk","created":1694268190,"model":"gpt-6.3-astra","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_def456","type":"function","function":{"name":"read_file","arguments":""}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-123","object":"chat.completion.chunk","created":1694268190,"model":"gpt-6.3-astra","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}
+
+data: [DONE]
+

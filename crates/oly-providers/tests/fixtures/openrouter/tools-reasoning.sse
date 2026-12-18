@@ -1,0 +1,14 @@
+# Constructed on 2026-12-17 from https://openrouter.ai/docs/guides/best-practices/reasoning-tokens.md ("reasoning_details
+# Array Structure", streaming example: entries in choices[].delta.reasoning_details, "built by concatenating all chunks
+# in order") and https://openrouter.ai/docs/guides/features/tool-calling.md (OpenAI-shaped tool_calls, finish_reason
+# "tool_calls"). One reasoning.text entry streamed in two pieces (the signature in the last), then one call.
+data: {"id":"gen-123","object":"chat.completion.chunk","created":1734000000,"model":"anthropic/claude-opus-5-5","choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning":"Let me check ","reasoning_details":[{"type":"reasoning.text","text":"Let me check ","signature":null,"id":"reasoning-text-1","format":"anthropic-claude-v1","index":0}]},"finish_reason":null}]}
+
+data: {"id":"gen-123","object":"chat.completion.chunk","created":1734000000,"model":"anthropic/claude-opus-5-5","choices":[{"index":0,"delta":{"content":"","reasoning":"the weather.","reasoning_details":[{"type":"reasoning.text","text":"the weather.","signature":"sha256:abc123def456","id":"reasoning-text-1","format":"anthropic-claude-v1","index":0}]},"finish_reason":null}]}
+
+data: {"id":"gen-123","object":"chat.completion.chunk","created":1734000000,"model":"anthropic/claude-opus-5-5","choices":[{"index":0,"delta":{"content":"","tool_calls":[{"index":0,"id":"toolu_vrtx_01","type":"function","function":{"name":"get_weather","arguments":"{\"city\": \"Paris\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"gen-123","object":"chat.completion.chunk","created":1734000000,"model":"anthropic/claude-opus-5-5","choices":[{"index":0,"delta":{"content":""},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":90,"completion_tokens":30,"total_tokens":120}}
+
+data: [DONE]
+

@@ -128,3 +128,8 @@ pub fn find_by_dedup_mac(conn: &Connection, mac: &str) -> rusqlite::Result<Optio
     })
     .optional()
 }
+
+/// Whether any secret is stored.
+pub fn any(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row("SELECT EXISTS (SELECT 1 FROM secrets)", [], |r| r.get(0))
+}

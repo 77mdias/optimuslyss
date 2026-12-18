@@ -7,11 +7,17 @@
 
 use std::path::PathBuf;
 
+#[cfg(not(target_os = "linux"))]
+use oly_domain::policy::IsolationLevel;
+use oly_domain::policy::IsolationStatus;
+
 #[cfg(target_os = "linux")]
 pub mod landlock;
-// Filled by the M2 slices (plan §1): (b2) the seccomp filter, (e) the Job Object.
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "linux")]
 mod seccomp;
+// Filled by the M2 slice (e): the Job Object.
 #[cfg(windows)]
 mod windows;
 
@@ -55,9 +61,9 @@ impl Limits {
 /// Seccomp rules derived by [`spawn`] (A-09, D-6 of 2026-12-17): below kernel
 /// 7.1 (Landlock ABI < 9) `deny_unix` and `deny_io_uring`; without network,
 /// `deny_network` on every kernel (it also closes UDP, filtered by Landlock only
-/// from ABI 10). Never for the CLIs of M3.
-// Built by `spawn` once the (b2) slice lands.
-#[allow(dead_code)]
+/// from ABI 10), and then `deny_io_uring` too (its sockets skip seccomp).
+/// Never for the CLIs of M3.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SocketFilter {
     pub deny_unix: bool,
@@ -66,13 +72,17 @@ pub(crate) struct SocketFilter {
 }
 
 /// A child started by [`spawn`]. Dropping it kills the whole tree (Linux:
-/// `kill(-pgid)` plus the subreaper sweep; Windows: closing the Job Object with
+/// `kill(-pgid)` plus a sweep of the child's session, which no descendant can
+/// leave because the filter denies `setsid`; Windows: closing the Job Object with
 /// `KILL_ON_JOB_CLOSE`).
 #[derive(Debug)]
 pub struct Sandboxed {
     pub child: tokio::process::Child,
     /// What the kernel enforces for this child.
     pub level: Level,
+    /// The child's session: every descendant stays in it (no `setsid`).
+    #[cfg(target_os = "linux")]
+    session: i32,
 }
 
 #[derive(Debug)]
@@ -112,11 +122,51 @@ impl std::error::Error for SpawnError {}
 /// only way the app starts an agent's process (A-08: `Command` is banned
 /// elsewhere by `clippy::disallowed_types`).
 pub fn spawn(
-    _cmd: tokio::process::Command,
-    _policy: &SpawnPolicy,
-    _min_level: Level,
+    cmd: tokio::process::Command,
+    policy: &SpawnPolicy,
+    min_level: Level,
 ) -> Result<Sandboxed, SpawnError> {
-    Err(SpawnError::NotImplemented)
+    #[cfg(target_os = "linux")]
+    {
+        linux::spawn(cmd, policy, min_level)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (cmd, policy, min_level);
+        Err(SpawnError::NotImplemented)
+    }
+}
+
+/// A command for [`spawn`]: the caller adds `args`, `current_dir` and stdio
+/// pipes. The only way to build one outside this crate (A-08; checked by
+/// `tests/one_spawn_path.rs`).
+pub fn command(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
+    tokio::process::Command::new(program)
+}
+
+/// What this machine gives to the processes [`spawn`] starts, for the
+/// interface (plan §4.4, A-23).
+pub fn isolation_status() -> IsolationStatus {
+    #[cfg(target_os = "linux")]
+    {
+        linux::isolation_status()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let open: &[&str] = if cfg!(windows) {
+            &["files", "registry", "named_pipes", "credential_manager"]
+        } else {
+            &["everything"]
+        };
+        IsolationStatus {
+            level: IsolationLevel::Unavailable,
+            reason: cfg!(windows).then(|| "windows".to_owned()),
+            kernel: None,
+            landlock_abi: None,
+            open: open.iter().map(|c| (*c).to_owned()).collect(),
+            closed_by_filter: vec![],
+        }
+    }
 }
 
 /// Isolation level shown to the user (ADR-07: "completo", "parcial", "indisponível").
