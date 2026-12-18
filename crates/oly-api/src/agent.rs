@@ -268,6 +268,8 @@ pub struct AgentMcpTool {
     /// Its definition changed since it was allowed (A-16): off until the user
     /// sees the change and allows it again.
     pub changed: bool,
+    /// Pinned definition hash (`McpTool.sha256` of the allowed version).
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -289,6 +291,11 @@ pub struct AgentMcpToolInput {
     pub name: String,
     pub allowed: bool,
     pub read_only: bool,
+    /// `McpTool.sha256` of the definition the user saw when allowing it. The
+    /// core pins it; if the current definition differs, `mcp_tool_changed` and
+    /// nothing changes. Later a different definition turns the tool off until
+    /// it is allowed again (A-16).
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]

@@ -91,35 +91,42 @@ pub struct McpServerRef {
 
 /// Every value is a secret: encrypted with the server's command or URL in the
 /// AAD (A-14), passed to the process only in its environment or as an HTTP
-/// header, never in `args` nor in a query.
-#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+/// header, never in `args` nor in a query. `Debug` never shows `value`
+/// (same rule as `AddApiKeyParams`).
+#[derive(Clone, Serialize, Deserialize, Type)]
 pub struct SecretEntry {
     pub name: String,
     pub value: String,
 }
 
-impl std::fmt::Debug for SecretEntryRedacted<'_> {
+impl std::fmt::Debug for SecretEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SecretEntry")
-            .field("name", &self.0.name)
+            .field("name", &self.name)
             .finish_non_exhaustive()
     }
 }
 
-/// `Debug` view of a [`SecretEntry`] without its value.
-pub struct SecretEntryRedacted<'a>(pub &'a SecretEntry);
-
 /// `value: None` keeps the stored one. Changing the command, the arguments or
 /// the URL requires every value again (they are bound to it, A-14).
-#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[derive(Clone, Serialize, Deserialize, Type)]
 pub struct SecretPatch {
     pub name: String,
     pub value: Option<String>,
 }
 
+impl std::fmt::Debug for SecretPatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretPatch")
+            .field("name", &self.name)
+            .field("replaces", &self.value.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 /// ★: the native dialog shows the whole command line or the URL. Stdio: saves,
 /// then starts the probe. HTTP: tests first and saves only if it answers.
-#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[derive(Clone, Serialize, Deserialize, Type)]
 pub struct McpAddParams {
     pub name: String,
     pub transport: McpTransport,
@@ -132,9 +139,23 @@ pub struct McpAddParams {
     pub uses_network: bool,
 }
 
+/// Secret values out; names and the rest are not secrets.
+impl std::fmt::Debug for McpAddParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpAddParams")
+            .field("name", &self.name)
+            .field("transport", &self.transport)
+            .field("command", &self.command)
+            .field("url_set", &self.url.is_some())
+            .field("env", &self.env)
+            .field("headers", &self.headers)
+            .finish_non_exhaustive()
+    }
+}
+
 /// ★ when the command, arguments, URL, environment or headers change. Saving
 /// restarts the running processes.
-#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[derive(Clone, Serialize, Deserialize, Type)]
 pub struct McpUpdateParams {
     pub server_id: String,
     pub name: String,
@@ -145,6 +166,19 @@ pub struct McpUpdateParams {
     pub headers: Vec<SecretPatch>,
     pub start: McpStartMode,
     pub uses_network: bool,
+}
+
+impl std::fmt::Debug for McpUpdateParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpUpdateParams")
+            .field("server_id", &self.server_id)
+            .field("name", &self.name)
+            .field("command", &self.command)
+            .field("url_set", &self.url.is_some())
+            .field("env", &self.env)
+            .field("headers", &self.headers)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -172,6 +206,9 @@ pub struct McpTool {
     /// The server's own hints (untrusted, display only: "⚠ escreve").
     pub writes: bool,
     pub destructive: bool,
+    /// SHA-256 of the definition (name, description, input schema, hints) as
+    /// listed. Allowing the tool for an agent sends it back (A-16).
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -222,4 +259,47 @@ pub async fn mcp_logs(_ctx: &CallContext, _p: McpLogsParams) -> Result<McpLogPag
 /// `mcp.tools`.
 pub async fn mcp_tools(_ctx: &CallContext, _p: McpServerRef) -> Result<McpToolList, ApiError> {
     Err(ApiError::not_implemented())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_never_shows_secret_values() {
+        let secret = "canary-mcp-secret";
+        let entry = SecretEntry {
+            name: "GITHUB_TOKEN".into(),
+            value: secret.into(),
+        };
+        let add = McpAddParams {
+            name: "github".into(),
+            transport: McpTransport::Http,
+            command: None,
+            args: vec![],
+            url: Some(format!("https://example.com/mcp?k={secret}")),
+            env: vec![entry.clone()],
+            headers: vec![entry],
+            start: McpStartMode::OnDemand,
+            uses_network: true,
+        };
+        let patch = SecretPatch {
+            name: "Authorization".into(),
+            value: Some(secret.into()),
+        };
+        let update = McpUpdateParams {
+            server_id: "mcp_1".into(),
+            name: "github".into(),
+            command: None,
+            args: vec![],
+            url: None,
+            env: vec![patch.clone()],
+            headers: vec![patch],
+            start: McpStartMode::OnDemand,
+            uses_network: true,
+        };
+        let out = format!("{add:?} {update:?}");
+        assert!(!out.contains(secret), "{out}");
+        assert!(out.contains("GITHUB_TOKEN") && out.contains("Authorization"));
+    }
 }

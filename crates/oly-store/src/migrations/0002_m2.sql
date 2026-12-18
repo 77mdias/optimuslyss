@@ -64,6 +64,9 @@ CREATE INDEX memories_by_agent ON memories(agent_id, tier, updated_at DESC);
 CREATE VIRTUAL TABLE memories_fts USING fts5(
   body, content='memories', content_rowid='seq', tokenize='unicode61 remove_diacritics 2'
 );
+-- PRAGMA secure_delete does not reach FTS5 index pages: deleted memories must
+-- not survive in the index (A-20). Persistent option of the index.
+INSERT INTO memories_fts(memories_fts, rank) VALUES ('secure-delete', 1);
 -- External content: the index follows the table, deletes included (A-20).
 CREATE TRIGGER memories_ai AFTER INSERT ON memories BEGIN
   INSERT INTO memories_fts(rowid, body) VALUES (new.seq, new.body);
@@ -83,9 +86,9 @@ CREATE TABLE approvals (
   agent_id TEXT NOT NULL,
   thread_id TEXT,
   action TEXT NOT NULL,
-  -- SHA-256 of the normalised action (tool + canonical arguments + task + step):
-  -- the approval runs exactly that, once (A-11).
-  action_hash TEXT NOT NULL,
+  -- JSON array: SHA-256 of each normalised action of the grouped card (tool +
+  -- canonical arguments + task + call id). The approval runs exactly those, once (A-11).
+  action_hashes TEXT NOT NULL CHECK(json_valid(action_hashes) AND json_array_length(action_hashes) >= 1),
   detail TEXT NOT NULL CHECK(json_valid(detail)),   -- the Approval fields shown, redacted
   status TEXT NOT NULL CHECK(status IN ('pending','approved','denied','expired','cancelled')),
   requested_at TEXT NOT NULL, expires_at TEXT NOT NULL,
@@ -114,7 +117,8 @@ CREATE TABLE mcp_servers (
      OR (transport = 'http' AND url IS NOT NULL AND command IS NULL))
 );
 -- tool_allow: NULL = every tool, pinned on first listing; else
--- {"<tool>": {"sha256": "...", "allowed": true, "read_only": false}} (A-16).
+-- {"<tool>": {"sha256": "...", "allowed": true, "read_only": false}}; sha256 is
+-- the definition the user saw when allowing it (A-16).
 CREATE TABLE agent_mcp (
   agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
   server_id TEXT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,

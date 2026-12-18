@@ -9,55 +9,60 @@ use std::path::PathBuf;
 
 #[cfg(target_os = "linux")]
 pub mod landlock;
+// Filled by the M2 slices (plan §1): (b2) the seccomp filter, (e) the Job Object.
+#[cfg(target_os = "linux")]
+mod seccomp;
+#[cfg(windows)]
+mod windows;
 
-/// What the child may touch. Everything else on the filesystem is denied
-/// (Linux; on Windows only `env`, `limits` and the Job Object apply, A-22).
-#[derive(Debug, Clone, Default)]
-pub struct Policy {
-    /// Read and execute (CLI install dir, system dirs, the CLI's config dir).
+/// What an agent's process (`shell_run`, MCP stdio) may touch. No `Default`:
+/// every field is chosen by the caller, and what is left out is denied. The
+/// socket filter is not here: [`spawn`] derives it from the kernel (D-6).
+#[derive(Debug, Clone)]
+pub struct SpawnPolicy {
+    /// Read and execute (system dirs, the resolved program's dir).
     pub read_exec: Vec<PathBuf>,
-    /// Full access (agent folders, session temp dir, the CLI's state subdirs).
+    /// Read and write (granted folders with write, the task's `run/` dir, the
+    /// MCP state dir).
     pub read_write: Vec<PathBuf>,
-    /// Pathname UNIX sockets (or dirs holding them) the child may `connect` to.
-    pub unix_connect: Vec<PathBuf>,
-    /// `None` leaves TCP unrestricted. `Some` denies every TCP bind/connect
-    /// except the listed ports (needs Landlock ABI 4, kernel 6.7+).
-    pub tcp: Option<TcpAllow>,
-    /// Environment variables kept besides [`BASE_ENV`]; all others are dropped.
-    pub env: Vec<String>,
-    /// Known holes of this CLI's policy; any of them caps the level at `Partial`.
-    pub gaps: Vec<Gap>,
-    /// Seccomp before Landlock (A-09, decision D-6 of 2026-12-17).
-    pub filter: SocketFilter,
+    /// Read only (granted folders without write).
+    pub read_only: Vec<PathBuf>,
+    /// `false`: no network socket at all (seccomp, any kernel). `true`: TCP
+    /// connect to ports 80 and 443 only (Landlock ABI >= 4).
+    pub network: bool,
+    /// Environment variables kept besides [`BASE_ENV`] and `TMPDIR`; values
+    /// come from `envs` (MCP secrets), never from the app's environment.
+    pub envs: Vec<(String, String)>,
     pub limits: Limits,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct TcpAllow {
-    pub bind: Vec<u16>,
-    pub connect: Vec<u16>,
-}
-
-/// Seccomp rules for `shell_run` and MCP stdio (A-09), never for the CLIs of M3.
-/// D-6 (Jean, 2026-12-17): below kernel 7.1 all three are on; `deny_network` is
-/// on everywhere for a process without network permission (it also closes UDP,
-/// which Landlock filters only from kernel 7.2). Linux only.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SocketFilter {
-    /// `socket(AF_UNIX)` → `EPERM` (`socketpair` stays allowed).
-    pub deny_unix: bool,
-    /// `socket(AF_INET | AF_INET6 | AF_PACKET | AF_NETLINK)` → `EPERM`: no TCP nor UDP.
-    pub deny_network: bool,
-    /// `io_uring_setup` → `EPERM` (its socket operations bypass seccomp).
-    pub deny_io_uring: bool,
-}
-
 /// Limits of the whole process tree (A-08 item 4): `RLIMIT_AS`/`RLIMIT_NPROC`
-/// on Linux, Job Object limits on Windows. `None`: no limit.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// on Linux, Job Object limits on Windows. No `Default`: use [`Limits::AGENT`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    pub memory_bytes: Option<u64>,
-    pub max_processes: Option<u32>,
+    pub memory_bytes: u64,
+    pub max_processes: u32,
+}
+
+impl Limits {
+    /// `shell_run` and MCP stdio (plan §4.3).
+    pub const AGENT: Limits = Limits {
+        memory_bytes: 2 << 30,
+        max_processes: 256,
+    };
+}
+
+/// Seccomp rules derived by [`spawn`] (A-09, D-6 of 2026-12-17): below kernel
+/// 7.1 (Landlock ABI < 9) `deny_unix` and `deny_io_uring`; without network,
+/// `deny_network` on every kernel (it also closes UDP, filtered by Landlock only
+/// from ABI 10). Never for the CLIs of M3.
+// Built by `spawn` once the (b2) slice lands.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SocketFilter {
+    pub deny_unix: bool,
+    pub deny_network: bool,
+    pub deny_io_uring: bool,
 }
 
 /// A child started by [`spawn`]. Dropping it kills the whole tree (Linux:
@@ -66,7 +71,7 @@ pub struct Limits {
 #[derive(Debug)]
 pub struct Sandboxed {
     pub child: tokio::process::Child,
-    /// What the kernel enforces for this child, after the policy's gaps.
+    /// What the kernel enforces for this child.
     pub level: Level,
 }
 
@@ -102,13 +107,13 @@ impl std::error::Error for SpawnError {}
 
 /// Starts `cmd` under `policy`: clean environment, new session and no terminal,
 /// `stdin` null unless the caller piped it (MCP stdio), inherited descriptors
-/// closed, then Landlock + filter (Linux) or the Job Object (Windows, the child
-/// created suspended, assigned, then resumed, so it never runs outside the job).
-/// The only way the app starts an agent's process (A-08: `Command` is banned
+/// closed, then seccomp + Landlock (Linux) or the Job Object (Windows: created
+/// suspended, assigned, then resumed, so it never runs outside the job). The
+/// only way the app starts an agent's process (A-08: `Command` is banned
 /// elsewhere by `clippy::disallowed_types`).
 pub fn spawn(
     _cmd: tokio::process::Command,
-    _policy: &Policy,
+    _policy: &SpawnPolicy,
     _min_level: Level,
 ) -> Result<Sandboxed, SpawnError> {
     Err(SpawnError::NotImplemented)

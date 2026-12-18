@@ -15,6 +15,11 @@ use oly_domain::events::{EventData, VaultStatus};
 use oly_secrets::{KeyStore, MasterKeySource, Redactor, SecretValue};
 use oly_store::{Store, StoreError};
 
+// M2 (b4) modules, empty in the contract PR (plan §1).
+mod agents;
+mod approvals;
+mod audit;
+mod avatar;
 mod chat;
 pub mod connector;
 // Never in a release build: tests (`test-util`) and the dev demo only.
@@ -22,6 +27,7 @@ pub mod connector;
 pub mod fake;
 mod hub;
 mod providers;
+mod tool_host;
 mod util;
 mod vault;
 

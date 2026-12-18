@@ -161,6 +161,23 @@ fn migration_goes_up_down_up() {
     assert_eq!(tables(&c), n);
 }
 
+/// A-20: the memories index scrubs deleted entries too (secure_delete does not reach FTS5).
+#[test]
+fn memories_fts_has_secure_delete_on() {
+    let dir = TempDir::new();
+    fs::create_dir_all(dir.path()).unwrap();
+    let mut c = open(&dir.path().join(DB_FILE)).unwrap();
+    migrate::migrate(&mut c).unwrap();
+    let v: i64 = c
+        .query_row(
+            "SELECT v FROM memories_fts_config WHERE k = 'secure-delete'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(v, 1);
+}
+
 #[test]
 fn newer_schema_is_refused() {
     let dir = TempDir::new();

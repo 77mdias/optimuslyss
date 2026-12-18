@@ -18,6 +18,8 @@ test-util = []
 [dependencies]
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
 getrandom = "0.4"
+# M2 (b4): avatar upload, decoded and re-encoded with limits (plan D-M2-8).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 oly-agents = { version = "0.0.0", path = "../oly-agents" }
 oly-catalog = { version = "0.0.0", path = "../oly-catalog" }
 oly-domain = { version = "0.0.0", path = "../oly-domain" }

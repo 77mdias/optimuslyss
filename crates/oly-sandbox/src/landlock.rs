@@ -7,6 +7,7 @@
 
 use std::io;
 use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::Command;
 
 use landlock::{
@@ -14,14 +15,37 @@ use landlock::{
     RulesetCreated, RulesetCreatedAttr, RulesetStatus, Scope, path_beneath_rules,
 };
 
-use crate::{BASE_ENV, Level};
-pub use crate::{Policy, TcpAllow};
+use crate::{BASE_ENV, Gap, Level};
 
 /// Filesystem rights are pinned to the ABI we tested, as the crate recommends,
 /// so a newer kernel never adds untested denials. V9 adds `ResolveUnix`: without
 /// it a sandboxed child can `connect` to any pathname UNIX socket (session D-Bus,
 /// docker.sock, ssh-agent) and have a process outside the sandbox act for it.
 const FS_ABI: ABI = ABI::V9;
+
+/// What the child may touch. Everything else on the filesystem is denied.
+#[derive(Debug, Clone, Default)]
+pub struct Policy {
+    /// Read and execute (CLI install dir, system dirs, the CLI's config dir).
+    pub read_exec: Vec<PathBuf>,
+    /// Full access (agent folders, session temp dir, the CLI's state subdirs).
+    pub read_write: Vec<PathBuf>,
+    /// Pathname UNIX sockets (or dirs holding them) the child may `connect` to.
+    pub unix_connect: Vec<PathBuf>,
+    /// `None` leaves TCP unrestricted. `Some` denies every TCP bind/connect
+    /// except the listed ports (needs Landlock ABI 4, kernel 6.7+).
+    pub tcp: Option<TcpAllow>,
+    /// Environment variables kept besides [`BASE_ENV`]; all others are dropped.
+    pub env: Vec<String>,
+    /// Known holes of this CLI's policy; any of them caps the level at `Partial`.
+    pub gaps: Vec<Gap>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TcpAllow {
+    pub bind: Vec<u16>,
+    pub connect: Vec<u16>,
+}
 
 #[derive(Debug)]
 pub enum Error {

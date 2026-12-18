@@ -71,6 +71,10 @@ pub struct ChatMessage {
     pub text: String,
     pub tool_calls: Vec<ToolCall>,
     pub tool_results: Vec<ToolResult>,
+    /// What the vendor requires back with this assistant message (Anthropic:
+    /// the signed `thinking`/`redacted_thinking` blocks that came with the
+    /// `tool_use`). Set from [`ProviderEvent::State`].
+    pub state: Option<WireState>,
 }
 
 impl ChatMessage {
@@ -81,7 +85,35 @@ impl ChatMessage {
             text: text.into(),
             tool_calls: Vec::new(),
             tool_results: Vec::new(),
+            state: None,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    User,
+    Assistant,
+}
+
+/// Opaque vendor state that must go back unchanged in the next request of the
+/// same turn and on later turns (signed thinking blocks, Gemini
+/// `thoughtSignature`). Only the wire format that produced it reads it; another
+/// wire format drops it (switching models mid-thread loses it, by design).
+/// Saved with the message (`oly_agents::transcript`). May hold reasoning text:
+/// never logged.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WireState {
+    /// `anthropic`, `openai` or `gemini`.
+    pub wire: String,
+    pub data: serde_json::Value,
+}
+
+impl std::fmt::Debug for WireState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WireState")
+            .field("wire", &self.wire)
+            .finish_non_exhaustive()
     }
 }
 
@@ -97,11 +129,15 @@ pub struct ToolSpec {
 /// A whole tool call: the provider emits it once its argument JSON is complete.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCall {
-    /// The vendor's id; Gemini sends none, so the provider makes one (`call_<n>`).
+    /// The vendor's id; Gemini sends none, so the provider makes `call_<ULID>`.
     pub id: String,
     pub name: String,
-    /// Arguments as parsed JSON (an object). Untrusted: the core validates them.
-    pub input: serde_json::Value,
+    /// Parsed arguments (a JSON object), or the raw text when it is not valid
+    /// JSON: the call still gets a result (`invalid_tool_arguments`), because
+    /// every vendor requires one result per call. Untrusted either way.
+    pub input: Result<serde_json::Value, String>,
+    /// Per-call vendor state (Gemini `thoughtSignature` on the `functionCall` part).
+    pub state: Option<WireState>,
 }
 
 /// The answer to a [`ToolCall`], already wrapped in the origin envelope by the runtime.
@@ -114,12 +150,6 @@ pub struct ToolResult {
     pub is_error: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Role {
-    User,
-    Assistant,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProviderEvent {
@@ -129,6 +159,9 @@ pub enum ProviderEvent {
     Usage(TokenUsage),
     /// A complete tool call (M2). Comes before `Finish(ToolUse)`.
     ToolCall(ToolCall),
+    /// Message-level vendor state to keep with this assistant message (M2);
+    /// at most one, before `Finish`.
+    State(WireState),
     Finish(FinishReason),
 }
 

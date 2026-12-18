@@ -36,6 +36,10 @@ ignore = true
 multiple-versions = "allow"
 wildcards = "deny"
 allow-wildcard-paths = true
+# Our crates stay on reqwest 0.12 (oly-providers; MCP's HTTP transport too,
+# m2-plano §1 c2): 0.13 would be a second HTTP stack in the core. Only Tauri
+# (desktop shell) may pull 0.13.
+deny = [{ crate = "reqwest:>=0.13", wrappers = ["tauri"], reason = "second HTTP stack in the core; see docs/arquitetura/m2-plano.md (c2)" }]
 
 [sources]
 unknown-registry = "deny"

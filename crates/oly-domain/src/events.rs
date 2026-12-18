@@ -160,6 +160,8 @@ pub enum ToolStatus {
     Denied,
     /// Refused by the owner, or the approval expired.
     DeniedByUser,
+    /// The user stopped the answer before it finished (`task.cancel`).
+    Cancelled,
 }
 
 /// Task status (SRS §5 `tasks.status`, M1 subset).

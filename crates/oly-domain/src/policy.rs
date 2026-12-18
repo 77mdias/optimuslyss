@@ -10,7 +10,9 @@ use specta::Type;
 /// (SRS §11.3). Some actions ask whatever this says: a tainted turn (D-8),
 /// protected paths (A-06), shell syntax and the fixed "always ask" commands
 /// (A-08), every command on Windows (D-7) or without Landlock (A-08.6).
+/// Missing fields take the default (ask): M1 rows hold `'{}'`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default)]
 pub struct ApprovalPolicy {
     pub delete: bool,
     /// Edit files outside the agent's work folder.
@@ -180,4 +182,16 @@ pub enum McpState {
     Reachable,
     Unreachable,
     AuthFailed,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m1_empty_approval_policy_asks_for_everything() {
+        let p: ApprovalPolicy = serde_json::from_str("{}").unwrap();
+        assert_eq!(p, ApprovalPolicy::default());
+        assert!(p.delete && p.write_outside && p.exec_unlisted && p.exec_network);
+    }
 }

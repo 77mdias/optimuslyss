@@ -181,12 +181,21 @@ export type AgentMcpTool = {
 	 *  sees the change and allows it again.
 	 */
 	changed: boolean,
+	/**  Pinned definition hash (`McpTool.sha256` of the allowed version). */
+	sha256: string,
 };
 
 export type AgentMcpToolInput = {
 	name: string,
 	allowed: boolean,
 	read_only: boolean,
+	/**
+	 *  `McpTool.sha256` of the definition the user saw when allowing it. The
+	 *  core pins it; if the current definition differs, `mcp_tool_changed` and
+	 *  nothing changes. Later a different definition turns the tool off until
+	 *  it is allowed again (A-16).
+	 */
+	sha256: string,
 };
 
 export type AgentRef = {
@@ -286,15 +295,16 @@ export type ApprovalListParams = {
  *  (SRS §11.3). Some actions ask whatever this says: a tainted turn (D-8),
  *  protected paths (A-06), shell syntax and the fixed "always ask" commands
  *  (A-08), every command on Windows (D-7) or without Landlock (A-08.6).
+ *  Missing fields take the default (ask): M1 rows hold `'{}'`.
  */
 export type ApprovalPolicy = {
-	delete: boolean,
+	delete?: boolean,
 	/**  Edit files outside the agent's work folder. */
-	write_outside: boolean,
+	write_outside?: boolean,
 	/**  A command outside the "rodar sem perguntar" list. */
-	exec_unlisted: boolean,
+	exec_unlisted?: boolean,
 	/**  A command with network. */
-	exec_network: boolean,
+	exec_network?: boolean,
 };
 
 /**  A rule saved by "Sempre" on an approval card: no question for `action` within `scope`. */
@@ -841,6 +851,11 @@ export type McpTool = {
 	/**  The server's own hints (untrusted, display only: "⚠ escreve"). */
 	writes: boolean,
 	destructive: boolean,
+	/**
+	 *  SHA-256 of the definition (name, description, input schema, hints) as
+	 *  listed. Allowing the tool for an agent sends it back (A-16).
+	 */
+	sha256: string,
 };
 
 export type McpToolList = {
@@ -1142,7 +1157,8 @@ export type RiskReason =
 /**
  *  Every value is a secret: encrypted with the server's command or URL in the
  *  AAD (A-14), passed to the process only in its environment or as an HTTP
- *  header, never in `args` nor in a query.
+ *  header, never in `args` nor in a query. `Debug` never shows `value`
+ *  (same rule as `AddApiKeyParams`).
  */
 export type SecretEntry = {
 	name: string,
@@ -1315,7 +1331,9 @@ export type ToolStatus = "running" | "waiting_approval" | "done" |
 /**  Refused by the policy (audited as `deny`). */
 "denied" | 
 /**  Refused by the owner, or the approval expired. */
-"denied_by_user";
+"denied_by_user" | 
+/**  The user stopped the answer before it finished (`task.cancel`). */
+"cancelled";
 
 /**
  *  One tool call as the interface shows it, live in the stream and saved in
