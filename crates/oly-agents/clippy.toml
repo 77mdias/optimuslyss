@@ -1,0 +1,23 @@
+# A-05: the agent's tools touch files only through cap-std rooted at a granted
+# folder. Plain std file calls take any path and follow any link. (tokio's `fs`
+# feature is off in this crate; list its functions here if it is ever turned on.)
+disallowed-methods = [
+    { path = "std::fs::read", reason = "A-05: use tools::fs (cap-std)" },
+    { path = "std::fs::read_to_string", reason = "A-05: use tools::fs (cap-std)" },
+    { path = "std::fs::write", reason = "A-05: use tools::fs (cap-std)" },
+    { path = "std::fs::read_dir", reason = "A-05: use tools::fs (cap-std)" },
+    { path = "std::fs::remove_file", reason = "A-05: use tools::fs (cap-std)" },
+    { path = "std::fs::remove_dir", reason = "A-05: use tools::fs (cap-std)" },
+    { path = "std::fs::remove_dir_all", reason = "A-05: use tools::fs (cap-std)" },
+    { path = "std::fs::rename", reason = "A-05: use tools::fs (cap-std)" },
+    { path = "std::fs::copy", reason = "A-05: use tools::fs (cap-std)" },
+    { path = "std::fs::metadata", reason = "A-05: use tools::fs (cap-std)" },
+    { path = "std::fs::symlink_metadata", reason = "A-05: use tools::fs (cap-std)" },
+    { path = "std::fs::canonicalize", reason = "A-05: use tools::fs (cap-std)" },
+    { path = "std::fs::create_dir", reason = "A-05: use tools::fs (cap-std)" },
+    { path = "std::fs::create_dir_all", reason = "A-05: use tools::fs (cap-std)" },
+    { path = "std::fs::hard_link", reason = "A-05: use tools::fs (cap-std)" },
+    { path = "std::fs::File::open", reason = "A-05: use tools::fs (cap-std)" },
+    { path = "std::fs::File::create", reason = "A-05: use tools::fs (cap-std)" },
+    { path = "std::fs::OpenOptions::open", reason = "A-05: use tools::fs (cap-std)" },
+]

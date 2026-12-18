@@ -1,6 +1,8 @@
 //! Fails if a fixture carries data of the machine that recorded it. Strings are
 //! also checked concatenated per field across the whole file, because streamed
 //! deltas split a path into tokens that look harmless one by one.
+// Fixtures on disk, not agent tools: the A-05 lint does not apply.
+#![allow(clippy::disallowed_methods)]
 
 use std::collections::BTreeMap;
 use std::path::Path;

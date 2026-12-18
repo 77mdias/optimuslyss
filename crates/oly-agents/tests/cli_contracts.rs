@@ -1,5 +1,7 @@
 //! Contract tests per CLI version (spike S-04). They only read recorded, sanitized
 //! fixtures; the real CLIs are never called here (CI has no login).
+// Fixtures on disk, not agent tools: the A-05 lint does not apply.
+#![allow(clippy::disallowed_methods)]
 
 use oly_agents::cli::{AgentEvent, ParseError, StopKind, acp, agy, claude, codex};
 use oly_sandbox::Level;
