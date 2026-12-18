@@ -1,13 +1,14 @@
 //! MCP client and process manager (EST-05, plan §6): one stdio process per
 //! (server, agent) pair, started on the first use and stopped after 10 idle
 //! minutes (D-10); the probe of the MCP screen is one more pair. Processes start
-//! only through `oly_sandbox::spawn` (D-M2-12, A-08/A-13). The loopback bridge
-//! comes in M3 (D-M2-11); the HTTP transport arrives in its own change.
+//! only through `oly_sandbox::spawn` (D-M2-12, A-08/A-13). Remote servers speak
+//! streamable HTTP through the M1 client rules (A-15, `http.rs`). The loopback
+//! bridge comes in M3 (D-M2-11).
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -18,14 +19,19 @@ use oly_sandbox::{Level, Limits, Sandboxed, SpawnError, SpawnPolicy};
 use rmcp::model::CallToolRequestParams;
 use rmcp::service::{Peer, RoleClient, RunningService, ServiceError};
 use rmcp::transport::async_rw::AsyncRwTransport;
+use rmcp::transport::streamable_http_client::{
+    StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
+};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 mod client;
+mod http;
 pub mod log;
 
 use client::Handler;
 pub use client::{DESCRIPTION_MAX, SCHEMA_MAX};
+pub use http::BODY_MAX;
 
 /// One JSON-RPC line from a server (A-17); longer lines are dropped by the
 /// transport and the waiting call fails.
@@ -54,18 +60,45 @@ impl McpLimits {
     };
 }
 
-/// A stdio server as configured, with its secrets already decrypted.
+/// A server as configured, with its secrets already decrypted.
 #[derive(Clone)]
 pub struct ServerConfig {
     pub id: String,
     pub name: String,
-    pub command: String,
-    pub args: Vec<String>,
-    /// `env` secrets (A-14): only in the child's environment, never in `args`,
-    /// and redacted from its log.
-    pub env: Vec<(String, String)>,
-    /// TCP to ports 80/443; without it, no network socket at all (D-M2-18).
-    pub network: bool,
+    pub transport: Transport,
+}
+
+#[derive(Clone)]
+pub enum Transport {
+    Stdio {
+        command: String,
+        args: Vec<String>,
+        /// `env` secrets (A-14): only in the child's environment, never in
+        /// `args`, and redacted from its log.
+        env: Vec<(String, String)>,
+        /// TCP to ports 80/443; without it, no network socket at all (D-M2-18).
+        network: bool,
+    },
+    Http {
+        /// https, or http to loopback/LAN only (M1 `BaseUrl` rules, A-15).
+        url: String,
+        /// `headers` secrets (A-14): sent marked sensitive, never in the URL.
+        headers: Vec<(String, String)>,
+    },
+}
+
+impl ServerConfig {
+    fn secret_values(&self) -> impl Iterator<Item = &String> {
+        let pairs = match &self.transport {
+            Transport::Stdio { env, .. } => env,
+            Transport::Http { headers, .. } => headers,
+        };
+        pairs.iter().map(|(_, v)| v)
+    }
+
+    fn is_remote(&self) -> bool {
+        matches!(self.transport, Transport::Http { .. })
+    }
 }
 
 /// Whose process: an agent's (its folders become the process's Landlock
@@ -122,8 +155,15 @@ pub struct McpCallOutput {
 pub enum McpError {
     CommandNotFound,
     Spawn(SpawnError),
-    /// The process ended (exit code when known).
+    /// The process ended (exit code when known), or a remote session closed.
     Exited(Option<i32>),
+    /// The URL breaks the M1 rules (scheme, credentials, query, plain http to
+    /// a public address).
+    InsecureUrl,
+    /// The remote server could not be reached; redacted.
+    Unreachable(String),
+    /// The remote server answered 401 or 403.
+    AuthFailed,
     /// Three crashes in a minute: stays failed until [`McpManager::reset`].
     CrashLoop,
     Handshake(String),
@@ -149,6 +189,9 @@ impl McpError {
                 Some(c) => ApiError::new("mcp_exited").with_param("exit", c),
                 None => ApiError::new("mcp_exited"),
             },
+            Self::InsecureUrl => ApiError::new("mcp_insecure_url"),
+            Self::Unreachable(_) => ApiError::new("mcp_unreachable"),
+            Self::AuthFailed => ApiError::new("mcp_auth_failed"),
             Self::CrashLoop => ApiError::new("mcp_crash_loop"),
             Self::Handshake(_) => ApiError::new("mcp_handshake_failed"),
             Self::ToolFailed(_) => ApiError::new("mcp_tool_failed"),
@@ -163,7 +206,9 @@ impl std::fmt::Display for McpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Spawn(e) => write!(f, "{e}"),
-            Self::Handshake(m) | Self::ToolFailed(m) => write!(f, "{}: {m}", self.to_api().code),
+            Self::Handshake(m) | Self::ToolFailed(m) | Self::Unreachable(m) => {
+                write!(f, "{}: {m}", self.to_api().code)
+            }
             _ => f.write_str(&self.to_api().code),
         }
     }
@@ -191,7 +236,8 @@ type Slot = Arc<tokio::sync::Mutex<Option<Session>>>;
 
 struct Session {
     service: RunningService<RoleClient, Handler>,
-    process: Sandboxed,
+    /// `None` for a remote server.
+    process: Option<Sandboxed>,
     stale: Arc<AtomicBool>,
     tools: Option<Vec<McpToolDef>>,
     last_used: Instant,
@@ -209,6 +255,8 @@ struct ServerState {
     secrets: Vec<String>,
 }
 
+/// Connect timeout of a remote server (as for providers, M1 §4).
+const HTTP_CONNECT: Duration = Duration::from_secs(10);
 const CRASH_WINDOW: Duration = Duration::from_secs(60);
 const CRASH_LIMIT: usize = 3;
 
@@ -357,7 +405,8 @@ impl McpManager {
                 .lock()
                 .await
                 .as_ref()
-                .and_then(|s| s.process.child.id())
+                .and_then(|s| s.process.as_ref())
+                .and_then(|p| p.child.id())
             {
                 pids.push(pid);
             }
@@ -385,10 +434,9 @@ impl Inner {
             let s = servers.entry(server.id.clone()).or_default();
             // Short values would redact common words; secrets are longer.
             s.secrets = server
-                .env
-                .iter()
-                .map(|(_, v)| v.clone())
+                .secret_values()
                 .filter(|v| v.len() >= 6)
+                .cloned()
                 .collect();
         }
         let key = (
@@ -407,6 +455,23 @@ impl Inner {
         scope: &AgentScope,
     ) -> Result<&'a mut Session, McpError> {
         self.reap_dead(slot, server, scope);
+        if slot.is_none() && server.is_remote() {
+            self.set_state(&server.id, McpState::Checking, None, None);
+            match self.start(server, scope).await {
+                Ok(session) => {
+                    *slot = Some(session);
+                    self.set_state(&server.id, McpState::Reachable, None, None);
+                }
+                Err(e) => {
+                    let state = match e {
+                        McpError::AuthFailed => McpState::AuthFailed,
+                        _ => McpState::Unreachable,
+                    };
+                    self.set_state(&server.id, state, None, Some(e.to_api()));
+                    return Err(e);
+                }
+            }
+        }
         if slot.is_none() {
             let recent = {
                 let mut servers = lock(&self.servers);
@@ -462,9 +527,19 @@ impl Inner {
         scope: &AgentScope,
     ) -> Option<Option<i32>> {
         let session = slot.as_mut()?;
-        let exited = match session.process.child.try_wait() {
+        let closed = session.service.peer().is_transport_closed();
+        let Some(process) = session.process.as_mut() else {
+            // Remote: a closed session is dropped and reopened on next use.
+            if closed {
+                *slot = None;
+                self.set_state(&server.id, McpState::Unknown, None, None);
+                return Some(None);
+            }
+            return None;
+        };
+        let exited = match process.child.try_wait() {
             Ok(Some(status)) => Some(status.code()),
-            Ok(None) if session.service.peer().is_transport_closed() => Some(None),
+            Ok(None) if closed => Some(None),
             Ok(None) => None,
             Err(_) => Some(None),
         }?;
@@ -492,6 +567,47 @@ impl Inner {
     }
 
     async fn start(&self, server: &ServerConfig, scope: &AgentScope) -> Result<Session, McpError> {
+        let stale = Arc::new(AtomicBool::new(false));
+        let handler = Handler {
+            roots: scope
+                .folders
+                .iter()
+                .map(|(p, _)| client::file_uri(p))
+                .collect(),
+            stale: stale.clone(),
+        };
+        let (service, process) = match &server.transport {
+            Transport::Stdio {
+                command,
+                args,
+                env,
+                network,
+            } => {
+                let (service, process) = self
+                    .start_stdio(server, scope, handler, (command, args, env, *network))
+                    .await?;
+                (service, Some(process))
+            }
+            Transport::Http { url, headers } => {
+                (self.start_http(server, handler, url, headers).await?, None)
+            }
+        };
+        Ok(Session {
+            service,
+            process,
+            stale,
+            tools: None,
+            last_used: Instant::now(),
+        })
+    }
+
+    async fn start_stdio(
+        &self,
+        server: &ServerConfig,
+        scope: &AgentScope,
+        handler: Handler,
+        (command, args, env, network): (&str, &[String], &[(String, String)], bool),
+    ) -> Result<(RunningService<RoleClient, Handler>, Sandboxed), McpError> {
         let host = (self.deps.host)();
         let writable: Vec<PathBuf> = scope
             .folders
@@ -500,12 +616,11 @@ impl Inner {
             .map(|(p, _)| p.clone())
             .chain([scope.state_dir.clone()])
             .collect();
-        let program =
-            crate::tools::shell::resolve_program(&server.command, &scope.state_dir, &writable)
-                .ok_or(McpError::CommandNotFound)?;
+        let program = crate::tools::shell::resolve_program(command, &scope.state_dir, &writable)
+            .ok_or(McpError::CommandNotFound)?;
         let mut read_exec = host.system_dirs;
         read_exec.extend(program.parent().map(PathBuf::from));
-        let mut envs = server.env.clone();
+        let mut envs = env.to_vec();
         if !envs.iter().any(|(k, _)| k == "HOME") {
             // Tools that cache under `~` write to the process's own state dir.
             envs.push((
@@ -522,12 +637,12 @@ impl Inner {
                 .filter(|(_, w)| !*w)
                 .map(|(p, _)| p.clone())
                 .collect(),
-            network: server.network,
+            network,
             envs,
             limits: Limits::AGENT,
         };
         let mut cmd = oly_sandbox::command(&program);
-        cmd.args(&server.args)
+        cmd.args(args)
             .current_dir(&scope.state_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -560,23 +675,14 @@ impl Inner {
             scope.agent_id.clone(),
             stderr,
         ));
-        let stale = Arc::new(AtomicBool::new(false));
-        let handler = Handler {
-            roots: scope
-                .folders
-                .iter()
-                .map(|(p, _)| client::file_uri(p))
-                .collect(),
-            stale: stale.clone(),
-        };
         let transport = AsyncRwTransport::new_client(stdout, stdin).with_max_line_length(MAX_LINE);
-        let service = match tokio::time::timeout(
+        match tokio::time::timeout(
             self.deps.limits.handshake,
             rmcp::serve_client(handler, transport),
         )
         .await
         {
-            Ok(Ok(service)) => service,
+            Ok(Ok(service)) => Ok((service, process)),
             Ok(Err(e)) => {
                 let exit = process
                     .child
@@ -584,20 +690,65 @@ impl Inner {
                     .ok()
                     .flatten()
                     .and_then(|s| s.code());
-                return Err(match exit {
+                Err(match exit {
                     Some(c) => McpError::Exited(Some(c)),
                     None => McpError::Handshake(self.redact(&server.id, &e.to_string())),
-                });
+                })
             }
-            Err(_) => return Err(McpError::Handshake("no answer in time".into())),
+            Err(_) => Err(McpError::Handshake("no answer in time".into())),
+        }
+    }
+
+    async fn start_http(
+        &self,
+        server: &ServerConfig,
+        handler: Handler,
+        url: &str,
+        headers: &[(String, String)],
+    ) -> Result<RunningService<RoleClient, Handler>, McpError> {
+        let base = oly_providers::BaseUrl::parse(url).map_err(|_| McpError::InsecureUrl)?;
+        let (client, _) = oly_providers::guarded_client(&base, HTTP_CONNECT, None)
+            .map_err(|e| McpError::Unreachable(e.to_string()))?;
+        let mut secrets = Vec::new();
+        for (name, value) in headers {
+            let bad = || McpError::Handshake(format!("header {name:?} refused"));
+            if http::reserved(name) {
+                return Err(bad());
+            }
+            let name =
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|_| bad())?;
+            let mut value = reqwest::header::HeaderValue::from_str(value).map_err(|_| bad())?;
+            value.set_sensitive(true);
+            secrets.push((name, value));
+        }
+        let client = http::McpHttp {
+            client,
+            secrets: Arc::new(secrets),
+            last_status: Arc::new(AtomicU16::new(0)),
         };
-        Ok(Session {
-            service,
-            process,
-            stale,
-            tools: None,
-            last_used: Instant::now(),
-        })
+        let last_status = client.last_status.clone();
+        let mut config = StreamableHttpClientTransportConfig::with_uri(base.as_str());
+        config.max_sse_event_size = BODY_MAX;
+        config.max_json_response_size = BODY_MAX;
+        let transport = StreamableHttpClientTransport::with_client(client, config);
+        let failed = |why: String| match last_status.load(Ordering::SeqCst) {
+            401 | 403 => McpError::AuthFailed,
+            0 | 1 => McpError::Unreachable(why),
+            _ => McpError::Handshake(why),
+        };
+        match tokio::time::timeout(
+            self.deps.limits.handshake,
+            rmcp::serve_client(handler, transport),
+        )
+        .await
+        {
+            Ok(Ok(service)) => {
+                self.log(&server.id, "app", None, "connected");
+                Ok(service)
+            }
+            Ok(Err(e)) => Err(failed(self.redact(&server.id, &e.to_string()))),
+            Err(_) => Err(failed("no answer in time".into())),
+        }
     }
 
     /// The session's tools, listed again when the server said they changed.
