@@ -22,6 +22,8 @@ hmac = "0.13.0"
 keyring-core = "1.1.0"
 oly-domain = { version = "0.0.0", path = "../oly-domain" }
 regex = "1.13.2"
+# Same version `regex` uses: its lazy DFA tells whether a stream tail may still grow into a key.
+regex-automata = { version = "0.4.19", default-features = false, features = ["std", "syntax", "hybrid", "unicode"] }
 secrecy = "0.10.3"
 sha2 = "0.11.3"
 tokio = { version = "1.54.2", default-features = false, features = ["rt", "sync"] }

@@ -11,6 +11,9 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use oly_domain::ApiError;
 use regex::Regex;
+use regex_automata::hybrid::dfa::{Cache, DFA};
+use regex_automata::util::start;
+use regex_automata::{Anchored, MatchKind as DfaMatchKind};
 use zeroize::Zeroizing;
 
 use crate::envelope::SecretValue;
@@ -20,10 +23,6 @@ pub const REDACTED: &str = "[REDACTED]";
 
 /// Secrets shorter than this are refused: they would hide ordinary words (S-08).
 pub const MIN_SECRET_LEN: usize = 8;
-
-/// Tail a [`StreamRedactor`] keeps for the patterns: longer than any known key
-/// prefix plus its minimum body (OpenRouter: 9 + 64).
-const PATTERN_HOLD: usize = 128;
 
 /// A match still growing past this size is sent as one `[REDACTED]` and the
 /// rest of that token is dropped, so a stream cannot make the redactor hold
@@ -53,6 +52,17 @@ static PATTERNS: LazyLock<Vec<(&str, Regex)>> = LazyLock::new(|| {
     .collect()
 });
 
+/// [`PATTERNS`] as one anchored lazy DFA that keeps every thread (`All`): a
+/// stream tail that has not hit a dead state may still grow into a match
+/// (header name and `Bearer` included).
+static SHAPES: LazyLock<DFA> = LazyLock::new(|| {
+    let res: Vec<&str> = PATTERNS.iter().map(|(_, re)| re.as_str()).collect();
+    DFA::builder()
+        .configure(DFA::config().match_kind(DfaMatchKind::All))
+        .build_many(&res)
+        .expect("valid pattern")
+});
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SecretTooShort;
 
@@ -77,6 +87,8 @@ struct Inner {
     secrets: Vec<Zeroizing<String>>,
     /// Every form of every secret, leftmost-longest. `None` when empty.
     forms: Option<AhoCorasick>,
+    /// The same forms, for the prefix test of [`StreamRedactor`].
+    form_list: Vec<Zeroizing<String>>,
     longest_form: usize,
 }
 
@@ -124,6 +136,7 @@ impl Redactor {
             redactor: self.clone(),
             pending: Zeroizing::new(String::new()),
             swallowing: false,
+            cache: SHAPES.create_cache(),
         }
     }
 
@@ -150,26 +163,75 @@ impl Redactor {
 
     /// Sorted, disjoint byte ranges to hide.
     fn spans(&self, text: &str) -> Vec<Range<usize>> {
-        let mut spans = Vec::new();
+        merge(
+            self.matches(text)
+                .into_iter()
+                .map(|(hide, _)| hide)
+                .collect(),
+        )
+    }
+
+    /// Every range to hide, with where its whole match (its context) starts.
+    fn matches(&self, text: &str) -> Vec<(Range<usize>, usize)> {
+        let mut found = Vec::new();
         {
             let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
             if let Some(ac) = &inner.forms {
-                spans.extend(ac.find_iter(text).map(|m| m.range()));
+                found.extend(ac.find_iter(text).map(|m| (m.range(), m.start())));
             }
         }
         for (_, re) in PATTERNS.iter() {
             for caps in re.captures_iter(text) {
-                let m = caps.name("s").or_else(|| caps.get(0)).expect("group 0");
-                spans.push(m.range());
+                let whole = caps.get(0).expect("group 0");
+                let hide = caps.name("s").unwrap_or(whole);
+                found.push((hide.range(), whole.start()));
             }
         }
-        merge(spans)
+        found
     }
 
-    fn hold(&self) -> usize {
+    /// Start of the earliest tail of `text` that may still grow into a secret:
+    /// a proper prefix of a registered form or of a known shape. `text.len()`
+    /// when none can, so ordinary text is never held.
+    fn may_grow_from(&self, text: &str, cache: &mut Cache) -> usize {
         let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        inner.longest_form.max(PATTERN_HOLD) - 1
+        let bytes = text.as_bytes();
+        (0..text.len())
+            .filter(|&at| text.is_char_boundary(at))
+            .find(|&at| {
+                let tail = &bytes[at..];
+                (tail.len() < inner.longest_form
+                    && inner
+                        .form_list
+                        .iter()
+                        .any(|f| f.len() > tail.len() && f.as_bytes().starts_with(tail)))
+                    || shape_may_grow(cache, tail)
+            })
+            .unwrap_or(text.len())
     }
+}
+
+/// Whether `tail` is still alive in [`SHAPES`]; a DFA that gives up counts as alive.
+fn shape_may_grow(cache: &mut Cache, tail: &[u8]) -> bool {
+    let Ok(mut state) = SHAPES.start_state(cache, &start::Config::new().anchored(Anchored::Yes))
+    else {
+        return true;
+    };
+    for &b in tail {
+        match SHAPES.next_state(cache, state, b) {
+            Ok(next) if next.is_dead() => return false,
+            Ok(next) => state = next,
+            Err(_) => return true,
+        }
+    }
+    // Matches are delayed one byte: a match state may only say that a match
+    // ended before the last byte, so it is alive only if some byte goes on.
+    !state.is_match()
+        || (0..=u8::MAX).any(|b| {
+            SHAPES
+                .next_state(cache, state, b)
+                .map_or(true, |next| !next.is_dead())
+        })
 }
 
 impl Inner {
@@ -189,6 +251,7 @@ impl Inner {
                 .build(&forms)
                 .expect("literal patterns build")
         });
+        self.form_list = forms.into_iter().map(Zeroizing::new).collect();
     }
 }
 
@@ -258,13 +321,15 @@ fn apply(text: &str, spans: &[Range<usize>]) -> String {
 }
 
 /// Redacts a stream whose secrets may be split across chunks (S-08 item 4).
-/// Holds back the last `max_len − 1` bytes (and any match that reaches the
-/// end, since it may still grow) until the next chunk or [`Self::finish`].
+/// Holds back only the tail that may still grow into a secret (a prefix of a
+/// registered form or of a known shape, with its context) and any match that
+/// is not released whole, until the next chunk or [`Self::finish`].
 pub struct StreamRedactor {
     redactor: Redactor,
     pending: Zeroizing<String>,
     /// Dropping the rest of an over-long match until the token ends.
     swallowing: bool,
+    cache: Cache,
 }
 
 /// Ends every pattern body (`[A-Za-z0-9_-]`, `[^\s"']`, `[^&\s"']`).
@@ -286,21 +351,22 @@ impl StreamRedactor {
         }
         self.pending.push_str(chunk);
         let text = self.pending.as_str();
-        let spans = self.redactor.spans(text);
-        let mut cut = text.len().saturating_sub(self.redactor.hold());
-        while !text.is_char_boundary(cut) {
-            cut -= 1;
+        let found = self.redactor.matches(text);
+        let mut cut = self.redactor.may_grow_from(text, &mut self.cache);
+        // A match reaching the end or past the cut is held from its context
+        // on, so it is matched again, whole, with what comes next.
+        while let Some(start) = found
+            .iter()
+            .filter(|(hide, _)| hide.end > cut || hide.end == text.len())
+            .map(|&(_, start)| start)
+            .min()
+            .filter(|&start| start < cut)
+        {
+            cut = start;
         }
-        for s in &spans {
-            if s.end == text.len() {
-                cut = cut.min(s.start);
-            } else if s.start < cut && cut < s.end {
-                cut = s.end;
-            }
-        }
+        let spans = merge(found.into_iter().map(|(hide, _)| hide).collect());
         let done: Vec<Range<usize>> = spans.into_iter().filter(|s| s.end <= cut).collect();
         let mut out = apply(&text[..cut], &done);
-        // Only a match reaching the end can hold more than the fixed tail.
         if text.len() - cut > MAX_PENDING {
             out.push_str(REDACTED);
             self.swallowing = true;
@@ -309,6 +375,11 @@ impl StreamRedactor {
             self.pending = Zeroizing::new(text[cut..].to_owned());
         }
         out
+    }
+
+    /// Bytes held back for the next chunk.
+    pub fn held(&self) -> usize {
+        self.pending.len()
     }
 
     /// The rest, redacted; call at the end of the turn (done, failed or cancelled).
@@ -515,9 +586,76 @@ mod tests {
     fn stream_flushes_text_without_secrets() {
         let mut s = Redactor::new().stream();
         let long = "lorem ipsum ".repeat(40);
-        let first = s.push(&long);
-        assert!(!first.is_empty() && first.len() < long.len());
-        assert_eq!(first + &s.finish(), long);
+        assert_eq!(s.push(&long), long);
+        assert_eq!(s.finish(), "");
+    }
+
+    /// Ordinary text leaves with its own delta; only a last token that may
+    /// still become a secret waits for the next one.
+    #[test]
+    fn stream_releases_ordinary_text_delta_by_delta() {
+        let mut s = redactor().stream();
+        for delta in ["The ", "sky", " turned", " blue ", "and the", " end.\n"] {
+            assert_eq!(s.push(delta), delta);
+        }
+        assert_eq!(s.push("Hello sk"), "Hello ");
+        assert_eq!(s.push("ip it"), "skip it");
+        assert_eq!(s.finish(), "");
+    }
+
+    /// Known shapes and registered secrets (every form) cut into 1-, 3- and
+    /// 7-byte deltas at every offset, so cuts fall inside prefixes and bodies.
+    #[test]
+    fn stream_hides_keys_cut_into_small_pieces() {
+        let r = redactor();
+        let custom = "hunter2-custom-token";
+        r.add(&SecretValue::new(custom.into())).unwrap();
+        let mut texts = vec![
+            "use sk-proj-BBBBBBBBBBBBBBBBBBBBBBBB now".to_owned(),
+            format!("or sk-or-v1-{} then", "0a".repeat(32)),
+            "AIzaDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD here".to_owned(),
+            "Authorization: Bearer abc.def\n".to_owned(),
+            r#"{"x-api-key":"zzz123","n":1}"#.to_owned(),
+            "GET https://h/v1/models?key=abc123&alt=sse".to_owned(),
+        ];
+        for form in forms_of(CANARY).into_iter().chain(forms_of(custom)) {
+            texts.push(format!("key {form} ok"));
+        }
+        for text in &texts {
+            let want = r.redact(text);
+            for size in [1, 3, 7] {
+                for pad in 0..size {
+                    let text = format!("{}{text}", " ".repeat(pad));
+                    let mut s = r.stream();
+                    let mut out = String::new();
+                    for piece in text.as_bytes().chunks(size) {
+                        let piece = s.push(std::str::from_utf8(piece).unwrap());
+                        assert!(!leaks(&piece) && !piece.contains(custom), "{piece}");
+                        out.push_str(&piece);
+                    }
+                    out.push_str(&s.finish());
+                    assert_eq!(out, format!("{}{want}", " ".repeat(pad)), "{size}");
+                }
+            }
+        }
+    }
+
+    /// A key prefix that a delimiter ends can no longer become a key: it leaves.
+    /// `Bearer ` is the exception: its pattern spans the space, so it waits.
+    #[test]
+    fn stream_releases_a_key_prefix_followed_by_a_space() {
+        let mut s = redactor().stream();
+        for delta in [
+            "try sk-ant- ",
+            "sk- ",
+            "AIza ",
+            &format!("{} ", &CANARY[..10]),
+        ] {
+            assert_eq!(s.push(delta), delta);
+        }
+        assert_eq!(s.push("Bearer "), "");
+        assert_eq!(s.push("abc "), "Bearer [REDACTED] ");
+        assert_eq!(s.finish(), "");
     }
 
     #[derive(Clone, Default)]

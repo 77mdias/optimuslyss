@@ -2845,6 +2845,7 @@ dependencies = [
  "keyring-core",
  "oly-domain",
  "regex",
+ "regex-automata",
  "secrecy",
  "sha2",
  "static_assertions",

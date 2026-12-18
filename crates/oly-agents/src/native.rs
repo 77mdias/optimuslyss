@@ -13,7 +13,7 @@ use oly_providers::{
     FinishReason, ModelProvider, ProviderError, ProviderErrorKind, ProviderEvent, TurnRequest,
     UntrustedDetail,
 };
-use oly_secrets::Redactor;
+use oly_secrets::{Redactor, StreamRedactor};
 use tokio_util::sync::CancellationToken;
 
 /// A batch opens with its first delta and goes out this long after (SRS §12.2: 16–33 ms).
@@ -77,7 +77,7 @@ async fn run_turn_with_clock(
 ) -> TurnOutcome {
     let start = Instant::now();
     let mut stream = provider.stream(req);
-    let (mut text_r, mut reasoning_r) = (redactor.stream(), redactor.stream());
+    let (mut text_r, mut reasoning_r) = (Held::new(redactor), Held::new(redactor));
     let mut acc = Acc::default();
     let mut usage = None;
     let mut got_any = false;
@@ -109,21 +109,21 @@ async fn run_turn_with_clock(
                 Some(Ok(ev)) => {
                     got_any = true;
                     arrived = clock();
-                    if matches!(ev, ProviderEvent::TextDelta(_) | ProviderEvent::ReasoningDelta(_)) {
-                        acc.held_since.get_or_insert(arrived);
-                    }
                     match ev {
                         ProviderEvent::TextDelta(t) => {
                             // The answer starts: the whole reasoning goes out now, not at the end.
                             if std::mem::take(&mut in_reasoning) {
-                                acc.push(StreamKind::Reasoning, reasoning_r.finish(), arrived, &mut emit);
+                                let (out, at) = reasoning_r.finish(arrived);
+                                acc.push(StreamKind::Reasoning, out, at, &mut emit);
                                 acc.flush(&mut emit);
                             }
-                            acc.push(StreamKind::Text, text_r.push(&t), arrived, &mut emit)
+                            let (out, at) = text_r.push(&t, arrived);
+                            acc.push(StreamKind::Text, out, at, &mut emit)
                         }
                         ProviderEvent::ReasoningDelta(t) => {
                             in_reasoning = true;
-                            acc.push(StreamKind::Reasoning, reasoning_r.push(&t), arrived, &mut emit)
+                            let (out, at) = reasoning_r.push(&t, arrived);
+                            acc.push(StreamKind::Reasoning, out, at, &mut emit)
                         }
                         ProviderEvent::Usage(u) => usage = Some(u),
                         ProviderEvent::Finish(FinishReason::ContentFilter) => break TurnEnd::ContentBlocked,
@@ -135,13 +135,10 @@ async fn run_turn_with_clock(
         }
     };
     drop(stream);
-    acc.push(StreamKind::Text, text_r.finish(), arrived, &mut emit);
-    acc.push(
-        StreamKind::Reasoning,
-        reasoning_r.finish(),
-        arrived,
-        &mut emit,
-    );
+    let (out, at) = text_r.finish(arrived);
+    acc.push(StreamKind::Text, out, at, &mut emit);
+    let (out, at) = reasoning_r.finish(arrived);
+    acc.push(StreamKind::Reasoning, out, at, &mut emit);
     acc.flush(&mut emit);
     TurnOutcome {
         text: acc.text,
@@ -152,6 +149,41 @@ async fn run_turn_with_clock(
     }
 }
 
+/// A stream redactor and the arrival of the oldest byte it holds back, which
+/// may be older than the last batch.
+struct Held {
+    redactor: StreamRedactor,
+    since: Option<SystemTime>,
+}
+
+impl Held {
+    fn new(redactor: &Redactor) -> Self {
+        Self {
+            redactor: redactor.stream(),
+            since: None,
+        }
+    }
+
+    /// What is safe to send, and the arrival of its first byte: the oldest
+    /// held one if any, else this delta's.
+    fn push(&mut self, delta: &str, arrived: SystemTime) -> (String, SystemTime) {
+        let at = self.since.unwrap_or(arrived);
+        let out = self.redactor.push(delta);
+        // What is still held is a suffix: within this delta, or it keeps the older time.
+        self.since = match self.redactor.held() {
+            0 => None,
+            n if n <= delta.len() => Some(arrived),
+            _ => Some(at),
+        };
+        (out, at)
+    }
+
+    fn finish(&mut self, arrived: SystemTime) -> (String, SystemTime) {
+        let at = self.since.take().unwrap_or(arrived);
+        (self.redactor.finish(), at)
+    }
+}
+
 #[derive(Default)]
 struct Acc {
     text: String,
@@ -159,28 +191,26 @@ struct Acc {
     batch: Vec<StreamDelta>,
     bytes: usize,
     first_at: Option<SystemTime>,
-    /// Arrival of the first delta not yet sent (the redactor may hold it back).
-    held_since: Option<SystemTime>,
     deadline: Option<tokio::time::Instant>,
 }
 
 impl Acc {
-    /// The batch's `at` is the arrival of the first delta held since the last
-    /// batch (`held_since`), else `arrived` (`CoreEvent.at`, delta-to-paint).
+    /// The batch's `at` is the earliest arrival of the bytes in it
+    /// (`CoreEvent.at`, delta-to-paint), held ones included.
     fn push(
         &mut self,
         kind: StreamKind,
         text: String,
-        arrived: SystemTime,
+        at: SystemTime,
         emit: &mut impl FnMut(Batch),
     ) {
         if text.is_empty() {
             return;
         }
         if self.first_at.is_none() {
-            self.first_at = Some(self.held_since.unwrap_or(arrived));
             self.deadline = Some(tokio::time::Instant::now() + BATCH_WINDOW);
         }
+        self.first_at = Some(self.first_at.map_or(at, |first| first.min(at)));
         match kind {
             StreamKind::Reasoning => self.reasoning.push_str(&text),
             _ => self.text.push_str(&text),
@@ -201,7 +231,6 @@ impl Acc {
         if let Some(first_at) = self.first_at.take()
             && !self.batch.is_empty()
         {
-            self.held_since = None;
             emit(Batch {
                 deltas: std::mem::take(&mut self.batch),
                 first_at,
@@ -271,8 +300,6 @@ mod tests {
         (out, batches)
     }
 
-    // The stream redactor holds back the last 127 bytes until more arrives or the
-    // turn ends (oly-secrets), so the pieces here are longer than that.
     #[tokio::test(start_paused = true)]
     async fn batches_merge_by_kind_and_close_with_the_window() {
         let (r, a, b, c) = (
@@ -342,11 +369,9 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn batch_at_is_the_arrival_of_the_first_held_delta() {
-        // 4-byte deltas: the redactor holds them back until 127 bytes pile up.
-        let mut events: Vec<_> = (0..64).map(|_| text("abcd")).collect();
-        events.push(Some(Ok(ProviderEvent::Finish(FinishReason::EndTurn))));
+    /// Runs `events` with a clock that ticks one second per call: call 0 is
+    /// the start, call `n` the arrival of the `n`th event.
+    async fn run_ticking(events: Vec<Option<Result<ProviderEvent, ProviderError>>>) -> Vec<Batch> {
         let n = std::sync::atomic::AtomicU64::new(0);
         let clock = || {
             let i = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -363,11 +388,44 @@ mod tests {
             clock,
         )
         .await;
-        // Call 0 is the start; call 1 is the first delta.
-        assert_eq!(
-            batches[0].first_at,
-            std::time::UNIX_EPOCH + Duration::from_secs(1001)
-        );
+        batches
+    }
+
+    fn tick(n: u64) -> SystemTime {
+        std::time::UNIX_EPOCH + Duration::from_secs(1000 + n)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn batch_at_is_the_arrival_of_the_first_held_delta() {
+        // "Bear" may become `Bearer <token>`: held until "ish " rules it out.
+        let batches = run_ticking(vec![
+            text("Bear"),
+            text("ish "),
+            Some(Ok(ProviderEvent::Finish(FinishReason::EndTurn))),
+        ])
+        .await;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].deltas[0].text, "Bearish ");
+        assert_eq!(batches[0].first_at, tick(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn batch_at_counts_bytes_held_across_a_batch() {
+        // "a" may begin `authorization:`; the window closes the first batch
+        // while it is held, and the next batch starts with it.
+        let batches = run_ticking(vec![
+            text("Hello "),
+            text("a"),
+            None, // 20 ms: past the 16 ms window
+            text("nd more "),
+            Some(Ok(ProviderEvent::Finish(FinishReason::EndTurn))),
+        ])
+        .await;
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].deltas[0].text, "Hello ");
+        assert_eq!(batches[0].first_at, tick(1));
+        assert_eq!(batches[1].deltas[0].text, "and more ");
+        assert_eq!(batches[1].first_at, tick(2), "arrival of the held \"a\"");
     }
 
     #[tokio::test(start_paused = true)]
@@ -455,6 +513,37 @@ mod tests {
         )
         .await;
         assert_eq!(out.end, TurnEnd::ContentBlocked);
+    }
+
+    /// A local model (Ollama on a laptop) sends ~4-byte deltas at ~50 B/s: the
+    /// first text must leave with its own delta, not ~2.5 s later.
+    #[tokio::test(start_paused = true)]
+    async fn first_text_leaves_with_its_delta_at_50_bytes_per_second() {
+        let answer = "O céu é azul porque a atmosfera espalha mais a luz azul. ".repeat(4);
+        let chars: Vec<char> = answer.chars().collect();
+        let mut events = Vec::new();
+        for piece in chars.chunks(4) {
+            events.extend(std::iter::repeat_with(|| None).take(4)); // 80 ms
+            events.push(text(&piece.iter().collect::<String>()));
+        }
+        events.push(Some(Ok(ProviderEvent::Finish(FinishReason::EndTurn))));
+        let p = Script(Mutex::new(events));
+        let start = tokio::time::Instant::now();
+        let mut first = None;
+        let out = run_turn(
+            &p,
+            req(),
+            &CancellationToken::new(),
+            &Redactor::new(),
+            |_| {
+                first.get_or_insert(start.elapsed());
+            },
+        )
+        .await;
+        let first = first.unwrap();
+        eprintln!("first text after {first:?} (first delta at 80ms)");
+        assert_eq!(out.text, answer);
+        assert!(first < Duration::from_millis(200), "{first:?}");
     }
 
     #[tokio::test(start_paused = true)]
