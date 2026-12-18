@@ -268,3 +268,42 @@ fn race_swap_folder_for_link_never_reads_outside() {
         "theirs"
     );
 }
+
+/// A link inside the granted folder is never crossed: the policy saw `meta/...`,
+/// the write would land in `.git/...` (A-06).
+#[cfg(unix)]
+#[test]
+fn links_inside_the_root_are_not_crossed() {
+    let (root, _) = setup("inner-link");
+    stdfs::create_dir_all(root.join(".git").join("hooks")).unwrap();
+    stdfs::write(root.join(".git").join("config"), "x = 1").unwrap();
+    std::os::unix::fs::symlink(".git", root.join("meta")).unwrap();
+    let hook = Path::new("meta/hooks/pre-commit");
+    assert_eq!(code(write(&root, hook, "evil")), "not_a_folder");
+    assert!(!root.join(".git/hooks/pre-commit").exists());
+    let config = Path::new("meta/config");
+    assert_eq!(code(read(&root, config)), "not_a_folder");
+    assert_eq!(code(edit(&root, config, "1", "2")), "not_a_folder");
+    assert_eq!(code(delete(&root, config)), "not_a_folder");
+    assert_eq!(code(list(&root, Path::new("meta"))), "not_a_folder");
+    assert_eq!(code(search(&root, Path::new("meta"), "x")), "not_a_folder");
+}
+
+/// The granted folder, or one above it, swapped for a link opens nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_root_swapped_for_a_link_is_refused() {
+    let (root, outside) = setup("root-swap");
+    stdfs::create_dir_all(root.join("a/b")).unwrap();
+    stdfs::create_dir_all(outside.join("b")).unwrap();
+    stdfs::write(outside.join("b/key"), "theirs").unwrap();
+    let granted = root.join("a/b");
+    assert!(list(&granted, Path::new("")).is_ok());
+    stdfs::rename(root.join("a"), root.join("old")).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("a")).unwrap();
+    assert_eq!(code(read(&granted, Path::new("key"))), "path_not_granted");
+    assert_eq!(
+        code(write(&granted, Path::new("n"), "x")),
+        "path_not_granted"
+    );
+}

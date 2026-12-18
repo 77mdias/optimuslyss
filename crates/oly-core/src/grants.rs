@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use oly_domain::ApiError;
 use oly_domain::policy::{ApprovalPolicy, IsolationLevel, IsolationStatus};
+use oly_policy::FolderRule;
 use oly_store::repo::grants::{self, FolderRow, GrantsRow, RuleRow};
 use serde_json::json;
 
@@ -84,6 +85,12 @@ fn home() -> Option<PathBuf> {
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
         .and_then(|h| std::fs::canonicalize(h).ok())
+}
+
+/// `path` is inside a denied path, or contains one.
+fn touches(path: &Path, deny: &[PathBuf]) -> bool {
+    deny.iter()
+        .any(|d| path.starts_with(d) || d.starts_with(path))
 }
 
 /// What widened, one line per change, in the dialog's language.
@@ -171,7 +178,35 @@ impl Core {
     pub(crate) fn deny_list(&self) -> Vec<PathBuf> {
         let home = home().unwrap_or_default();
         let data = std::fs::canonicalize(&self.data_dir).unwrap_or_else(|_| self.data_dir.clone());
-        oly_policy::default_deny(&home, &data)
+        let mut deny = oly_policy::default_deny(&home, &data);
+        // `~/.ssh` may be a link into a dotfiles folder: deny the target too.
+        let real: Vec<PathBuf> = deny
+            .iter()
+            .filter_map(|d| std::fs::canonicalize(d).ok())
+            .filter(|r| !deny.contains(r))
+            .collect();
+        deny.extend(real);
+        deny
+    }
+
+    /// The granted folders as they are now, checked on every use: one swapped
+    /// for a link, or that holds a denied path, gives nothing. The sandbox
+    /// cannot carve a denied path out of a folder, so the whole folder goes.
+    pub(crate) fn live_folders(&self, folders: &[FolderRow], work_dir: &Path) -> Vec<FolderRule> {
+        let deny = self.deny_list();
+        folders
+            .iter()
+            .map(|f| FolderRule {
+                path: PathBuf::from(&f.path),
+                read: f.read || f.write,
+                write: f.write,
+            })
+            .filter(|f| {
+                f.path == work_dir
+                    || std::fs::canonicalize(&f.path).is_ok_and(|real| real == f.path)
+                        && !touches(&f.path, &deny)
+            })
+            .collect()
     }
 
     async fn grants_row(&self, id: &str) -> Result<GrantsRow, ApiError> {
@@ -208,8 +243,8 @@ impl Core {
         })
     }
 
-    /// Canonical folder, refused on the deny list, and the home folder or `/`
-    /// with write.
+    /// Canonical folder, refused when it is in a denied path or contains one
+    /// (so never the home folder or `/`).
     fn check_folder(&self, f: &FolderInput, deny: &[PathBuf]) -> Result<PathBuf, ApiError> {
         let pt = self.locale().starts_with("pt");
         let forbidden = |reason: &str| {
@@ -226,20 +261,11 @@ impl Core {
         if !real.is_dir() {
             return Err(ApiError::new("path_not_found").with_param("path", visible(&f.path)));
         }
-        // Inside a denied path. A folder that only contains one (home, /) may be
-        // granted: the policy still denies those paths on every access.
-        if deny.iter().any(|d| real.starts_with(d)) {
+        if touches(&real, deny) {
             return Err(forbidden(if pt {
                 "contém dados do app ou credenciais"
             } else {
                 "holds app data or credentials"
-            }));
-        }
-        if f.write && (real.parent().is_none() || home().is_some_and(|h| h == real)) {
-            return Err(forbidden(if pt {
-                "pasta pessoal inteira"
-            } else {
-                "whole home folder"
             }));
         }
         Ok(real)
@@ -485,13 +511,19 @@ mod tests {
                 .code,
             "path_forbidden"
         );
-        // Read-only on the root is allowed: the deny list still applies per access.
+        // Read-only too: a command or an MCP server would read the denied paths in it.
         let root_ro = FolderInput {
             path: "/".into(),
             read: true,
             write: false,
         };
-        assert!(c.agent_grants_put(&id, input(vec![root_ro])).await.is_ok());
+        assert_eq!(
+            c.agent_grants_put(&id, input(vec![root_ro]))
+                .await
+                .unwrap_err()
+                .code,
+            "path_forbidden"
+        );
         let inside = FolderInput {
             path: t.dir.join("agents").to_string_lossy().into(),
             read: true,

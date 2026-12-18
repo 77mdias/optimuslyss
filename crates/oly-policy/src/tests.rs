@@ -150,6 +150,9 @@ fn protected_paths_ask_even_with_auto_approval() {
         "/home/u/proj/.git/hooks/pre-commit",
         "/home/u/proj/.git/config",
         "/home/u/proj/.git/modules/sub/hooks/post-checkout",
+        "/home/u/proj/.git/commondir",
+        "/home/u/proj/.git/objects/ab",
+        "/home/u/proj/sub/.git",
         "/home/u/proj/.envrc",
         "/home/u/proj/.vscode/tasks.json",
         "/home/u/proj/.mcp.json",
@@ -173,10 +176,6 @@ fn protected_paths_ask_even_with_auto_approval() {
     }
     assert_eq!(
         write(&r, "/home/u/proj/.github/workflows/ci.yml", CLEAN),
-        Decision::Allow
-    );
-    assert_eq!(
-        write(&r, "/home/u/proj/.git/objects/ab", CLEAN),
         Decision::Allow
     );
 }

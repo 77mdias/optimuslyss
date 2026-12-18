@@ -102,6 +102,17 @@ pub fn resolve_program(program: &str, cwd: &Path, writable: &[PathBuf]) -> Optio
         .filter(|c| is_executable(c))
 }
 
+/// What the sandbox opens so `program` can run: its folder when that is a `bin`
+/// (programs there call each other: `uvx` runs `uv`), else the file alone, so a
+/// program in `~` or `~/Downloads` does not open the folder around it.
+pub fn program_grant(program: &Path) -> PathBuf {
+    program
+        .parent()
+        .filter(|d| d.file_name().is_some_and(|n| n == "bin"))
+        .unwrap_or(program)
+        .to_owned()
+}
+
 fn candidates(dir: &Path, program: &str) -> Vec<PathBuf> {
     if cfg!(windows) && Path::new(program).extension().is_none() {
         ["exe", "com", "bat", "cmd"]

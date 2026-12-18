@@ -598,8 +598,8 @@ export type FolderGrant = {
 export type FolderGrantInput = {
 	/**
 	 *  Absolute path; the core canonicalises it and refuses the deny list
-	 *  (`path_forbidden` with `params.reason`), the home folder itself or `/`
-	 *  for write.
+	 *  (`path_forbidden` with `params.reason`), any folder that contains
+	 *  a denied path (so the home folder and `/` too).
 	 */
 	path: string,
 	read: boolean,

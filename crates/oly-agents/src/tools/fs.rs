@@ -3,7 +3,9 @@
 //! These run in the core's process, without Landlock, so every operation goes
 //! through a `cap_std::fs::Dir` opened on a granted root: the kernel refuses any
 //! path that leaves it (`..`, absolute, a symlink or a directory swapped for one
-//! mid-walk). The agent's path is first split into a root and a path relative
+//! mid-walk). No link is followed inside the root either, so the path the policy
+//! decided on is the path that is opened (`meta -> .git` is refused, not written
+//! through). The agent's path is first split into a root and a path relative
 //! to it ([`resolve`]); the policy (core) decides on the canonical path before
 //! any of these runs. Reads open with `O_NOFOLLOW | O_NONBLOCK` and keep only
 //! regular files; writes go to a temporary file in the same folder, then a
@@ -172,18 +174,68 @@ impl StripDrive for Path {
     }
 }
 
+/// The granted folder itself: refused when its path now leads somewhere else
+/// (it, or a folder above it, swapped for a link).
 fn open_root(root: &Path) -> Result<Dir, FsError> {
-    Dir::open_ambient_dir(root, ambient_authority()).map_err(FsError::from)
+    let dir = Dir::open_ambient_dir(root, ambient_authority())?;
+    if !is_at(&dir, root) {
+        return Err(FsError::NotGranted);
+    }
+    Ok(dir)
 }
 
-/// Opens an existing regular file under `root`, never following a symlink in
+/// The kernel's own path for the opened folder, so a swap cannot race the check.
+#[cfg(target_os = "linux")]
+#[allow(clippy::disallowed_methods)]
+fn is_at(dir: &Dir, root: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())).is_ok_and(|p| p == root)
+}
+
+// shortcut: checks only the folder itself, by path and after the open; use the
+// handle's final path when agents get `shell_run` or local MCP on by default here.
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::disallowed_methods)]
+fn is_at(_: &Dir, root: &Path) -> bool {
+    std::fs::symlink_metadata(root).is_ok_and(|m| m.is_dir())
+}
+
+/// Folder `rel` under `dir`, opened one component at a time without following
+/// any link.
+fn open_folder(dir: Dir, rel: &Path) -> Result<Dir, FsError> {
+    rel.components().try_fold(dir, |dir, c| {
+        let Component::Normal(name) = c else {
+            return Err(FsError::InvalidPath);
+        };
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        no_follow(&mut opts);
+        let file = dir.open_with(name, &opts).map_err(|e| match e.into() {
+            FsError::NotRegularFile => FsError::NotAFolder,
+            other => other,
+        })?;
+        if !file.metadata()?.is_dir() {
+            return Err(FsError::NotAFolder);
+        }
+        Ok(Dir::from_std_file(file.into_std()))
+    })
+}
+
+/// The folder that holds `rel`, and the last component.
+fn open_parent(root: &Path, rel: &Path) -> Result<(Dir, PathBuf), FsError> {
+    let name = rel.file_name().ok_or(FsError::InvalidPath)?;
+    let parent = open_folder(open_root(root)?, rel.parent().unwrap_or(Path::new("")))?;
+    Ok((parent, name.into()))
+}
+
+/// Opens the existing regular file `name` of `dir`, never following a symlink in
 /// the last component and never blocking on a FIFO; the checks run on the
 /// opened descriptor, so a swap between check and open cannot fool them.
-fn open_regular(dir: &Dir, rel: &Path) -> Result<File, FsError> {
+fn open_regular(dir: &Dir, name: &Path) -> Result<File, FsError> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     no_follow(&mut opts);
-    let file = dir.open_with(rel, &opts)?;
+    let file = dir.open_with(name, &opts)?;
     if !file.metadata()?.is_file() {
         return Err(FsError::NotRegularFile);
     }
@@ -194,7 +246,12 @@ fn open_regular(dir: &Dir, rel: &Path) -> Result<File, FsError> {
 fn no_follow(opts: &mut OpenOptions) {
     use cap_std::fs::OpenOptionsExt;
     // O_NOFOLLOW | O_NONBLOCK (a FIFO opens at once and then fails the regular-file check).
-    let (nofollow, nonblock) = if cfg!(any(target_os = "linux", target_os = "android")) {
+    let (nofollow, nonblock) = if cfg!(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "aarch64", target_arch = "arm")
+    )) {
+        (0o100000, 0o4000)
+    } else if cfg!(any(target_os = "linux", target_os = "android")) {
         (0o400000, 0o4000)
     } else {
         (0x0100, 0x0004)
@@ -205,21 +262,14 @@ fn no_follow(opts: &mut OpenOptions) {
 #[cfg(windows)]
 fn no_follow(opts: &mut OpenOptions) {
     use cap_std::fs::OpenOptionsExt;
-    // FILE_FLAG_OPEN_REPARSE_POINT: the link itself, which then fails `is_file`.
-    opts.custom_flags(0x0020_0000);
+    // FILE_FLAG_OPEN_REPARSE_POINT: the link itself, which then fails `is_file`
+    // and `is_dir`. FILE_FLAG_BACKUP_SEMANTICS: needed to open a folder.
+    opts.custom_flags(0x0220_0000);
 }
 
 /// `fs_list`: the folder's entries, folders first then files, by name.
 pub fn list(root: &Path, rel: &Path) -> Result<String, FsError> {
-    let dir = open_root(root)?;
-    let sub = if rel.as_os_str().is_empty() {
-        dir
-    } else {
-        if !dir.symlink_metadata(rel)?.is_dir() {
-            return Err(FsError::NotAFolder);
-        }
-        dir.open_dir(rel)?
-    };
+    let sub = open_folder(open_root(root)?, rel)?;
     let mut entries = Vec::new();
     let mut more = false;
     for entry in sub.entries()? {
@@ -258,8 +308,8 @@ pub fn list(root: &Path, rel: &Path) -> Result<String, FsError> {
 /// `fs_read`: the text of a regular file, at most [`READ_MAX`] read and
 /// [`READ_TO_MODEL`] returned, cut on a character boundary with a mark.
 pub fn read(root: &Path, rel: &Path) -> Result<String, FsError> {
-    let dir = open_root(root)?;
-    let mut file = open_regular(&dir, rel)?;
+    let (dir, name) = open_parent(root, rel)?;
+    let mut file = open_regular(&dir, &name)?;
     let mut buf = Vec::new();
     (&mut file).take(READ_MAX).read_to_end(&mut buf)?;
     let total = file.metadata()?.len();
@@ -308,15 +358,7 @@ pub fn search(root: &Path, rel: &Path, needle: &str) -> Result<String, FsError> 
     if needle.is_empty() {
         return Err(FsError::InvalidPath);
     }
-    let dir = open_root(root)?;
-    let start = if rel.as_os_str().is_empty() {
-        dir
-    } else {
-        if !dir.symlink_metadata(rel)?.is_dir() {
-            return Err(FsError::NotAFolder);
-        }
-        dir.open_dir(rel)?
-    };
+    let start = open_folder(open_root(root)?, rel)?;
     let began = Instant::now();
     let mut found = Vec::new();
     let mut files = 0usize;
@@ -334,7 +376,8 @@ pub fn search(root: &Path, rel: &Path, needle: &str) -> Result<String, FsError> 
             let path = prefix.join(&name);
             if ty.is_dir() {
                 if depth + 1 < SEARCH_DEPTH_MAX
-                    && let Ok(d) = dir.open_dir(&name)
+                    && let Ok(d) = dir.try_clone().map_err(FsError::from)
+                    && let Ok(d) = open_folder(d, &name)
                 {
                     stack.push((d, path, depth + 1));
                 }
@@ -387,8 +430,8 @@ pub fn write(root: &Path, rel: &Path, content: &str) -> Result<String, FsError> 
     if content.len() > WRITE_MAX {
         return Err(FsError::TooLarge);
     }
-    let dir = open_root(root)?;
-    let created = write_in(&dir, rel, content.as_bytes())?;
+    let (dir, name) = open_parent(root, rel)?;
+    let created = write_in(&dir, &name, content.as_bytes())?;
     Ok(if created {
         format!("created ({} bytes)", content.len())
     } else {
@@ -401,8 +444,8 @@ pub fn edit(root: &Path, rel: &Path, old: &str, new: &str) -> Result<String, FsE
     if old.is_empty() {
         return Err(FsError::EditNoMatch);
     }
-    let dir = open_root(root)?;
-    let mut file = open_regular(&dir, rel)?;
+    let (dir, name) = open_parent(root, rel)?;
+    let mut file = open_regular(&dir, &name)?;
     if file.metadata()?.len() > WRITE_MAX as u64 {
         return Err(FsError::TooLarge);
     }
@@ -420,40 +463,27 @@ pub fn edit(root: &Path, rel: &Path, old: &str, new: &str) -> Result<String, FsE
     if replaced.len() > WRITE_MAX {
         return Err(FsError::TooLarge);
     }
-    write_in(&dir, rel, replaced.as_bytes())?;
+    write_in(&dir, &name, replaced.as_bytes())?;
     Ok("edited".into())
 }
 
 /// `fs_delete`: removes a file or a symlink (the link, never what it points
 /// to); folders are refused.
 pub fn delete(root: &Path, rel: &Path) -> Result<String, FsError> {
-    let dir = open_root(root)?;
-    let meta = dir.symlink_metadata(rel)?;
+    let (dir, name) = open_parent(root, rel)?;
+    let meta = dir.symlink_metadata(&name)?;
     if meta.is_dir() {
         return Err(FsError::NotRegularFile);
     }
-    dir.remove_file(rel)?;
+    dir.remove_file(&name)?;
     Ok("deleted".into())
 }
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Writes `bytes` to `rel` through a temporary sibling and a `rename`;
+/// Writes `bytes` to `name` in `folder` through a temporary sibling and a `rename`;
 /// `true` if the file did not exist.
-fn write_in(dir: &Dir, rel: &Path, bytes: &[u8]) -> Result<bool, FsError> {
-    let name = rel.file_name().ok_or(FsError::InvalidPath)?;
-    let parent = rel.parent().filter(|p| !p.as_os_str().is_empty());
-    let parent_dir;
-    let folder = match parent {
-        Some(p) => {
-            if !dir.symlink_metadata(p)?.is_dir() {
-                return Err(FsError::NotAFolder);
-            }
-            parent_dir = dir.open_dir(p)?;
-            &parent_dir
-        }
-        None => dir,
-    };
+fn write_in(folder: &Dir, name: &Path, bytes: &[u8]) -> Result<bool, FsError> {
     let existing = match folder.symlink_metadata(name) {
         Ok(m) if m.is_file() => Some(m),
         Ok(_) => return Err(FsError::NotRegularFile),

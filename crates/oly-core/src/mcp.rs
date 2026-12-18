@@ -717,7 +717,14 @@ impl Core {
                 wider.push(format!("mcp:{}", visible(&row.server.name)));
             }
             let tool_allow = match tools {
-                None => None,
+                // "All of them" over a saved choice allows tools that were off
+                // and accepts changed definitions (A-16).
+                None => {
+                    if matches!(old, Some(Some(_))) {
+                        wider.push(format!("mcp:{}/*", visible(&row.server.name)));
+                    }
+                    None
+                }
                 Some(list) => {
                     let mut map = serde_json::Map::new();
                     for (name, allowed, read_only, sha) in list {
@@ -845,13 +852,17 @@ impl Core {
             .map_err(store_err)?
             .ok_or_else(|| ApiError::new("not_found"))?;
         let state_dir = self.data_dir.join("mcp").join(server_id).join(agent_id);
-        std::fs::create_dir_all(&state_dir).map_err(|_| ApiError::new("internal"))?;
-        let folders = std::iter::once((PathBuf::from(&agent.workdir), true))
+        // Canonical: the sandbox gives no access through a link.
+        let state_dir = std::fs::create_dir_all(&state_dir)
+            .and_then(|()| std::fs::canonicalize(&state_dir))
+            .map_err(|_| ApiError::new("internal"))?;
+        let workdir = PathBuf::from(&agent.workdir);
+        let live = self.live_folders(&g.folders, &workdir);
+        let folders = std::iter::once((workdir, true))
             .chain(
-                g.folders
-                    .iter()
-                    .filter(|f| f.read || f.write)
-                    .map(|f| (PathBuf::from(&f.path), f.write)),
+                live.into_iter()
+                    .filter(|f| f.read)
+                    .map(|f| (f.path, f.write)),
             )
             .collect();
         Ok(AgentScope {
@@ -1203,6 +1214,18 @@ mod tests {
             c.bound_tools(agent).await.is_empty(),
             "changed definition is off until allowed again"
         );
+
+        // Over a saved choice, "all" widens: it asks, and a "no" changes nothing (A-16).
+        t.host.answer.store(false, Ordering::SeqCst);
+        assert_eq!(
+            c.agent_mcp_set(agent, vec![(v.row.id.clone(), None)])
+                .await
+                .unwrap_err()
+                .code,
+            "confirmation_cancelled"
+        );
+        assert!(c.bound_tools(agent).await.is_empty());
+        t.host.answer.store(true, Ordering::SeqCst);
 
         // A new URL needs the values again: refused before anything is sealed.
         let count = || async {

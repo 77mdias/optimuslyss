@@ -653,7 +653,7 @@ impl Inner {
         let program = crate::tools::shell::resolve_program(command, &scope.state_dir, &writable)
             .ok_or(McpError::CommandNotFound)?;
         let mut read_exec = host.system_dirs;
-        read_exec.extend(program.parent().map(PathBuf::from));
+        read_exec.push(crate::tools::shell::program_grant(&program));
         let mut envs = env.to_vec();
         if !envs.iter().any(|(k, _)| k == "HOME") {
             // Tools that cache under `~` write to the process's own state dir.

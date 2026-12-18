@@ -602,7 +602,7 @@ export class Studio {
     for (const f of p.folders) {
       const hit = FORBIDDEN.find(([re]) => re.test(f.path));
       if (hit) throw err("path_forbidden", { path: f.path, reason: hit[1] });
-      if (f.write && (f.path === HOME || f.path === "/")) throw err("path_forbidden", { path: f.path, reason: "pasta pessoal inteira" });
+      if (f.path === HOME || f.path === "/") throw err("path_forbidden", { path: f.path, reason: "contém dados do app ou credenciais" });
     }
     for (const pattern of p.exec.allow) {
       const first = pattern.trim().split(/\s+/)[0] ?? "";

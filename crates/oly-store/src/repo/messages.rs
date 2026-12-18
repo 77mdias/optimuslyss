@@ -27,6 +27,10 @@ pub struct MessageBody {
     /// low_gain}` of a compaction; the summary is `text`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction: Option<serde_json::Value>,
+    /// Agent messages: the task ended tainted (A-01). The next turns replay this
+    /// content, so they start tainted too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tainted: Option<bool>,
 }
 
 impl MessageBody {
@@ -38,6 +42,7 @@ impl MessageBody {
             turn: None,
             rounds: None,
             compaction: None,
+            tainted: None,
         }
     }
 }
