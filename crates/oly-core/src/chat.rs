@@ -489,8 +489,35 @@ impl Core {
         let (client, _) = self.client(p).await?;
         let agent = self.agent_row(&sent.agent_id).await?;
         let history = self.history(&sent.thread_id, &sent.message_id).await?;
-        let inputs = self.prompt_inputs(&agent, history, &sent.text).await?;
+        let inputs = self
+            .prompt_inputs(&agent, &sent.thread_id, history, &sent.text)
+            .await?;
         let built = context::build(&inputs);
+        // The system stays as built until the instructions change, so the
+        // provider's prompt cache keeps working (SRS §10.1).
+        if inputs.snapshot.as_ref() != Some(&built.snapshot)
+            && let Ok(v) = serde_json::to_value(&built.snapshot)
+        {
+            let thread = sent.thread_id.clone();
+            self.store
+                .write(move |tx| threads::context_set(tx, &thread, &v))
+                .await
+                .map_err(store_err)?;
+        }
+        let window = self
+            .catalog
+            .model_meta(p.vendor, &model.model_id)
+            .and_then(|m| m.context_window);
+        self.hub.publish(
+            "thread.context",
+            now_iso(),
+            EventData::ThreadContext(oly_domain::events::ThreadContext {
+                thread_id: sent.thread_id.clone(),
+                used_tokens: built.tokens,
+                window,
+                compacted_message_id: None,
+            }),
+        );
         let max_output_tokens = self
             .catalog
             .model_meta(p.vendor, &model.model_id)
@@ -605,6 +632,7 @@ impl Core {
     async fn prompt_inputs(
         &self,
         agent: &agents::AgentRow,
+        thread_id: &str,
         history: Vec<ChatMessage>,
         user_text: &str,
     ) -> Result<PromptInputs, ApiError> {
@@ -613,13 +641,15 @@ impl Core {
             agent.memory_budget_tokens,
             user_text.to_owned(),
         );
-        let (instructions, core, recall) = self
+        let thread = thread_id.to_owned();
+        let (instructions, core, recall, snapshot) = self
             .store
             .read(move |c| {
+                let snapshot = threads::context_get(c, &thread)?;
                 let instructions = agents::confirmed_instructions(c, &id)?;
                 let (core, _) = oly_store::repo::memory::core_for_prompt(c, &id, budget)?;
                 let hits = oly_store::repo::memory::search(c, &id, &text, None, 10)?;
-                Ok((instructions, core, hits.items))
+                Ok((instructions, core, hits.items, snapshot))
             })
             .await
             .map_err(store_err)?;
@@ -650,9 +680,8 @@ impl Core {
             instructions,
             core: core.iter().map(prompt).collect(),
             recall,
-            // shortcut: no `threads.context` yet, so the system is rebuilt every
-            // turn with the current memories (correct, loses the prompt cache).
-            snapshot: None,
+            // A snapshot of another version is ignored: the system is rebuilt.
+            snapshot: snapshot.and_then(|v| serde_json::from_value(v).ok()),
             summary: None,
             history,
             user_text: user_text.to_owned(),
