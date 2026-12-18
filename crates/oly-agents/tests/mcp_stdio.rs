@@ -366,4 +366,13 @@ async fn idle_processes_stop() {
     tokio::time::sleep(Duration::from_millis(900)).await;
     assert!(m.pids("fx").await.is_empty());
     assert_eq!(m.status("fx").state, McpState::Stopped);
+
+    // "Sempre": a pinned server is never stopped for idleness.
+    m.set_pinned("fx", true);
+    call(&m, &s, &a, "echo", json!({"text": "y"}))
+        .await
+        .expect("echo");
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert_eq!(m.pids("fx").await.len(), 1);
+    assert!(m.memory_mb("fx").await.is_some());
 }

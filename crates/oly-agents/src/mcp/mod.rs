@@ -229,6 +229,8 @@ struct Inner {
     /// (server id, agent id or `""` for the probe).
     sessions: Mutex<HashMap<(String, String), Slot>>,
     servers: Mutex<HashMap<String, ServerState>>,
+    /// Servers started "always": their processes are never stopped for idleness.
+    pinned: Mutex<std::collections::HashSet<String>>,
 }
 
 /// One (server, agent) pair; the async lock serializes its start and listing.
@@ -268,6 +270,7 @@ impl McpManager {
             deps,
             sessions: Mutex::default(),
             servers: Mutex::default(),
+            pinned: Mutex::default(),
         });
         let weak = Arc::downgrade(&inner);
         let tick = (inner.deps.limits.idle / 10).max(Duration::from_millis(50));
@@ -367,6 +370,37 @@ impl McpManager {
         }
         self.inner
             .set_state(server_id, McpState::Stopped, None, None);
+    }
+
+    /// "Sempre" (start mode `always`): the server's processes stay up while the
+    /// app runs; `false` returns it to the idle stop.
+    pub fn set_pinned(&self, server_id: &str, pinned: bool) {
+        let mut set = lock(&self.inner.pinned);
+        if pinned {
+            set.insert(server_id.to_owned());
+        } else {
+            set.remove(server_id);
+        }
+    }
+
+    /// Resident memory of the server's processes, in MiB (Linux; `None` elsewhere
+    /// or when nothing runs).
+    #[allow(clippy::disallowed_methods)] // `/proc` of our own children, never an agent's path (A-05)
+    pub async fn memory_mb(&self, server_id: &str) -> Option<u32> {
+        let pids = self.pids(server_id).await;
+        if pids.is_empty() || !cfg!(target_os = "linux") {
+            return None;
+        }
+        let kib: u64 = pids
+            .iter()
+            .filter_map(|pid| std::fs::read_to_string(format!("/proc/{pid}/status")).ok())
+            .filter_map(|s| {
+                s.lines()
+                    .find_map(|l| l.strip_prefix("VmRSS:"))
+                    .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+            })
+            .sum();
+        Some(u32::try_from(kib / 1024).unwrap_or(u32::MAX))
     }
 
     /// "Iniciar de novo": forgets the crashes of a failed server.
@@ -889,6 +923,9 @@ async fn reaper(inner: Weak<Inner>, tick: Duration) {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         for ((server_id, agent_id), slot) in slots {
+            if lock(&inner.pinned).contains(&server_id) {
+                continue;
+            }
             // A busy slot is in use: not idle.
             let Ok(mut guard) = slot.try_lock() else {
                 continue;

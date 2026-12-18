@@ -904,32 +904,9 @@ impl CoreToolHost {
         cancel: &CancellationToken,
     ) -> (ToolOutput, Option<Value>) {
         let t = &self.mcp_tools[tool];
-        let rules = match self.rules().await {
-            Ok(r) => r,
+        let scope = match self.core.agent_scope(&t.server.id, &self.agent_id).await {
+            Ok(s) => s,
             Err(e) => return (refusal(&e.code), None),
-        };
-        let state_dir = self
-            .core
-            .data_dir
-            .join("mcp")
-            .join(&t.server.id)
-            .join(&self.agent_id);
-        if std::fs::create_dir_all(&state_dir).is_err() {
-            return (refusal("internal"), None);
-        }
-        let folders = std::iter::once((self.work_dir.clone(), true))
-            .chain(
-                rules
-                    .folders
-                    .iter()
-                    .filter(|f| f.read)
-                    .map(|f| (f.path.clone(), f.write)),
-            )
-            .collect();
-        let scope = oly_agents::mcp::AgentScope {
-            agent_id: Some(self.agent_id.clone()),
-            folders,
-            state_dir,
         };
         let start = Instant::now();
         let prov = Provenance::Mcp(format!("{}/{}", t.server_name, t.def.name));
@@ -1772,6 +1749,43 @@ mod tests {
             .await;
         assert_eq!(outs[0].text, "error: approval_limit");
         assert!(h.work_dir.join("a.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn a_granted_root_still_keeps_the_deny_list() {
+        let t = TestCore::start().await;
+        let h = host(&t).await;
+        t.host.answer.store(true, Ordering::SeqCst);
+        let root = crate::grants::FolderInput {
+            path: "/".into(),
+            read: true,
+            write: false,
+        };
+        let input = crate::grants::GrantsInput {
+            folders: vec![root],
+            exec_enabled: false,
+            exec_allow: vec![],
+            confirm: Default::default(),
+            keep_rules: vec![],
+        };
+        t.core
+            .agent_grants_put(&h.agent_id, input)
+            .await
+            .expect("root read-only");
+        let db = t.dir.join("oly.db");
+        let cancel = CancellationToken::new();
+        let outs = h
+            .call_batch(
+                &[call("1", "fs_read", json!({"path": db.to_string_lossy()}))],
+                TurnFlags::default(),
+                &cancel,
+            )
+            .await;
+        assert!(outs[0].is_error, "{}", outs[0].text);
+        assert!(
+            !outs[0].text.contains("SQLite"),
+            "the database never reaches the model"
+        );
     }
 
     #[tokio::test]

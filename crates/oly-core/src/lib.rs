@@ -197,6 +197,9 @@ impl Core {
             mcp: std::sync::OnceLock::new(),
         });
         let _ = core.mcp.set(mcp::manager(Arc::downgrade(&core)));
+        // Servers started "always" come up once the vault opens (here or on unlock).
+        let c = core.clone();
+        tokio::spawn(async move { c.start_always().await });
         core.sync_secrets().await;
         audit::spawn_prune(&core);
         util::spawn_memory_report();
@@ -262,6 +265,7 @@ impl Core {
     pub async fn vault_unlock(&self, password: String) -> Result<VaultStatus, ApiError> {
         if self.vault.unlock(SecretValue::new(password)).await? {
             self.vault_changed().await;
+            self.start_always().await;
         }
         Ok(self.vault.status())
     }

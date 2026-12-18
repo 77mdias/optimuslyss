@@ -226,10 +226,9 @@ impl Core {
         if !real.is_dir() {
             return Err(ApiError::new("path_not_found").with_param("path", visible(&f.path)));
         }
-        if deny
-            .iter()
-            .any(|d| real.starts_with(d) || d.starts_with(&real))
-        {
+        // Inside a denied path. A folder that only contains one (home, /) may be
+        // granted: the policy still denies those paths on every access.
+        if deny.iter().any(|d| real.starts_with(d)) {
             return Err(forbidden(if pt {
                 "contém dados do app ou credenciais"
             } else {
@@ -481,6 +480,25 @@ mod tests {
         };
         assert_eq!(
             c.agent_grants_put(&id, input(vec![root]))
+                .await
+                .unwrap_err()
+                .code,
+            "path_forbidden"
+        );
+        // Read-only on the root is allowed: the deny list still applies per access.
+        let root_ro = FolderInput {
+            path: "/".into(),
+            read: true,
+            write: false,
+        };
+        assert!(c.agent_grants_put(&id, input(vec![root_ro])).await.is_ok());
+        let inside = FolderInput {
+            path: t.dir.join("agents").to_string_lossy().into(),
+            read: true,
+            write: false,
+        };
+        assert_eq!(
+            c.agent_grants_put(&id, input(vec![inside]))
                 .await
                 .unwrap_err()
                 .code,

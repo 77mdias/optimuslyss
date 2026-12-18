@@ -347,7 +347,7 @@ fn server(v: ServerView) -> McpServer {
         attempt: v.status.attempt,
         last_error: v.status.last_error,
         processes: v.processes,
-        memory_mb: None,
+        memory_mb: v.memory_mb,
         tools_count: v.tools_count,
         tools_listed_at: v.row.tools_listed_at.clone(),
         agent_ids: v.agent_ids,
