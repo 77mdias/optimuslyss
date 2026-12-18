@@ -103,3 +103,41 @@ pub fn exists(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
         |r| r.get(0),
     )
 }
+
+/// Ids of an agent's threads (archiving stops their running turns).
+pub fn ids_of_agent(conn: &Connection, agent_id: &str) -> rusqlite::Result<Vec<String>> {
+    conn.prepare_cached("SELECT id FROM threads WHERE agent_id = ?1")?
+        .query_map([agent_id], |r| r.get(0))?
+        .collect()
+}
+
+/// `turn.model` of the newest message that has one, in any thread: the model
+/// the M2 migration gives the default agent (plan §3.1).
+pub fn last_model(conn: &Connection) -> rusqlite::Result<Option<ModelRef>> {
+    let model: Option<String> = conn
+        .query_row(
+            "SELECT json_extract(body, '$.turn.model') FROM messages
+             WHERE json_extract(body, '$.turn.model') IS NOT NULL
+             ORDER BY rowid DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            e => Err(e),
+        })?;
+    model.map(|m| from_json(0, &m)).transpose()
+}
+
+/// The thread's agent: `None` if the thread does not exist, `Some(None)` for
+/// an M1 thread without one (the default agent's).
+pub fn agent_of(conn: &Connection, id: &str) -> rusqlite::Result<Option<Option<String>>> {
+    conn.query_row("SELECT agent_id FROM threads WHERE id = ?1", [id], |r| {
+        r.get(0)
+    })
+    .map(Some)
+    .or_else(|e| match e {
+        rusqlite::Error::QueryReturnedNoRows => Ok(None),
+        e => Err(e),
+    })
+}

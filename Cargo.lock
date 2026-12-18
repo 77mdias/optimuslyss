@@ -2937,6 +2937,7 @@ version = "0.0.0"
 name = "oly-core"
 version = "0.0.0"
 dependencies = [
+ "base64 0.23.1",
  "futures-util",
  "getrandom 0.4.3",
  "image",
@@ -2948,11 +2949,14 @@ dependencies = [
  "oly-store",
  "rusqlite",
  "rustix",
+ "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "unicode-segmentation",
  "url",
  "zeroize",
 ]

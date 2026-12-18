@@ -35,6 +35,22 @@ pub(crate) struct Running {
     partial: Arc<Mutex<(String, String)>>,
 }
 
+impl Core {
+    /// Cancels the running turns of these threads (archiving an agent).
+    pub(crate) fn cancel_turns_of(&self, threads: &std::collections::HashSet<String>) {
+        for r in self
+            .turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+        {
+            if threads.contains(&r.thread_id) {
+                r.token.cancel();
+            }
+        }
+    }
+}
+
 /// `max_tokens` when the catalog has none for the model (plan §4: always sent).
 const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 8_192;
 
@@ -51,9 +67,49 @@ impl Core {
         model: ModelRef,
         reasoning: Option<ReasoningEffort>,
     ) -> Result<Sent, ApiError> {
+        self.chat_send_with(thread_id, None, text, Some(model), reasoning)
+            .await
+    }
+
+    /// `chat.send` (M2): a new thread belongs to `agent_id` (the default agent
+    /// when `None`); an existing one keeps its agent, and naming another is
+    /// `agent_mismatch` (C-24). No model: the agent's default, else `agent_no_model`.
+    pub async fn chat_send_with(
+        self: &Arc<Self>,
+        thread_id: Option<String>,
+        agent_id: Option<String>,
+        text: String,
+        model: Option<ModelRef>,
+        reasoning: Option<ReasoningEffort>,
+    ) -> Result<Sent, ApiError> {
         if text.trim().is_empty() || text.chars().count() > MAX_TEXT {
             return Err(ApiError::new("invalid_params").with_param("field", "text"));
         }
+        let agent_id = match &thread_id {
+            Some(t) => {
+                let t = t.clone();
+                let owner = self
+                    .store
+                    .read(move |c| threads::agent_of(c, &t))
+                    .await
+                    .map_err(store_err)?
+                    .ok_or_else(thread_not_found)?
+                    .unwrap_or_else(|| agents::DEFAULT_ID.to_owned());
+                if agent_id.as_ref().is_some_and(|a| *a != owner) {
+                    return Err(ApiError::new("agent_mismatch"));
+                }
+                owner
+            }
+            None => agent_id.unwrap_or_else(|| agents::DEFAULT_ID.to_owned()),
+        };
+        let agent = self.agent_row(&agent_id).await?;
+        if agent.archived_at.is_some() {
+            return Err(ApiError::new("agent_archived"));
+        }
+        let model = model
+            .or(agent.model)
+            .ok_or_else(|| ApiError::new("agent_no_model"))?;
+        let reasoning = reasoning.or(agent.reasoning);
         // A known key pasted into the chat is neither stored nor sent to a model (req. 8).
         let text = self.redactor.redact(&text);
         let saved_text = text.clone();
@@ -97,7 +153,7 @@ impl Core {
             self.store
                 .write(move |tx| {
                     if new_thread {
-                        threads::create(tx, &thr, agents::DEFAULT_ID)?;
+                        threads::create(tx, &thr, &agent_id)?;
                     } else {
                         let exists: bool = tx.query_row(
                             "SELECT EXISTS (SELECT 1 FROM threads WHERE id = ?1)",

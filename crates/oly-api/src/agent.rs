@@ -6,23 +6,14 @@ use oly_domain::{ModelRef, ReasoningEffort};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
+use oly_core::agents::{AgentView, Icon, InstructionsView, ProfileInput};
+
 use crate::{ApiError, CallContext};
 
 /// Commands of this module still answering `not_implemented` (the slice that
 /// builds one deletes its line; `tests.rs` checks every other command has a body).
 #[cfg(test)]
 pub(crate) const PENDING: &[&str] = &[
-    "agent.list",
-    "agent.get",
-    "agent.create",
-    "agent.update",
-    "agent.duplicate",
-    "agent.archive",
-    "agent.unarchive",
-    "agent.icon_upload",
-    "agent.icon_image",
-    "agent.instructions_get",
-    "agent.instructions_put",
     "agent.grants_get",
     "agent.grants_put",
     "agent.mcp_get",
@@ -317,74 +308,109 @@ pub struct AgentMcpSetParams {
 }
 
 /// `agent.list`.
-pub async fn agent_list(_ctx: &CallContext, _p: AgentListParams) -> Result<AgentList, ApiError> {
-    Err(ApiError::not_implemented())
+pub async fn agent_list(ctx: &CallContext, p: AgentListParams) -> Result<AgentList, ApiError> {
+    let agents = ctx.core.agent_list(p.include_archived).await?;
+    Ok(AgentList {
+        agents: agents.into_iter().map(agent).collect(),
+    })
 }
 
 /// `agent.get`.
-pub async fn agent_get(_ctx: &CallContext, _p: AgentRef) -> Result<Agent, ApiError> {
-    Err(ApiError::not_implemented())
+pub async fn agent_get(ctx: &CallContext, p: AgentRef) -> Result<Agent, ApiError> {
+    ctx.core.agent_get(&p.agent_id).await.map(agent)
 }
 
 /// `agent.create`.
-pub async fn agent_create(_ctx: &CallContext, _p: AgentCreateParams) -> Result<Agent, ApiError> {
-    Err(ApiError::not_implemented())
+pub async fn agent_create(ctx: &CallContext, p: AgentCreateParams) -> Result<Agent, ApiError> {
+    let input = ProfileInput {
+        name: p.name,
+        role: p.role,
+        description: p.description,
+        icon: icon_in(p.icon),
+        model: p.model,
+        reasoning: p.reasoning,
+        memory_budget_tokens: None,
+    };
+    ctx.core.agent_create(input).await.map(agent)
 }
 
 /// `agent.update`.
-pub async fn agent_update(_ctx: &CallContext, _p: AgentUpdateParams) -> Result<Agent, ApiError> {
-    Err(ApiError::not_implemented())
+pub async fn agent_update(ctx: &CallContext, p: AgentUpdateParams) -> Result<Agent, ApiError> {
+    let input = ProfileInput {
+        name: p.name,
+        role: p.role,
+        description: p.description,
+        icon: icon_in(p.icon),
+        model: p.model,
+        reasoning: p.reasoning,
+        memory_budget_tokens: Some(p.memory_budget_tokens),
+    };
+    ctx.core.agent_update(&p.agent_id, input).await.map(agent)
 }
 
 /// `agent.duplicate`.
-pub async fn agent_duplicate(
-    _ctx: &CallContext,
-    _p: AgentRef,
-) -> Result<AgentDuplicated, ApiError> {
-    Err(ApiError::not_implemented())
+pub async fn agent_duplicate(ctx: &CallContext, p: AgentRef) -> Result<AgentDuplicated, ApiError> {
+    let (a, grants_skipped) = ctx.core.agent_duplicate(&p.agent_id).await?;
+    Ok(AgentDuplicated {
+        agent: agent(a),
+        grants_skipped,
+    })
 }
 
 /// `agent.archive`: stops its running turn; `agent_last_active` for the last
 /// active agent. Nothing is deleted (deleting for good comes with `instance.wipe`, M8).
-pub async fn agent_archive(_ctx: &CallContext, _p: AgentRef) -> Result<Agent, ApiError> {
-    Err(ApiError::not_implemented())
+pub async fn agent_archive(ctx: &CallContext, p: AgentRef) -> Result<Agent, ApiError> {
+    ctx.core
+        .agent_set_archived(&p.agent_id, true)
+        .await
+        .map(agent)
 }
 
 /// `agent.unarchive`.
-pub async fn agent_unarchive(_ctx: &CallContext, _p: AgentRef) -> Result<Agent, ApiError> {
-    Err(ApiError::not_implemented())
+pub async fn agent_unarchive(ctx: &CallContext, p: AgentRef) -> Result<Agent, ApiError> {
+    ctx.core
+        .agent_set_archived(&p.agent_id, false)
+        .await
+        .map(agent)
 }
 
 /// `agent.icon_upload`: `avatar_invalid` for a bad type, size or image.
 pub async fn agent_icon_upload(
-    _ctx: &CallContext,
-    _p: AgentIconUploadParams,
+    ctx: &CallContext,
+    p: AgentIconUploadParams,
 ) -> Result<Agent, ApiError> {
-    Err(ApiError::not_implemented())
+    ctx.core
+        .agent_icon_upload(&p.agent_id, &p.image_base64)
+        .await
+        .map(agent)
 }
 
 /// `agent.icon_image`: the uploaded image; `not_found` without one.
-pub async fn agent_icon_image(
-    _ctx: &CallContext,
-    _p: AgentRef,
-) -> Result<AgentIconImage, ApiError> {
-    Err(ApiError::not_implemented())
+pub async fn agent_icon_image(ctx: &CallContext, p: AgentRef) -> Result<AgentIconImage, ApiError> {
+    let (data_url, version) = ctx.core.agent_icon_image(&p.agent_id).await?;
+    Ok(AgentIconImage { data_url, version })
 }
 
 /// `agent.instructions_get`.
 pub async fn agent_instructions_get(
-    _ctx: &CallContext,
-    _p: AgentRef,
+    ctx: &CallContext,
+    p: AgentRef,
 ) -> Result<Instructions, ApiError> {
-    Err(ApiError::not_implemented())
+    ctx.core
+        .agent_instructions_get(&p.agent_id)
+        .await
+        .map(instructions)
 }
 
 /// `agent.instructions_put`.
 pub async fn agent_instructions_put(
-    _ctx: &CallContext,
-    _p: InstructionsPutParams,
+    ctx: &CallContext,
+    p: InstructionsPutParams,
 ) -> Result<Instructions, ApiError> {
-    Err(ApiError::not_implemented())
+    ctx.core
+        .agent_instructions_put(&p.agent_id, p.text, &p.base_sha256)
+        .await
+        .map(instructions)
 }
 
 /// `agent.grants_get`.
@@ -411,4 +437,52 @@ pub async fn agent_mcp_set(
     _p: AgentMcpSetParams,
 ) -> Result<AgentMcp, ApiError> {
     Err(ApiError::not_implemented())
+}
+
+fn icon_in(icon: AgentIcon) -> Icon {
+    match icon {
+        AgentIcon::Preset { id, color } => Icon::Preset { id, color },
+        AgentIcon::Emoji { value } => Icon::Emoji { value },
+        AgentIcon::Image { version } => Icon::Image { version },
+    }
+}
+
+fn icon_out(icon: Icon) -> AgentIcon {
+    match icon {
+        Icon::Preset { id, color } => AgentIcon::Preset { id, color },
+        Icon::Emoji { value } => AgentIcon::Emoji { value },
+        Icon::Image { version } => AgentIcon::Image { version },
+    }
+}
+
+fn agent(a: AgentView) -> Agent {
+    Agent {
+        id: a.id,
+        name: a.name,
+        role: a.role,
+        description: a.description,
+        icon: icon_out(a.icon),
+        model: a.model,
+        reasoning: a.reasoning,
+        memory_budget_tokens: a.memory_budget_tokens,
+        workdir: a.workdir,
+        is_default: a.is_default,
+        archived_at: a.archived_at,
+        pending_approvals: a.pending_approvals,
+        created_at: a.created_at,
+        updated_at: a.updated_at,
+    }
+}
+
+fn instructions(i: InstructionsView) -> Instructions {
+    Instructions {
+        agent_id: i.agent_id,
+        path: i.path,
+        text: i.text,
+        sha256: i.sha256,
+        needs_review: i.needs_review,
+        tokens: i.tokens,
+        tokens_exact: false,
+        window: i.window,
+    }
 }

@@ -7,13 +7,7 @@ use specta::Type;
 use crate::{ApiError, CallContext, Empty};
 
 #[cfg(test)]
-pub(crate) const PENDING: &[&str] = &[
-    "audit.query",
-    "audit.verify",
-    "audit.export",
-    "settings.get",
-    "settings.update",
-];
+pub(crate) const PENDING: &[&str] = &["audit.query", "audit.verify", "audit.export"];
 
 /// SRS §5 `audit_log.decision`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -151,12 +145,26 @@ pub async fn audit_export(
 }
 
 /// `settings.get`.
-pub async fn settings_get(_ctx: &CallContext, _p: Empty) -> Result<Settings, ApiError> {
-    Err(ApiError::not_implemented())
+pub async fn settings_get(ctx: &CallContext, _p: Empty) -> Result<Settings, ApiError> {
+    let s = ctx.core.settings_get().await?;
+    Ok(Settings {
+        utility_model: s.utility_model,
+        audit_retention_days: s.audit_retention_days,
+    })
 }
 
 /// `settings.update`: the whole object. `invalid_params` for a CLI provider or
 /// a retention out of range.
-pub async fn settings_update(_ctx: &CallContext, _p: Settings) -> Result<Settings, ApiError> {
-    Err(ApiError::not_implemented())
+pub async fn settings_update(ctx: &CallContext, p: Settings) -> Result<Settings, ApiError> {
+    let s = ctx
+        .core
+        .settings_update(oly_core::app::AppSettings {
+            utility_model: p.utility_model,
+            audit_retention_days: p.audit_retention_days,
+        })
+        .await?;
+    Ok(Settings {
+        utility_model: s.utility_model,
+        audit_retention_days: s.audit_retention_days,
+    })
 }
