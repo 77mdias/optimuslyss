@@ -17,7 +17,7 @@ use crate::http::{self, Limits, err};
 use crate::sse::{SseEvent, SseParser};
 use crate::{
     FinishReason, ModelProvider, ProviderError, ProviderErrorKind, ProviderEvent, RemoteModel,
-    TurnRequest, anthropic, gemini, openai,
+    ToolCall, TurnRequest, WireState, anthropic, gemini, openai,
 };
 
 /// `max_tokens` when the catalog has none for the model (plan §4: always sent).
@@ -356,6 +356,53 @@ pub(crate) fn count(n: u64) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
+/// `call_<ULID>` (48-bit milliseconds + 80 random bits, Crockford base32) for a
+/// call the vendor sent without an id; unique across turns. Same scheme as
+/// `oly_core::new_id`, which this crate cannot depend on.
+pub(crate) fn call_id() -> String {
+    const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        & ((1 << 48) - 1);
+    let mut rand = [0u8; 16];
+    getrandom::fill(&mut rand[6..]).expect("OS random source");
+    let mut n = (ms << 80) | u128::from_be_bytes(rand);
+    let mut out = [0u8; 26];
+    for c in out.iter_mut().rev() {
+        *c = ALPHABET[(n & 31) as usize];
+        n >>= 5;
+    }
+    format!("call_{}", String::from_utf8_lossy(&out))
+}
+
+/// Tool arguments as the model wrote them: a JSON object, or the raw text.
+/// Nothing at all means no arguments (Anthropic streams `""` for an empty input).
+pub(crate) fn tool_input(raw: &str) -> Result<Value, String> {
+    if raw.trim().is_empty() {
+        return Ok(Value::Object(Default::default()));
+    }
+    match serde_json::from_str::<Value>(raw) {
+        Ok(v) if v.is_object() => Ok(v),
+        _ => Err(raw.to_owned()),
+    }
+}
+
+/// Arguments to send back with a past call. Invalid ones go back as `{}`: the
+/// vendors want an object there (Ollama answers 400 to unparsable arguments in
+/// the history), and the call's result already says `invalid_tool_arguments`.
+pub(crate) fn sent_input(c: &ToolCall) -> Value {
+    c.input
+        .clone()
+        .unwrap_or_else(|_| Value::Object(Default::default()))
+}
+
+/// The state's data when `wire` produced it; another wire format's state is dropped.
+pub(crate) fn own_state<'a>(wire: &str, s: &'a Option<WireState>) -> Option<&'a Value> {
+    s.as_ref().filter(|s| s.wire == wire).map(|s| &s.data)
+}
+
 pub(crate) fn parse_json(data: &str) -> Result<Value, ProviderError> {
     serde_json::from_str(data).map_err(|_| {
         err(
@@ -532,6 +579,22 @@ mod tests {
             b,
             json!({"model": "m", "generationConfig": {"maxOutputTokens": 10, "thinkingConfig": {"thinkingLevel": "low"}}})
         );
+    }
+
+    #[test]
+    fn call_ids_are_ulids_and_unique() {
+        let (a, b) = (call_id(), call_id());
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 5 + 26);
+        assert!(a.starts_with("call_"));
+    }
+
+    #[test]
+    fn tool_input_keeps_raw_text_when_not_an_object() {
+        assert_eq!(tool_input(""), Ok(json!({})));
+        assert_eq!(tool_input(r#"{"a":1}"#), Ok(json!({"a": 1})));
+        assert_eq!(tool_input("{\"a\":"), Err("{\"a\":".into()));
+        assert_eq!(tool_input("[1]"), Err("[1]".into()));
     }
 
     #[test]

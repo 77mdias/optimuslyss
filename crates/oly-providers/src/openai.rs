@@ -2,14 +2,21 @@
 //! OpenRouter, Ollama, LM Studio and any compatible endpoint (ADR-09, D10).
 //! Fields checked on 2026-12-16 against developers.openai.com (chat completions
 //! create + streaming events), openrouter.ai/docs (streaming, reasoning tokens),
-//! the Ollama OpenAI compatibility source and lmstudio.ai/docs.
+//! the Ollama OpenAI compatibility source and lmstudio.ai/docs. Tools checked on
+//! 2026-12-17 against developers.openai.com (chat completions create, streaming
+//! events `delta.tool_calls`), openrouter.ai/docs (tool calling, reasoning tokens
+//! `reasoning_details`) and a live Ollama 0.20.2 capture.
 
 use oly_domain::TokenUsage;
 use serde_json::{Value, json};
 
-use crate::provider::{Decoder, count, stream_error};
+use crate::provider::{Decoder, call_id, count, own_state, sent_input, stream_error, tool_input};
 use crate::sse::SseEvent;
-use crate::{FinishReason, ProviderError, ProviderEvent, RemoteModel, Role, TurnRequest};
+use crate::{
+    FinishReason, ProviderError, ProviderEvent, RemoteModel, Role, ToolCall, TurnRequest, WireState,
+};
+
+const WIRE: &str = "openai";
 
 /// `max_tokens_field`: OpenAI and OpenRouter deprecated `max_tokens` (rejected by
 /// o-series models) for `max_completion_tokens`; LM Studio only documents `max_tokens`.
@@ -19,25 +26,134 @@ pub(crate) fn body(req: &TurnRequest, max_tokens_field: &str, max_tokens: u32) -
         messages.push(json!({"role": "system", "content": s}));
     }
     for m in &req.messages {
-        let role = match m.role {
-            Role::User => "user",
-            Role::Assistant => "assistant",
-        };
-        messages.push(json!({"role": role, "content": m.text}));
+        match m.role {
+            Role::User => {
+                // One `role: "tool"` message per result, right after the calls.
+                for r in &m.tool_results {
+                    messages.push(
+                        json!({"role": "tool", "tool_call_id": r.call_id, "content": r.output}),
+                    );
+                }
+                if m.tool_results.is_empty() || !m.text.is_empty() {
+                    messages.push(json!({"role": "user", "content": m.text}));
+                }
+            }
+            Role::Assistant => {
+                let mut msg = json!({"role": "assistant", "content": m.text});
+                if !m.tool_calls.is_empty() {
+                    msg["tool_calls"] = m
+                        .tool_calls
+                        .iter()
+                        .map(|c| {
+                            json!({"id": c.id, "type": "function",
+                                "function": {"name": c.name, "arguments": sent_input(c).to_string()}})
+                        })
+                        .collect();
+                    if m.text.is_empty() {
+                        msg["content"] = Value::Null;
+                    }
+                }
+                if let Some(d) = own_state(WIRE, &m.state).and_then(|d| d.get("reasoning_details"))
+                {
+                    msg["reasoning_details"] = d.clone();
+                }
+                messages.push(msg);
+            }
+        }
     }
-    json!({
+    let mut b = json!({
         "model": req.model,
         "messages": messages,
         "stream": true,
         // OpenRouter always sends usage and ignores this; the others need it.
         "stream_options": {"include_usage": true},
         max_tokens_field: max_tokens,
-    })
+    });
+    if !req.tools.is_empty() {
+        b["tools"] = req
+            .tools
+            .iter()
+            .map(|t| {
+                json!({"type": "function", "function":
+                    {"name": t.name, "description": t.description, "parameters": t.input_schema}})
+            })
+            .collect();
+    }
+    b
+}
+
+/// A tool call being streamed: `delta.tool_calls[i]` pieces joined by `index`.
+struct Pending {
+    index: u64,
+    id: String,
+    name: String,
+    args: String,
 }
 
 #[derive(Default)]
 pub(crate) struct ChatDecoder {
     finish: Option<FinishReason>,
+    calls: Vec<Pending>,
+    called: bool,
+    /// OpenRouter `reasoning_details`, sent back with the assistant message
+    /// (required for signed reasoning during tool use).
+    details: Vec<Value>,
+}
+
+impl ChatDecoder {
+    fn flush_calls(&mut self, out: &mut Vec<ProviderEvent>) {
+        for c in self.calls.drain(..) {
+            self.called = true;
+            out.push(ProviderEvent::ToolCall(ToolCall {
+                id: if c.id.is_empty() { call_id() } else { c.id },
+                name: c.name,
+                input: tool_input(&c.args),
+                state: None,
+            }));
+        }
+    }
+
+    /// Calls still pending, the reasoning state, then the finish.
+    fn close(&mut self, finish: FinishReason, out: &mut Vec<ProviderEvent>) {
+        self.flush_calls(out);
+        if !self.details.is_empty() {
+            out.push(ProviderEvent::State(WireState {
+                wire: WIRE.into(),
+                data: json!({"reasoning_details": std::mem::take(&mut self.details)}),
+            }));
+        }
+        out.push(ProviderEvent::Finish(match finish {
+            FinishReason::EndTurn if self.called => FinishReason::ToolUse,
+            f => f,
+        }));
+    }
+
+    /// Streamed entries with the same `index` are pieces of one entry
+    /// ("built by concatenating all chunks in order").
+    fn add_details(&mut self, list: &[Value]) {
+        for d in list {
+            match self.details.last_mut() {
+                Some(last)
+                    if last.get("index").is_some()
+                        && last["index"] == d["index"]
+                        && last["type"] == d["type"] =>
+                {
+                    for (k, v) in d.as_object().into_iter().flatten() {
+                        match (&mut last[k], v) {
+                            (Value::String(a), Value::String(b))
+                                if matches!(k.as_str(), "text" | "summary" | "data") =>
+                            {
+                                a.push_str(b)
+                            }
+                            (_, Value::Null) => {}
+                            (a, b) => *a = b.clone(),
+                        }
+                    }
+                }
+                _ => self.details.push(d.clone()),
+            }
+        }
+    }
 }
 
 impl Decoder for ChatDecoder {
@@ -47,9 +163,8 @@ impl Decoder for ChatDecoder {
         out: &mut Vec<ProviderEvent>,
     ) -> Result<bool, ProviderError> {
         if ev.data == "[DONE]" {
-            out.push(ProviderEvent::Finish(
-                self.finish.take().unwrap_or(FinishReason::EndTurn),
-            ));
+            let f = self.finish.take().unwrap_or(FinishReason::EndTurn);
+            self.close(f, out);
             return Ok(true);
         }
         let v: Value = crate::provider::parse_json(&ev.data)?;
@@ -69,9 +184,38 @@ impl Decoder for ChatDecoder {
             if let Some(t) = delta["content"].as_str().filter(|t| !t.is_empty()) {
                 out.push(ProviderEvent::TextDelta(t.to_owned()));
             }
+            if let Some(list) = delta["reasoning_details"].as_array() {
+                self.add_details(list);
+            }
+            for tc in delta["tool_calls"].as_array().into_iter().flatten() {
+                let index = tc["index"].as_u64().unwrap_or(0);
+                let c = match self.calls.iter().position(|c| c.index == index) {
+                    Some(i) => &mut self.calls[i],
+                    None => {
+                        self.calls.push(Pending {
+                            index,
+                            id: String::new(),
+                            name: String::new(),
+                            args: String::new(),
+                        });
+                        self.calls.last_mut().expect("just pushed")
+                    }
+                };
+                let f = &tc["function"];
+                // Some servers repeat `id` and `name` in every piece: keep the first.
+                if let (true, Some(id)) = (c.id.is_empty(), tc["id"].as_str()) {
+                    c.id = id.to_owned();
+                }
+                if let (true, Some(n)) = (c.name.is_empty(), f["name"].as_str()) {
+                    c.name = n.to_owned();
+                }
+                c.args.push_str(f["arguments"].as_str().unwrap_or_default());
+            }
             if let Some(r) = choice["finish_reason"].as_str() {
+                self.flush_calls(out);
                 self.finish = Some(match r {
                     "stop" => FinishReason::EndTurn,
+                    "tool_calls" => FinishReason::ToolUse,
                     "length" => FinishReason::MaxTokens,
                     "content_filter" => FinishReason::ContentFilter,
                     other => FinishReason::Other(other.to_owned()),
@@ -88,7 +232,7 @@ impl Decoder for ChatDecoder {
         // The answer is complete once a finish reason came, even if the body ends
         // before `[DONE]` (only the usage chunk may be missing).
         let f = self.finish.take().ok_or_else(crate::provider::cut_short)?;
-        out.push(ProviderEvent::Finish(f));
+        self.close(f, out);
         Ok(())
     }
 }

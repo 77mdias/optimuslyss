@@ -2994,6 +2994,7 @@ version = "0.0.0"
 dependencies = [
  "futures-core",
  "futures-util",
+ "getrandom 0.4.3",
  "oly-domain",
  "reqwest 0.12.28",
  "rustls",
