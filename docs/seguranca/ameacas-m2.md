@@ -261,8 +261,8 @@ O QA (`argus-qualidade`) e o revisor (`sage-revisao`) cobram cada item; os requi
 6. O resumo da compactação herda a confiança do que resumiu (A-03).
 7. `AGENTS.md` fora da área gravável do agente; mudança externa exige revisão antes de valer (A-04).
 8. `fs_*` só por `cap-std` relativo à raiz, `O_NOFOLLOW` + `fstat` (só arquivo regular), escrita por temporário + `rename`, sem escrita no lugar com `nlink > 1`, limites de tamanho e de varredura (A-05).
-9. Lista de negação aplicada depois da resolução, com a pasta da instância e os caminhos de credencial da A-05 (A-05).
-10. Caminhos protegidos (`.git/hooks`, `.git/config`, `.envrc`, `.vscode`, `.mcp.json`, `.claude`, `.codex`, `AGENTS.md`, `CLAUDE.md`, `package.json`) pedem aprovação para escrita (A-06).
+9. Lista de negação aplicada depois da resolução, com a pasta da instância e os caminhos de credencial da A-05 (A-05). Pasta que contém um caminho negado não é liberada nem para leitura, porque o Landlock não recorta um caminho de dentro da pasta; a checagem se repete a cada uso.
+10. Caminhos protegidos (`.git` inteiro, `.envrc`, `.vscode`, `.mcp.json`, `.claude`, `.codex`, `AGENTS.md`, `CLAUDE.md`, `package.json`) pedem aprovação para escrita (A-06).
 11. Windows: ADS, nomes reservados, ponto/espaço final, nomes 8.3, `\\?\`, `\\.\` e UNC recusados; pontos de reanálise recusados; caminho final conferido pelo *handle* (A-07).
 12. Um único caminho de criação de processo, pelo `oly-sandbox`; `Command` proibido fora dele por lint (A-08).
 13. `shell_run` sem shell implícito, ambiente limpo, sem terminal, descritores fechados, limites de tempo, saída, memória e processos; subreaper + `kill(-pgid)` + varredura no Linux, `KILL_ON_JOB_CLOSE` no Windows (A-08).

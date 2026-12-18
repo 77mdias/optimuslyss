@@ -231,6 +231,9 @@ const PROTECTED_FILES: &[&str] = &[
 /// Folders whose whole content is protected (A-06). `.husky` and `.githooks`
 /// are where `core.hooksPath` usually points; `git config` itself always asks.
 const PROTECTED_DIRS: &[&str] = &[
+    // Whole: `hooks` and `config`, and also `commondir`, which points git at
+    // another folder's `config`, and a `.git` file (`gitdir: ...`).
+    ".git",
     ".vscode",
     ".claude",
     ".codex",
@@ -542,17 +545,8 @@ fn is_protected(path: &Path) -> bool {
         })
         .collect();
     let is = |n: &String, list: &[&str]| list.iter().any(|p| n.eq_ignore_ascii_case(p));
-    let last = names.last();
-    // `.git/hooks/**`, `.git/config`, and the same under `.git/modules/<m>/`.
-    let git = names
-        .iter()
-        .position(|n| n == ".git")
-        .map(|i| &names[i + 1..]);
     names.iter().any(|n| is(n, PROTECTED_DIRS))
-        || last.is_some_and(|n| is(n, PROTECTED_FILES))
-        || git.is_some_and(|rest| {
-            rest.iter().any(|n| n == "hooks") || rest.last().is_some_and(|n| n == "config")
-        })
+        || names.last().is_some_and(|n| is(n, PROTECTED_FILES))
 }
 
 /// Program name as typed or resolved: file name, lowercase, without the

@@ -200,13 +200,9 @@ fn spawn_with(
 /// network (ABI >= 4; below that the filter closes it when there is no network).
 fn landlock_policy(policy: &SpawnPolicy) -> Policy {
     Policy {
-        read_exec: policy
-            .read_exec
-            .iter()
-            .chain(&policy.read_only)
-            .cloned()
-            .collect(),
+        read_exec: policy.read_exec.clone(),
         read_write: policy.read_write.clone(),
+        read_only: policy.read_only.clone(),
         tcp: Some(TcpAllow {
             bind: vec![],
             connect: if policy.network {

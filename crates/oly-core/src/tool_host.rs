@@ -21,7 +21,7 @@ use oly_domain::events::{
     EventData, StreamBatch, StreamDelta, StreamKind, ToolKind, ToolStatus, ToolStep,
 };
 use oly_domain::policy::{Approval, ApprovalAction, ApprovalStatus, RiskLevel, RiskReason};
-use oly_policy::{AgentRules, AlwaysRule, Decision, FolderRule, Request, TaskState};
+use oly_policy::{AgentRules, AlwaysRule, Decision, Request, TaskState};
 use oly_store::repo::audit::NewAuditRow;
 use oly_store::repo::memory::{self as mrepo, Author, MemoryEdit, NewMemory};
 use oly_store::repo::{approvals, grants};
@@ -233,15 +233,7 @@ impl CoreToolHost {
         let isolation = oly_sandbox::isolation_status();
         Ok(AgentRules {
             work_dir: self.work_dir.clone(),
-            folders: g
-                .folders
-                .iter()
-                .map(|f| FolderRule {
-                    path: PathBuf::from(&f.path),
-                    read: f.read || f.write,
-                    write: f.write,
-                })
-                .collect(),
+            folders: self.core.live_folders(&g.folders, &self.work_dir),
             deny: self.core.deny_list(),
             exec_enabled: g.exec_enabled,
             exec_allow: g
@@ -825,7 +817,14 @@ impl CoreToolHost {
                 };
                 let program = PathBuf::from(&argv[0]);
                 let mut read_exec: Vec<PathBuf> = SYSTEM_DIRS.iter().map(PathBuf::from).collect();
-                read_exec.extend(program.parent().map(PathBuf::from));
+                read_exec.push(shell::program_grant(&program));
+                // Same line as D-8: only what the agent's own folder can hold is
+                // clean. Other folders and the network bring outside content.
+                let taints = network
+                    || rules
+                        .folders
+                        .iter()
+                        .any(|f| f.read && f.path != self.work_dir);
                 let policy = oly_sandbox::SpawnPolicy {
                     read_exec,
                     read_write: std::iter::once(self.work_dir.clone())
@@ -873,7 +872,7 @@ impl CoreToolHost {
                                 .into_owned(),
                         );
                         (
-                            output(r.to_model(), r.is_error(), prov, false),
+                            output(r.to_model(), r.is_error(), prov, taints),
                             Some(detail),
                         )
                     }
@@ -1751,41 +1750,107 @@ mod tests {
         assert!(h.work_dir.join("a.txt").exists());
     }
 
+    /// Stores the grants as they are, past the checks of the Permissions tab.
+    async fn force_grants(t: &TestCore, agent: &str, folders: &[(&Path, bool)], exec: &[&str]) {
+        let (key, id) = (agent.to_owned(), agent.to_owned());
+        let mut g = t
+            .core
+            .store
+            .read(move |c| grants::get(c, &id))
+            .await
+            .unwrap()
+            .unwrap();
+        for (path, write) in folders {
+            g.folders.push(grants::FolderRow {
+                path: path.to_string_lossy().into_owned(),
+                read: true,
+                write: *write,
+                origin: "user".into(),
+            });
+        }
+        g.exec_enabled = true;
+        g.exec_allow = exec.iter().map(|e| e.to_string()).collect();
+        t.core
+            .store
+            .write(move |tx| grants::put(tx, &key, &g))
+            .await
+            .unwrap();
+    }
+
+    /// A folder that holds a denied path gives nothing to any tool, even if an
+    /// older version let it be granted; nor does one swapped for a link (A-05).
+    #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn a_granted_root_still_keeps_the_deny_list() {
+    async fn folders_with_denied_paths_or_swapped_give_nothing() {
         let t = TestCore::start().await;
         let h = host(&t).await;
-        t.host.answer.store(true, Ordering::SeqCst);
-        let root = crate::grants::FolderInput {
-            path: "/".into(),
-            read: true,
-            write: false,
-        };
-        let input = crate::grants::GrantsInput {
-            folders: vec![root],
-            exec_enabled: false,
-            exec_allow: vec![],
-            confirm: Default::default(),
-            keep_rules: vec![],
-        };
-        t.core
-            .agent_grants_put(&h.agent_id, input)
-            .await
-            .expect("root read-only");
-        let db = t.dir.join("oly.db");
-        let cancel = CancellationToken::new();
+        let data = std::fs::canonicalize(&t.dir).unwrap();
+        let swapped = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(new_id("oly-swap"));
+        // The target holds nothing denied: the link alone is the reason.
+        std::os::unix::fs::symlink("/usr/share", &swapped).unwrap();
+        force_grants(
+            &t,
+            &h.agent_id,
+            &[(Path::new("/"), false), (&data, true), (&swapped, true)],
+            &[],
+        )
+        .await;
+        let rules = h.rules().await.unwrap();
+        assert!(
+            rules.folders.iter().all(|f| f.path == h.work_dir),
+            "{:?}",
+            rules.folders
+        );
+        let db = data.join("oly.db").to_string_lossy().into_owned();
         let outs = h
             .call_batch(
-                &[call("1", "fs_read", json!({"path": db.to_string_lossy()}))],
+                &[
+                    call("1", "fs_read", json!({"path": db})),
+                    call("2", "fs_search", json!({"path": data, "query": "SQLite"})),
+                    call("3", "fs_list", json!({"path": swapped})),
+                    call("4", "fs_read", json!({"path": "/etc/hostname"})),
+                ],
                 TurnFlags::default(),
-                &cancel,
+                &CancellationToken::new(),
             )
             .await;
-        assert!(outs[0].is_error, "{}", outs[0].text);
+        for o in &outs {
+            assert!(o.is_error, "{}", o.text);
+        }
+        let scope = t.core.agent_scope("srv", &h.agent_id).await.unwrap();
         assert!(
-            !outs[0].text.contains("SQLite"),
-            "the database never reaches the model"
+            scope.folders.iter().all(|(p, _)| *p == h.work_dir),
+            "{:?}",
+            scope.folders
         );
+        std::fs::remove_file(&swapped).unwrap();
+    }
+
+    /// A command can read every granted folder, so its output taints as
+    /// `fs_read` of them does (A-01, D-8); in the work folder alone it does not.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn command_output_taints_when_it_can_hold_outside_content() {
+        let t = TestCore::start().await;
+        let mut h = host(&t).await;
+        Arc::get_mut(&mut h).unwrap().exec = true;
+        force_grants(&t, &h.agent_id, &[], &["ls"]).await;
+        let run = || async {
+            let calls = [call("1", "shell_run", json!({"argv": ["/usr/bin/true"]}))];
+            let p = h.prepare(&calls[0], &h.rules().await.unwrap());
+            let p = p.unwrap_or_else(|o| panic!("{}", o.text));
+            h.run(&p, false, &CancellationToken::new()).await.0
+        };
+        let own = run().await;
+        assert!(!own.is_error && !own.taints, "{}", own.text);
+        let proj = std::env::temp_dir().join(new_id("oly-proj"));
+        std::fs::create_dir(&proj).unwrap();
+        let proj = std::fs::canonicalize(&proj).unwrap();
+        force_grants(&t, &h.agent_id, &[(&proj, false)], &[]).await;
+        assert!(run().await.taints);
+        std::fs::remove_dir_all(&proj).unwrap();
     }
 
     #[tokio::test]

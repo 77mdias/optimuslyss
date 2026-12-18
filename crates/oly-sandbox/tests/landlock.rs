@@ -217,3 +217,26 @@ fn pathname_unix_socket_outside_is_denied() {
     let _ = fs::remove_dir_all(&dir);
     assert_eq!(denied, Some(3), "outside must be denied");
 }
+
+/// A granted folder swapped for a link to somewhere else gives no access there.
+#[test]
+fn a_granted_folder_swapped_for_a_link_gives_nothing() {
+    if !landlock_or_skip(Level::Partial) {
+        return;
+    }
+    let dir = scratch("swap");
+    let (granted, outside) = (dir.join("allowed/sub"), dir.join("outside"));
+    std::os::unix::fs::symlink(&outside, &granted).unwrap();
+    let script = || format!("cat {}/secret", outside.display());
+    assert!(!sh(script(), &shell_policy(&granted)).success(), "write");
+    let read_only = Policy {
+        read_only: vec![granted],
+        ..shell_policy(&dir.join("allowed"))
+    };
+    assert!(!sh(script(), &read_only).success(), "read");
+    let real = Policy {
+        read_only: vec![outside.clone()],
+        ..shell_policy(&dir.join("allowed"))
+    };
+    assert!(sh(script(), &real).success(), "the real path still works");
+}

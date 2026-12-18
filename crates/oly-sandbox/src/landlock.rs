@@ -6,12 +6,13 @@
 //! by every descendant of the child.
 
 use std::io;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 
 use landlock::{
-    ABI, Access, AccessFs, AccessNet, LandlockStatus, NetPort, Ruleset, RulesetAttr,
+    ABI, Access, AccessFs, AccessNet, LandlockStatus, NetPort, PathFd, Ruleset, RulesetAttr,
     RulesetCreated, RulesetCreatedAttr, RulesetStatus, Scope, path_beneath_rules,
 };
 
@@ -29,7 +30,10 @@ pub struct Policy {
     /// Read and execute (CLI install dir, system dirs, the CLI's config dir).
     pub read_exec: Vec<PathBuf>,
     /// Full access (agent folders, session temp dir, the CLI's state subdirs).
+    /// Canonical paths: one that goes through a link gives nothing.
     pub read_write: Vec<PathBuf>,
+    /// Read (and execute) of agent folders; canonical, like `read_write`.
+    pub read_only: Vec<PathBuf>,
     /// Pathname UNIX sockets (or dirs holding them) the child may `connect` to.
     pub unix_connect: Vec<PathBuf>,
     /// `None` leaves TCP unrestricted. `Some` denies every TCP bind/connect
@@ -176,6 +180,29 @@ pub(crate) fn restrict(ruleset: &mut Option<RulesetCreated>, level: Level) -> io
     }
 }
 
+/// Opens the folders the agent was granted. One that is gone, or whose path now
+/// leads somewhere else (the agent swapped it for a link), is left out: no access.
+fn open_paths(paths: &[PathBuf]) -> Vec<PathFd> {
+    paths
+        .iter()
+        .filter_map(|p| {
+            let fd = PathFd::new(p).ok()?;
+            std::fs::read_link(fd_path(&fd))
+                .is_ok_and(|real| real == *p)
+                .then_some(fd)
+        })
+        .collect()
+}
+
+fn fd_path(fd: &PathFd) -> PathBuf {
+    format!("/proc/self/fd/{}", fd.as_fd().as_raw_fd()).into()
+}
+
+/// Paths that reach exactly what is open, whatever happens to the names.
+fn in_place(fds: &[PathFd]) -> impl Iterator<Item = PathBuf> {
+    fds.iter().map(fd_path)
+}
+
 pub(crate) fn build(policy: &Policy) -> Result<RulesetCreated, Error> {
     let fs_all = AccessFs::from_all(FS_ABI);
     let mut ruleset = Ruleset::default().handle_access(fs_all)?;
@@ -185,13 +212,21 @@ pub(crate) fn build(policy: &Policy) -> Result<RulesetCreated, Error> {
     // ABI 6: no signals to, and no abstract UNIX sockets of, processes outside the sandbox.
     ruleset = ruleset.scope(Scope::from_all(ABI::V6))?;
 
+    let (writable, readable) = (
+        open_paths(&policy.read_write),
+        open_paths(&policy.read_only),
+    );
     let mut created = ruleset
         .create()?
         .add_rules(path_beneath_rules(
             &policy.read_exec,
             AccessFs::from_read(FS_ABI),
         ))?
-        .add_rules(path_beneath_rules(&policy.read_write, fs_all))?
+        .add_rules(path_beneath_rules(in_place(&writable), fs_all))?
+        .add_rules(path_beneath_rules(
+            in_place(&readable),
+            AccessFs::from_read(FS_ABI),
+        ))?
         .add_rules(path_beneath_rules(
             &policy.unix_connect,
             AccessFs::ResolveUnix,

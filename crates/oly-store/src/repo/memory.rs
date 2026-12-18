@@ -324,7 +324,8 @@ pub fn insert(
 }
 
 /// The agent cannot touch a user-locked memory; a tainted edit by the agent
-/// taints the memory and keeps it `recall`.
+/// taints the memory and keeps it `recall`. What the agent rewrites is the
+/// agent's from then on: the owner's `trust="user"` covers only their own words.
 pub fn update(
     conn: &Connection,
     agent_id: &str,
@@ -348,11 +349,20 @@ pub fn update(
     }
     conn.execute(
         concat!(
-            "UPDATE memories SET body = ?3, tier = ?4, user_locked = ?5, tainted = ?6, updated_at = ",
+            "UPDATE memories SET body = ?3, tier = ?4, user_locked = ?5, tainted = ?6,
+             author = CASE WHEN ?7 THEN 'agent' ELSE author END, updated_at = ",
             now!(),
             " WHERE id = ?1 AND agent_id = ?2"
         ),
-        params![id, agent_id, body, to_text(&tier), user_locked, tainted],
+        params![
+            id,
+            agent_id,
+            body,
+            to_text(&tier),
+            user_locked,
+            tainted,
+            e.by == Author::Agent
+        ],
     )?;
     get(conn, agent_id, id)?
         .ok_or(rusqlite::Error::QueryReturnedNoRows)

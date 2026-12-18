@@ -64,6 +64,8 @@ pub(crate) struct Thread {
     pub summary: Option<context::Summary>,
     /// The last compaction cut less than 20 % (two in a row stall, §3.4).
     pub last_low_gain: bool,
+    /// What is replayed holds outside content: the turn starts tainted (A-01).
+    pub tainted: bool,
 }
 
 /// `max_tokens` when the catalog has none for the model (plan §4: always sent).
@@ -528,6 +530,8 @@ impl Core {
                 return Err(ApiError::new("context_length_exceeded"));
             }
         }
+        // Outside content already in the prompt taints the turn from its start.
+        let tainted = thread.tainted || inputs.core.iter().chain(&inputs.recall).any(|m| m.tainted);
         // The system stays as built until the instructions change, so the
         // provider's prompt cache keeps working (SRS §10.1).
         if inputs.snapshot.as_ref() != Some(&built.snapshot)
@@ -585,7 +589,7 @@ impl Core {
             &*client.model,
             req,
             &host,
-            TurnFlags::default(),
+            TurnFlags { tainted },
             token,
             &self.redactor,
             |b| {
@@ -658,12 +662,15 @@ impl Core {
                                 context::Trust::User
                             },
                         });
+                        thread.tainted |= untrusted;
                         thread.last_low_gain = cx
                             .get("low_gain")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
                         continue;
                     }
+                    // Turns saved before the flag existed: any tool output counts.
+                    thread.tainted |= m.body.tainted.unwrap_or(m.body.rounds.is_some());
                     if let Some(rounds) = m
                         .body
                         .rounds
@@ -926,6 +933,7 @@ impl Core {
         turn["est_cost_musd"] = json!(cost.and_then(|c| u32::try_from(c).ok()));
         turn["price_version"] = json!(price_version);
         turn["duration_ms"] = json!(duration_ms);
+        let tainted = out.as_ref().map(|o| o.tainted);
         let (text, reasoning_text, rounds) = out
             .map(|o| {
                 // Saved only when the turn called tools: plain answers stay text.
@@ -972,6 +980,7 @@ impl Core {
             turn: Some(turn),
             rounds,
             compaction: None,
+            tainted,
         };
         let saved = self
             .store

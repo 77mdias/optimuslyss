@@ -203,3 +203,13 @@ mod linux {
         assert!(r.to_model().len() < TO_MODEL + 128);
     }
 }
+
+#[test]
+fn only_a_bin_folder_is_opened_around_the_program() {
+    let grant = |p: &str| program_grant(Path::new(p));
+    assert_eq!(
+        grant("/home/u/.local/bin/uvx"),
+        Path::new("/home/u/.local/bin")
+    );
+    assert_eq!(grant("/home/u/run.sh"), Path::new("/home/u/run.sh"));
+}
