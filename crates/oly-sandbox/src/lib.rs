@@ -17,7 +17,6 @@ pub mod landlock;
 mod linux;
 #[cfg(target_os = "linux")]
 mod seccomp;
-// Filled by the M2 slice (e): the Job Object.
 #[cfg(windows)]
 mod windows;
 
@@ -83,6 +82,9 @@ pub struct Sandboxed {
     /// The child's session: every descendant stays in it (no `setsid`).
     #[cfg(target_os = "linux")]
     session: i32,
+    /// The child's Job Object: every descendant is in it (no breakaway).
+    #[cfg(windows)]
+    job: std::os::windows::io::OwnedHandle,
 }
 
 #[derive(Debug)]
@@ -130,7 +132,11 @@ pub fn spawn(
     {
         linux::spawn(cmd, policy, min_level)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        windows::spawn(cmd, policy, min_level)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = (cmd, policy, min_level);
         Err(SpawnError::NotImplemented)

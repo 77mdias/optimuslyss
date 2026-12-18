@@ -122,7 +122,12 @@ fn check_component(name: &str) -> Result<(), Refusal> {
                 (Some('0'..='9' | '¹' | '²' | '³'), None)
             )
         });
-    if numbered || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
+    if numbered
+        || matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        )
+    {
         return Err(Refusal::Reserved);
     }
     Ok(())
@@ -163,7 +168,10 @@ pub fn open(root: &Path, path: &Path, options: &OpenOptions) -> io::Result<File>
             .open(root.join(parent))?;
         check_handle(&root_dir, &dir)?;
     }
-    let file = options.clone().custom_flags(NO_FOLLOW).open(root.join(&rel))?;
+    let file = options
+        .clone()
+        .custom_flags(NO_FOLLOW)
+        .open(root.join(&rel))?;
     check_handle(&root_dir, &file)?;
     Ok(file)
 }
@@ -337,7 +345,10 @@ mod tests {
         assert_eq!(refusal(open(&root, abs, &read)), Refusal::Absolute);
         let ads = Path::new("notes.txt:hidden");
         assert_eq!(refusal(open(&root, ads, &read)), Refusal::Stream);
-        assert_eq!(refusal(open(&root, Path::new("NUL"), &read)), Refusal::Reserved);
+        assert_eq!(
+            refusal(open(&root, Path::new("NUL"), &read)),
+            Refusal::Reserved
+        );
 
         // A junction inside the root pointing outside it (as to Documents).
         let link = Path::new("link");
@@ -348,7 +359,10 @@ mod tests {
         let deep = Path::new("link\\sub\\deep.txt");
         assert_eq!(refusal(open(&root, deep, &write)), Refusal::OutsideRoot);
         // Nothing outside was truncated.
-        assert_eq!(std::fs::read_to_string(outside.join("secret.txt")).unwrap(), "theirs");
+        assert_eq!(
+            std::fs::read_to_string(outside.join("secret.txt")).unwrap(),
+            "theirs"
+        );
         let deep_text = std::fs::read_to_string(outside.join("sub").join("deep.txt"));
         assert_eq!(deep_text.unwrap(), "theirs");
 

@@ -41,7 +41,7 @@ use windows_sys::Win32::System::Threading::{
     THREAD_SUSPEND_RESUME,
 };
 
-use crate::{BASE_ENV, Level, Limits, SpawnError, SpawnPolicy, Sandboxed};
+use crate::{BASE_ENV, Level, Limits, Sandboxed, SpawnError, SpawnPolicy};
 
 /// User CPU time of the whole tree, in 100 ns units: the longest `shell_run`
 /// (30 min, A-08 item 4). An MCP server that reaches it exits and the core
@@ -305,8 +305,8 @@ mod tests {
     async fn closing_the_job_kills_the_orphaned_grandchild() {
         // `start /B` leaves ping running after cmd exits: an orphan in the job.
         let args = ["/C", "start", "/B", "ping", "-n", "120", "127.0.0.1"];
-        let mut sandboxed = crate::spawn(cmd(&args), &policy(Limits::AGENT), Level::Unavailable)
-            .expect("spawn");
+        let mut sandboxed =
+            crate::spawn(cmd(&args), &policy(Limits::AGENT), Level::Unavailable).expect("spawn");
         assert_eq!(sandboxed.level, Level::Unavailable);
         assert!(sandboxed.child.wait().await.expect("wait").success());
         let left = members(&sandboxed.job);
