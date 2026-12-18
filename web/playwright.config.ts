@@ -11,7 +11,10 @@ import { defineConfig } from "@playwright/test";
  * token as a WebSocket subprotocol.
  */
 const server = process.env.OLY_SERVER_BIN ?? "../target/debug/oly-server";
-const dataDir = mkdtempSync(join(tmpdir(), "oly-e2e-"));
+// Workers load this file again: they reuse the folder of the main process, whose environment
+// they inherit, so the specs can edit files of the instance (an AGENTS.md changed outside).
+const dataDir = process.env.OLY_E2E_DATA_DIR ?? mkdtempSync(join(tmpdir(), "oly-e2e-"));
+process.env.OLY_E2E_DATA_DIR = dataDir;
 
 export default defineConfig({
   testDir: "e2e",
