@@ -27,6 +27,39 @@ fn probe() {
         "pair" => UnixStream::pair().map(drop),
         "udp" => std::net::UdpSocket::bind("127.0.0.1:0").map(drop),
         "io_uring" => io_uring_setup(),
+        "unshare_user" => errno_of(|| {
+            // SAFETY: unshare(2) with a flag constant.
+            #[allow(unsafe_code)]
+            unsafe {
+                libc::unshare(libc::CLONE_NEWUSER) as libc::c_long
+            }
+        }),
+        "keyctl" => errno_of(|| {
+            // SAFETY: keyctl(KEYCTL_GET_KEYRING_ID, KEY_SPEC_USER_KEYRING, 0) reads an id.
+            #[allow(unsafe_code)]
+            unsafe {
+                libc::syscall(libc::SYS_keyctl, 0, -4, 0)
+            }
+        }),
+        "ptrace" => errno_of(|| {
+            // SAFETY: ptrace(PTRACE_TRACEME) on ourselves; the probe exits right after.
+            #[allow(unsafe_code)]
+            unsafe {
+                libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0)
+            }
+        }),
+        "clone3" => errno_of(|| {
+            // SAFETY: clone3 with a null args pointer fails before doing anything.
+            #[allow(unsafe_code)]
+            unsafe {
+                libc::syscall(libc::SYS_clone3, std::ptr::null::<u8>(), 0usize)
+            }
+        }),
+        // Threads must still work: libc falls back from `clone3` (ENOSYS) to `clone`.
+        "thread" => std::thread::spawn(|| 7)
+            .join()
+            .map(|_| ())
+            .map_err(|_| io::Error::other("join")),
         "fds" => {
             let leaked: i32 = std::env::var("OLY_FD").unwrap().parse().unwrap();
             let mut st: libc::stat = unsafe_zeroed();
@@ -54,6 +87,14 @@ fn probe() {
         Ok(()) => 0,
         Err(e) => e.raw_os_error().unwrap_or(255),
     });
+}
+
+fn errno_of(f: impl FnOnce() -> libc::c_long) -> io::Result<()> {
+    if f() < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 fn unsafe_zeroed() -> libc::stat {
@@ -177,6 +218,18 @@ async fn spawn_derives_the_filter_from_the_kernel() {
             );
         }
     }
+}
+
+/// Review of #44: namespaces, the kernel keyring and ptrace are always denied;
+/// `clone3` answers ENOSYS so threads still start through `clone`.
+#[tokio::test]
+async fn namespaces_keyring_and_ptrace_are_denied_but_threads_work() {
+    let p = policy(false);
+    assert_eq!(run("unshare_user", &p, None).await, Some(EPERM));
+    assert_eq!(run("keyctl", &p, None).await, Some(EPERM));
+    assert_eq!(run("ptrace", &p, None).await, Some(EPERM));
+    assert_eq!(run("clone3", &p, None).await, Some(libc::ENOSYS));
+    assert_eq!(run("thread", &p, None).await, Some(0));
 }
 
 #[tokio::test]

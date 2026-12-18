@@ -220,9 +220,47 @@ pub const BASE_ENV: &[&str] = &[
     "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM", "TZ",
 ];
 
+/// `PATH` without empty, relative or missing entries and without any entry
+/// inside a folder the agent can write, where it could plant a `git`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn safe_path(path: &std::ffi::OsStr, writable: &[PathBuf]) -> std::ffi::OsString {
+    let kept = std::env::split_paths(path).filter(|dir| {
+        dir.is_absolute()
+            && dir.is_dir()
+            && !writable.iter().any(|w| {
+                // Compare resolved paths so a symlink into a writable folder counts.
+                match (dir.canonicalize(), w.canonicalize()) {
+                    (Ok(d), Ok(c)) => d.starts_with(c),
+                    _ => dir.starts_with(w),
+                }
+            })
+    });
+    std::env::join_paths(kept).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn safe_path_drops_relative_empty_missing_and_writable_entries() {
+        let tmp = std::env::temp_dir().join(format!("oly-path-{}", std::process::id()));
+        let (bin, agent) = (tmp.join("bin"), tmp.join("agent"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(agent.join("tools")).unwrap();
+        let path = std::env::join_paths([
+            bin.clone(),
+            PathBuf::from(""),
+            PathBuf::from("rel/bin"),
+            tmp.join("missing"),
+            agent.join("tools"),
+        ])
+        .unwrap();
+        let kept: Vec<_> =
+            std::env::split_paths(&safe_path(&path, std::slice::from_ref(&agent))).collect();
+        assert_eq!(kept, vec![bin]);
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
 
     #[test]
     fn any_gap_caps_full_at_partial() {
