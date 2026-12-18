@@ -1356,3 +1356,125 @@ async fn the_system_stays_stable_and_memory_changes_ride_the_new_message() {
             .any(|e| matches!(e.data, EventData::ThreadContext(_)))
     );
 }
+
+#[tokio::test]
+async fn compaction_summarises_the_oldest_part_and_keeps_the_rest() {
+    let t = TestCore::start().await;
+    t.core.hello(Some("pt-BR")).await;
+    let ev = subscribe(&t.core);
+    let pid = local(&t).await;
+    let m = model(&pid, "llama3.2:3b");
+    t.core
+        .settings_update(crate::app::AppSettings {
+            utility_model: Some(m.clone()),
+            audit_retention_days: 180,
+        })
+        .await
+        .unwrap();
+    let mut thread_id = None;
+    let mut last = None;
+    for i in 0..3 {
+        t.connector.push_turn(vec![
+            text(&format!("resposta {i}")),
+            Step::Event(ProviderEvent::Finish(FinishReason::EndTurn)),
+        ]);
+        let sent = t
+            .core
+            .chat_send(
+                thread_id.clone(),
+                format!("pergunta {i} {}", "x".repeat(2000)),
+                m.clone(),
+                None,
+            )
+            .await
+            .unwrap();
+        finished(&ev, &sent.task_id).await;
+        thread_id = Some(sent.thread_id.clone());
+        last = Some(sent);
+    }
+    let sent = last.unwrap();
+    let mut thread = t.core.history(&sent.thread_id, "").await.unwrap();
+    assert_eq!(thread.messages.len(), 6);
+    t.connector.push_turn(vec![
+        text("RESUMO: o usuário fez a pergunta 0."),
+        Step::Event(ProviderEvent::Usage(usage(600, 20))),
+        Step::Event(ProviderEvent::Finish(FinishReason::EndTurn)),
+    ]);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let done = t
+        .core
+        .compact(&sent, &mut thread, 1_000, 1_600, &cancel)
+        .await
+        .unwrap();
+    assert!(done);
+    // Saved: the next read starts with the summary and the kept exchanges.
+    let again = t.core.history(&sent.thread_id, "").await.unwrap();
+    let summary = again.summary.expect("summary");
+    assert!(summary.text.starts_with("RESUMO"));
+    assert!(
+        again
+            .messages
+            .first()
+            .unwrap()
+            .1
+            .text
+            .starts_with("pergunta 1"),
+        "first exchange summarised"
+    );
+    let page = t
+        .core
+        .chat_history(sent.thread_id.clone(), None, None)
+        .await
+        .unwrap();
+    let system = page
+        .items
+        .iter()
+        .find(|m| m.role == oly_store::repo::messages::Role::System);
+    assert!(
+        system.and_then(|m| m.body.compaction.as_ref()).is_some(),
+        "shown in the history"
+    );
+    // The summary's cost is recorded under the turn.
+    let task = sent.task_id.clone();
+    let n: u32 = t
+        .core
+        .store
+        .read(move |c| {
+            c.query_row(
+                "SELECT count(*) FROM usage_events WHERE task_id = ?1",
+                [&task],
+                |r| r.get(0),
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+
+    // Two low-gain compactions in a row stall the turn (§3.4).
+    t.connector.push_turn(vec![
+        text("resposta 3"),
+        Step::Event(ProviderEvent::Finish(FinishReason::EndTurn)),
+    ]);
+    let more = t
+        .core
+        .chat_send(
+            Some(sent.thread_id.clone()),
+            format!("pergunta 3 {}", "x".repeat(2000)),
+            m.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+    finished(&ev, &more.task_id).await;
+    let mut thread = t.core.history(&sent.thread_id, "").await.unwrap();
+    thread.last_low_gain = true;
+    t.connector.push_turn(vec![
+        text(&"y".repeat(8_000)),
+        Step::Event(ProviderEvent::Finish(FinishReason::EndTurn)),
+    ]);
+    let r = t
+        .core
+        .compact(&sent, &mut thread, 1_000, 1_600, &cancel)
+        .await;
+    assert_eq!(r.unwrap_err().code, "compaction_stalled");
+}

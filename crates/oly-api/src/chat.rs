@@ -213,8 +213,13 @@ pub async fn chat_history(
                 role: match m.role {
                     Role::User => MessageRole::User,
                     Role::Agent => MessageRole::Agent,
+                    Role::System => MessageRole::System,
                 },
-                compaction: None,
+                compaction: m.body.compaction.as_ref().map(|c| Compaction {
+                    tokens_before: c["tokens_before"].as_u64().unwrap_or(0) as u32,
+                    tokens_after: c["tokens_after"].as_u64().unwrap_or(0) as u32,
+                    untrusted: c["untrusted"].as_bool().unwrap_or(true),
+                }),
                 text: m.body.text,
                 reasoning_text: m.body.reasoning_text,
                 turn: m
