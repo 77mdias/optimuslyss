@@ -27,11 +27,13 @@ pub struct Hello {
 }
 
 /// `app.hello`: handshake. Spike S-06 shape; instance and mode come with `oly-core`.
-pub async fn app_hello(_ctx: &CallContext, params: HelloParams) -> Result<Hello, ApiError> {
+pub async fn app_hello(ctx: &CallContext, params: HelloParams) -> Result<Hello, ApiError> {
     // Hosts accept the two previous versions too (SRS §7.1).
     if params.protocol_version > PROTOCOL_VERSION {
         return Err(ApiError::new("protocol_unsupported").with_param("supported", PROTOCOL_VERSION));
     }
+    // The first hello with a locale migrates the default agent once (plan §3.1).
+    ctx.core.hello(params.locale.as_deref()).await;
     Ok(Hello {
         name: "Optimuslyss".to_owned(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -89,7 +91,7 @@ pub async fn app_open_external(
 }
 
 #[cfg(test)]
-pub(crate) const PENDING: &[&str] = &["app.pick_folder", "app.reveal_folder"];
+pub(crate) const PENDING: &[&str] = &[];
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct PickedFolder {
@@ -100,8 +102,10 @@ pub struct PickedFolder {
 /// `app.pick_folder`: the host's native folder picker ("Adicionar pasta"). The
 /// webview gets no file-system capability; widening still goes through
 /// `agent.grants_put` and its native confirmation. `dialog_unavailable` on the server.
-pub async fn app_pick_folder(_ctx: &CallContext, _params: Empty) -> Result<PickedFolder, ApiError> {
-    Err(ApiError::not_implemented())
+pub async fn app_pick_folder(ctx: &CallContext, _params: Empty) -> Result<PickedFolder, ApiError> {
+    Ok(PickedFolder {
+        path: ctx.core.pick_folder().await?,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -113,8 +117,9 @@ pub struct RevealFolderParams {
 
 /// `app.reveal_folder`: opens the folder in the system file manager ("Abrir pasta").
 pub async fn app_reveal_folder(
-    _ctx: &CallContext,
-    _params: RevealFolderParams,
+    ctx: &CallContext,
+    params: RevealFolderParams,
 ) -> Result<Empty, ApiError> {
-    Err(ApiError::not_implemented())
+    ctx.core.reveal_folder(&params.path).await?;
+    Ok(Empty {})
 }

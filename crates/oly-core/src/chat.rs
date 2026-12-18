@@ -35,6 +35,22 @@ pub(crate) struct Running {
     partial: Arc<Mutex<(String, String)>>,
 }
 
+impl Core {
+    /// Cancels the running turns of these threads (archiving an agent).
+    pub(crate) fn cancel_turns_of(&self, threads: &std::collections::HashSet<String>) {
+        for r in self
+            .turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+        {
+            if threads.contains(&r.thread_id) {
+                r.token.cancel();
+            }
+        }
+    }
+}
+
 /// `max_tokens` when the catalog has none for the model (plan §4: always sent).
 const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 8_192;
 

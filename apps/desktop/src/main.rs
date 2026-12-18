@@ -45,6 +45,25 @@ impl oly_core::Host for DesktopHost {
             .open_url(url, None::<&str>)
             .map_err(|_| ApiError::new("internal"))
     }
+
+    fn pick_folder(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<std::path::PathBuf>, ApiError>> + Send + '_>>
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.0.dialog().file().pick_folder(move |picked| {
+            let _ = tx.send(picked.and_then(|p| p.into_path().ok()));
+        });
+        Box::pin(async move { rx.await.map_err(|_| ApiError::new("internal")) })
+    }
+
+    /// The core checked it is an agent's folder or a granted one, never a file.
+    fn reveal_folder(&self, path: &std::path::Path) -> Result<(), ApiError> {
+        self.0
+            .opener()
+            .open_path(path.to_string_lossy(), None::<&str>)
+            .map_err(|_| ApiError::new("internal"))
+    }
 }
 
 /// The webview stays on the app's own origin (req. 16, S-15): links leave only

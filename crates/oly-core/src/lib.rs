@@ -16,7 +16,8 @@ use oly_secrets::{KeyStore, MasterKeySource, Redactor, SecretValue};
 use oly_store::{Store, StoreError};
 
 // M2 (b4) modules, empty in the contract PR (plan §1).
-mod agents;
+pub mod agents;
+pub mod app;
 mod approvals;
 mod audit;
 mod avatar;
@@ -111,6 +112,9 @@ impl std::error::Error for StartError {}
 
 pub struct Core {
     store: Store,
+    data_dir: PathBuf,
+    /// `locale` of the last `app.hello` (native dialog texts, D-M2-3).
+    locale: Mutex<String>,
     hub: EventHub,
     vault: vault::Vault,
     catalog: Arc<Catalog>,
@@ -168,6 +172,8 @@ impl Core {
         }
         let core = Arc::new(Core {
             store,
+            data_dir: config.data_dir.clone(),
+            locale: Mutex::new("pt-BR".into()),
             hub: EventHub::default(),
             vault,
             // M1: the embedded copy only (D4); the download arrives in M2.
