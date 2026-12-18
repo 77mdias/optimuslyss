@@ -12,10 +12,12 @@ publish = false
 workspace = true
 
 [dependencies]
+hmac = "0.13.0"
 oly-domain = { version = "0.0.0", path = "../oly-domain" }
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json.workspace = true
+sha2 = "0.11.3"
 sqlite-vec = "0.1.9"
 tokio = { version = "1.54.1", features = ["rt", "sync"] }
 tracing = "0.1.44"

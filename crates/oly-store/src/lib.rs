@@ -197,15 +197,35 @@ impl Store {
         &self,
         f: impl FnOnce(&Transaction) -> rusqlite::Result<T> + Send + 'static,
     ) -> Result<T, StoreError> {
+        self.on_writer(move |conn| {
+            let t = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let v = f(&t)?;
+            t.commit()?;
+            Ok(v)
+        })
+        .await
+    }
+
+    /// `PRAGMA wal_checkpoint(TRUNCATE)` on the writer, outside any transaction.
+    /// Call it after a deletion the user asked for, so the old pages leave the
+    /// WAL too (A-20). `false` when a reader kept it from finishing.
+    pub async fn checkpoint(&self) -> Result<bool, StoreError> {
+        self.on_writer(|conn| {
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .map(|busy| busy == 0)
+        })
+        .await
+    }
+
+    async fn on_writer<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
+    ) -> Result<T, StoreError> {
         let (tx, rx) = oneshot::channel();
         let job: Job = Box::new(move |conn| {
-            let run = || {
-                let t = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let v = f(&t)?;
-                t.commit()?;
-                Ok(v)
-            };
-            let _ = tx.send(run());
+            let _ = tx.send(f(conn));
         });
         self.inner
             .writer
@@ -350,6 +370,8 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
+    // Deleted rows are zeroed in the file, not left in free pages (A-20).
+    conn.pragma_update(None, "secure_delete", "ON")?;
     Ok(conn)
 }
 

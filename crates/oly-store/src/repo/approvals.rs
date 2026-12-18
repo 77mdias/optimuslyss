@@ -1,0 +1,184 @@
+//! `approvals` (EST-04, A-11, A-12; plan §5). A pending approval is decided
+//! once: every transition starts from `pending` in the same statement.
+
+use oly_domain::policy::{ApprovalAction, ApprovalStatus};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+
+use super::{from_json, from_text, to_json, to_text};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewApproval {
+    pub id: String,
+    pub task_id: String,
+    pub agent_id: String,
+    pub thread_id: Option<String>,
+    pub action: ApprovalAction,
+    /// SHA-256 of each action of the grouped card; at least one.
+    pub action_hashes: Vec<String>,
+    /// The `Approval` fields shown, redacted.
+    pub detail: serde_json::Value,
+    /// UTC ISO-8601 (15 minutes after now, A-12).
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApprovalRow {
+    pub id: String,
+    pub task_id: String,
+    pub agent_id: String,
+    pub thread_id: Option<String>,
+    pub action: ApprovalAction,
+    pub action_hashes: Vec<String>,
+    pub detail: serde_json::Value,
+    pub status: ApprovalStatus,
+    pub requested_at: String,
+    pub expires_at: String,
+    /// `desktop`, `web` or `telegram`.
+    pub decided_via: Option<String>,
+    pub decided_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecideRefused {
+    NotFound,
+    /// `approval_already_decided`.
+    AlreadyDecided,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ApprovalFilter {
+    pub status: Option<ApprovalStatus>,
+    pub thread_id: Option<String>,
+}
+
+const FIELDS: &str = "id, task_id, agent_id, thread_id, action, action_hashes, detail, status,
+        requested_at, expires_at, decided_via, decided_at";
+
+fn row(r: &Row) -> rusqlite::Result<ApprovalRow> {
+    Ok(ApprovalRow {
+        id: r.get(0)?,
+        task_id: r.get(1)?,
+        agent_id: r.get(2)?,
+        thread_id: r.get(3)?,
+        action: from_text(4, r.get(4)?)?,
+        action_hashes: from_json(5, &r.get::<_, String>(5)?)?,
+        detail: from_json(6, &r.get::<_, String>(6)?)?,
+        status: from_text(7, r.get(7)?)?,
+        requested_at: r.get(8)?,
+        expires_at: r.get(9)?,
+        decided_via: r.get(10)?,
+        decided_at: r.get(11)?,
+    })
+}
+
+/// Pending, requested now.
+pub fn insert(conn: &Connection, a: &NewApproval) -> rusqlite::Result<ApprovalRow> {
+    conn.query_row(
+        &[
+            "INSERT INTO approvals (id, task_id, agent_id, thread_id, action, action_hashes, detail,
+                                    status, requested_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ",
+            now!(),
+            ", ?8) RETURNING ",
+            FIELDS,
+        ]
+        .concat(),
+        params![
+            a.id,
+            a.task_id,
+            a.agent_id,
+            a.thread_id,
+            to_text(&a.action),
+            to_json(&a.action_hashes)?,
+            to_json(&a.detail)?,
+            a.expires_at,
+        ],
+        row,
+    )
+}
+
+pub fn get(conn: &Connection, id: &str) -> rusqlite::Result<Option<ApprovalRow>> {
+    conn.prepare_cached(&["SELECT ", FIELDS, " FROM approvals WHERE id = ?1"].concat())?
+        .query_row([id], row)
+        .optional()
+}
+
+/// `pending` → `status` (`approved` or `denied`), once.
+pub fn decide(
+    conn: &Connection,
+    id: &str,
+    status: ApprovalStatus,
+    via: &str,
+) -> rusqlite::Result<Result<ApprovalRow, DecideRefused>> {
+    let done = conn
+        .query_row(
+            &[
+                "UPDATE approvals SET status = ?2, decided_via = ?3, decided_at = ",
+                now!(),
+                " WHERE id = ?1 AND status = 'pending' RETURNING ",
+                FIELDS,
+            ]
+            .concat(),
+            params![id, to_text(&status), via],
+            row,
+        )
+        .optional()?;
+    Ok(match done {
+        Some(a) => Ok(a),
+        None if get(conn, id)?.is_some() => Err(DecideRefused::AlreadyDecided),
+        None => Err(DecideRefused::NotFound),
+    })
+}
+
+/// Newest first.
+pub fn list(conn: &Connection, f: &ApprovalFilter) -> rusqlite::Result<Vec<ApprovalRow>> {
+    conn.prepare_cached(
+        &[
+            "SELECT ",
+            FIELDS,
+            " FROM approvals WHERE (?1 IS NULL OR status = ?1) AND (?2 IS NULL OR thread_id = ?2)
+              ORDER BY requested_at DESC, id DESC",
+        ]
+        .concat(),
+    )?
+    .query_map(params![f.status.as_ref().map(to_text), f.thread_id], row)?
+    .collect()
+}
+
+/// `pending` → `status` for the rows `sql_where` (over `?2`) selects; returns them.
+fn close(
+    conn: &Connection,
+    sql_where: &'static str,
+    status: &str,
+    arg: &str,
+) -> rusqlite::Result<Vec<ApprovalRow>> {
+    conn.prepare(
+        &[
+            "UPDATE approvals SET status = ?1, decided_at = ",
+            now!(),
+            " WHERE status = 'pending' AND ",
+            sql_where,
+            " RETURNING ",
+            FIELDS,
+        ]
+        .concat(),
+    )?
+    .query_map([status, arg], row)?
+    .collect()
+}
+
+/// At start no turn waits: every pending approval expires.
+pub fn expire_pending_at_start(conn: &Connection) -> rusqlite::Result<Vec<ApprovalRow>> {
+    // `?2` must appear: rusqlite checks the parameter count.
+    close(conn, "?2 = ''", "expired", "")
+}
+
+/// Pending approvals whose `expires_at` is not after `now` (UTC ISO-8601).
+pub fn expire_due(conn: &Connection, now: &str) -> rusqlite::Result<Vec<ApprovalRow>> {
+    close(conn, "expires_at <= ?2", "expired", now)
+}
+
+/// The task was cancelled while it waited.
+pub fn cancel_for_task(conn: &Connection, task_id: &str) -> rusqlite::Result<Vec<ApprovalRow>> {
+    close(conn, "task_id = ?2", "cancelled", task_id)
+}

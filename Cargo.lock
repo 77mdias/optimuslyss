@@ -3062,10 +3062,12 @@ dependencies = [
 name = "oly-store"
 version = "0.0.0"
 dependencies = [
+ "hmac",
  "oly-domain",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "sqlite-vec",
  "tokio",
  "tracing",
