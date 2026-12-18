@@ -190,7 +190,7 @@ fn private_dir(path: &Path) -> std::io::Result<()> {
 }
 
 /// Writes `bytes` to `path` through a temporary file and a rename (0600).
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let tmp = dir.join(format!(
         ".{}.tmp-{}",
@@ -476,9 +476,22 @@ impl Core {
         archived: bool,
     ) -> Result<AgentView, ApiError> {
         let key = id.to_owned();
+        let mac = self.audit_key()?;
         let r = self
             .store
-            .write(move |tx| agents::set_archived(tx, &key, archived))
+            .write(move |tx| {
+                let r = agents::set_archived(tx, &key, archived)?;
+                if let Ok(a) = &r {
+                    let action = if archived {
+                        "agent.archive"
+                    } else {
+                        "agent.unarchive"
+                    };
+                    let row = crate::audit::owner(Some(&key), action, "agent", &a.name, None);
+                    oly_store::repo::audit::append(tx, &mac, &row)?;
+                }
+                Ok(r)
+            })
             .await
             .map_err(store_err)?;
         let row = match r {
@@ -585,11 +598,25 @@ impl Core {
         if sha256_hex(now.as_bytes()) != base_sha256 {
             return Err(ApiError::new("instructions_conflict"));
         }
+        let mac = self.audit_key()?;
         write_atomic(&path, text.as_bytes()).map_err(io_err)?;
         let sha = sha256_hex(text.as_bytes());
         let key = id.to_owned();
+        let resource = tilde(&path.to_string_lossy());
         self.store
-            .write(move |tx| agents::confirm_instructions(tx, &key, &text, &sha))
+            .write(move |tx| {
+                agents::confirm_instructions(tx, &key, &text, &sha)?;
+                // Only the hash and size: never the text (A-21).
+                let detail = serde_json::json!({"sha256": sha, "bytes": text.len()});
+                let row = crate::audit::owner(
+                    Some(&key),
+                    "agent.instructions",
+                    "agent",
+                    &resource,
+                    Some(detail),
+                );
+                oly_store::repo::audit::append(tx, &mac, &row).map(|_| ())
+            })
             .await
             .map_err(store_err)?;
         self.agent_instructions_get(id).await
@@ -759,6 +786,19 @@ mod tests {
         assert_eq!(
             used.await.unwrap().map(|(t, _)| t).as_deref(),
             Some("Seja breve.")
+        );
+        let (log, _) = c
+            .audit_query(crate::audit::AuditFilter::default(), None, None)
+            .await
+            .unwrap();
+        let rec = log
+            .items
+            .iter()
+            .find(|r| r.action == "agent.instructions")
+            .expect("audited");
+        assert!(
+            !rec.detail.as_deref().unwrap_or("").contains("Seja breve"),
+            "hash only"
         );
         let big = "x".repeat(INSTRUCTIONS_MAX + 1);
         let r = c.agent_instructions_put(&a.id, big, &ext.sha256).await;

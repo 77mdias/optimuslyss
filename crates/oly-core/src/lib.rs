@@ -19,10 +19,11 @@ use oly_store::{Store, StoreError};
 pub mod agents;
 pub mod app;
 mod approvals;
-mod audit;
+pub mod audit;
 mod avatar;
 mod chat;
 pub mod connector;
+pub mod grants;
 // Never in a release build: tests (`test-util`) and the dev demo only.
 #[cfg(any(debug_assertions, test, feature = "test-util"))]
 pub mod fake;
@@ -185,6 +186,7 @@ impl Core {
             session_confirmed: Mutex::default(),
         });
         core.sync_secrets().await;
+        audit::spawn_prune(&core);
         util::spawn_memory_report();
         Ok(core)
     }

@@ -127,21 +127,75 @@ pub struct Settings {
 }
 
 /// `audit.query`.
-pub async fn audit_query(_ctx: &CallContext, _p: AuditQueryParams) -> Result<AuditPage, ApiError> {
-    Err(ApiError::not_implemented())
+pub async fn audit_query(ctx: &CallContext, p: AuditQueryParams) -> Result<AuditPage, ApiError> {
+    let (page, retention_days) = ctx
+        .core
+        .audit_query(store_filter(p.filter), p.cursor, p.limit)
+        .await?;
+    Ok(AuditPage {
+        entries: page.items.into_iter().filter_map(entry).collect(),
+        next_cursor: page.next_cursor,
+        retention_days,
+    })
 }
 
 /// `audit.verify`: reads the whole chain; on demand, not on every open.
-pub async fn audit_verify(_ctx: &CallContext, _p: Empty) -> Result<AuditIntegrity, ApiError> {
-    Err(ApiError::not_implemented())
+pub async fn audit_verify(ctx: &CallContext, _p: Empty) -> Result<AuditIntegrity, ApiError> {
+    let i = ctx.core.audit_verify().await?;
+    Ok(AuditIntegrity {
+        ok: i.ok,
+        checked: i.checked,
+        first_bad_seq: i.first_bad_seq,
+        pruned_before: i.pruned_before,
+    })
 }
 
 /// `audit.export`.
 pub async fn audit_export(
-    _ctx: &CallContext,
-    _p: AuditExportParams,
+    ctx: &CallContext,
+    p: AuditExportParams,
 ) -> Result<AuditExported, ApiError> {
-    Err(ApiError::not_implemented())
+    let count = ctx.core.audit_export(store_filter(p.filter)).await?;
+    Ok(AuditExported { count })
+}
+
+fn name<T: Serialize>(v: &T) -> String {
+    serde_json::to_value(v)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+fn store_filter(f: AuditFilter) -> oly_core::audit::AuditFilter {
+    oly_core::audit::AuditFilter {
+        agent_id: f.agent_id,
+        from: f.from,
+        to: f.to,
+        decisions: f.decisions.iter().map(name).collect(),
+        kind: f.kind.as_ref().map(name),
+        text: f.text,
+    }
+}
+
+/// `None` for records the screen does not list (retention checkpoints).
+fn entry(r: oly_core::audit::AuditRow) -> Option<AuditEntry> {
+    let kind: AuditKind = serde_json::from_value(serde_json::Value::String(r.kind)).ok()?;
+    let decision = serde_json::from_value(serde_json::Value::String(r.decision))
+        .unwrap_or(AuditDecision::Error);
+    Some(AuditEntry {
+        seq: r.seq,
+        at: r.at,
+        actor: r.actor,
+        agent_id: r.agent_id,
+        action: r.action,
+        kind,
+        resource: r.resource,
+        decision,
+        reason: r.reason,
+        task_id: r.task_id,
+        thread_id: r.thread_id,
+        detail: r.detail,
+    })
 }
 
 /// `settings.get`.

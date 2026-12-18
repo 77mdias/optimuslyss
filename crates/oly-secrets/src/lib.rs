@@ -16,7 +16,7 @@ mod key;
 mod password;
 mod redact;
 
-pub use envelope::{Envelope, EnvelopeError, Sealed, SecretAad, SecretValue, dedup_mac};
+pub use envelope::{Envelope, EnvelopeError, Sealed, SecretAad, SecretValue, audit_key, dedup_mac};
 pub use error::VaultError;
 pub use key::{
     KEYRING_SERVICE, KeyStore, KeyStoreError, MasterKey, OsKeyring, VaultStart, initial_state,
