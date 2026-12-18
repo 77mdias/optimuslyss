@@ -15,9 +15,9 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf};
 
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, GetFileInformationByHandle,
-    GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED,
+    FILE_READ_ATTRIBUTES, GetFileInformationByHandle, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
 };
 
 /// Why a path is refused (A-07).
@@ -51,6 +51,9 @@ pub enum Refusal {
     OutsideRoot,
     /// The file is on another volume than the root.
     OtherVolume,
+    /// The file has more than one name (a hard link): another name may be
+    /// outside the root, so reading or writing it reaches that file (A-05).
+    HardLink,
 }
 
 impl std::fmt::Display for Refusal {
@@ -168,6 +171,17 @@ pub fn open(root: &Path, path: &Path, options: &OpenOptions) -> io::Result<File>
             .open(root.join(parent))?;
         check_handle(&root_dir, &dir)?;
     }
+    // An existing file is checked before `options` can truncate it: a hard link
+    // to a file outside would otherwise be emptied before the refusal.
+    match OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(NO_FOLLOW)
+        .open(root.join(&rel))
+    {
+        Ok(existing) => check_handle(&root_dir, &existing)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     let file = options
         .clone()
         .custom_flags(NO_FOLLOW)
@@ -183,6 +197,9 @@ fn check_handle(root: &File, file: &File) -> io::Result<()> {
     }
     if f.dwVolumeSerialNumber != r.dwVolumeSerialNumber {
         return Err(refused(Refusal::OtherVolume));
+    }
+    if f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 && f.nNumberOfLinks > 1 {
+        return Err(refused(Refusal::HardLink));
     }
     // Both come from the file system (long names, stored case), so an exact
     // component compare can only fail closed.
@@ -364,6 +381,15 @@ mod tests {
             "theirs"
         );
         let deep_text = std::fs::read_to_string(outside.join("sub").join("deep.txt"));
+        // A hard link inside root to a file outside: refused, and not truncated.
+        std::fs::hard_link(outside.join("secret.txt"), root.join("hl.txt")).unwrap();
+        let hl = Path::new("hl.txt");
+        assert_eq!(refusal(open(&root, hl, &read)), Refusal::HardLink);
+        assert_eq!(refusal(open(&root, hl, &write)), Refusal::HardLink);
+        assert_eq!(
+            std::fs::read_to_string(outside.join("secret.txt")).unwrap(),
+            "theirs"
+        );
         assert_eq!(deep_text.unwrap(), "theirs");
 
         let _ = std::fs::remove_dir_all(&root);
