@@ -14,6 +14,7 @@ workspace = true
 [dependencies]
 futures-core = { version = "0.3.34", default-features = false, features = ["alloc"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
+getrandom = "0.4"
 oly-domain = { version = "0.0.0", path = "../oly-domain" }
 # rustls + ring with the OS root store (rustls-native-certs). reqwest 0.13 only offers
 # rustls through rustls-platform-verifier, which pulls webpki-root-certs

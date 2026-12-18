@@ -1,0 +1,11 @@
+# Constructed on 2026-12-17 from https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events.md
+# ("the model does not always generate valid JSON ... Validate the arguments"): the argument pieces join into
+# text that is not JSON.
+data: {"id":"chatcmpl-123","object":"chat.completion.chunk","created":1694268190,"model":"gpt-6.3-astra","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_abc123","type":"function","function":{"name":"get_current_weather","arguments":"{\"location\": "}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-123","object":"chat.completion.chunk","created":1694268190,"model":"gpt-6.3-astra","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"Boston}"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-123","object":"chat.completion.chunk","created":1694268190,"model":"gpt-6.3-astra","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+

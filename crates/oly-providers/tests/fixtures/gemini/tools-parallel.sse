@@ -1,0 +1,8 @@
+# Constructed on 2026-12-17 from https://aistudio.google.com/docs/function-calling.md?generate-content=true
+# ("Parallel function calling") and https://aistudio.google.com/docs/thought-signatures.md?generate-content=true
+# ("Parallel Function Calls: the thought_signature is attached only to the first functionCall part"), with the
+# chunk envelope of stream.sse. Each functionCall part comes whole; no ids (they are optional); finishReason STOP.
+data: {"candidates":[{"content":{"parts":[{"text":"**Checking the lights**","thought":true}],"role":"model"},"index":0}],"usageMetadata":{"promptTokenCount":120,"thoughtsTokenCount":40,"totalTokenCount":160},"modelVersion":"gemini-3.8-flash","responseId":"aBcDeFgHiJkLmNoPqRsTuV"}
+
+data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"power_disco_ball","args":{"power":true}},"thoughtSignature":"CiQBVKhc7pXv9JsFgYmhSc..."},{"functionCall":{"name":"start_music","args":{"energetic":true,"loud":true}}},{"functionCall":{"name":"dim_lights","args":{"brightness":0.5}}}],"role":"model"},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":120,"candidatesTokenCount":30,"thoughtsTokenCount":40,"totalTokenCount":190},"modelVersion":"gemini-3.8-flash","responseId":"aBcDeFgHiJkLmNoPqRsTuV"}
+
