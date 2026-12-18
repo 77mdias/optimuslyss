@@ -433,7 +433,11 @@ impl Core {
         })
     }
 
-    async fn open_secret(&self, secret_id: &str, origin: &str) -> Result<SecretValue, ApiError> {
+    pub(crate) async fn open_secret(
+        &self,
+        secret_id: &str,
+        origin: &str,
+    ) -> Result<SecretValue, ApiError> {
         let keys = self.vault.keys()?;
         let sid = secret_id.to_owned();
         let row = self

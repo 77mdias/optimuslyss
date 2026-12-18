@@ -6,19 +6,12 @@ use oly_domain::policy::{IsolationStatus, McpState};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
+use oly_core::mcp::{ServerInput, ServerView};
+
 use crate::{ApiError, CallContext, Empty};
 
 #[cfg(test)]
-pub(crate) const PENDING: &[&str] = &[
-    "mcp.list",
-    "mcp.add",
-    "mcp.update",
-    "mcp.remove",
-    "mcp.start",
-    "mcp.stop",
-    "mcp.logs",
-    "mcp.tools",
-];
+pub(crate) const PENDING: &[&str] = &[];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "snake_case")]
@@ -220,45 +213,147 @@ pub struct McpToolList {
 }
 
 /// `mcp.list`.
-pub async fn mcp_list(_ctx: &CallContext, _p: Empty) -> Result<McpServerList, ApiError> {
-    Err(ApiError::not_implemented())
+pub async fn mcp_list(ctx: &CallContext, _p: Empty) -> Result<McpServerList, ApiError> {
+    let servers = ctx.core.mcp_list().await?;
+    Ok(McpServerList {
+        servers: servers.into_iter().map(server).collect(),
+    })
 }
 
 /// `mcp.add` ★.
-pub async fn mcp_add(_ctx: &CallContext, _p: McpAddParams) -> Result<McpServer, ApiError> {
-    Err(ApiError::not_implemented())
+pub async fn mcp_add(ctx: &CallContext, p: McpAddParams) -> Result<McpServer, ApiError> {
+    let input = ServerInput {
+        name: p.name,
+        transport: transport_name(p.transport).into(),
+        command: p.command,
+        args: p.args,
+        url: p.url,
+        env: p.env.into_iter().map(|e| (e.name, Some(e.value))).collect(),
+        headers: p
+            .headers
+            .into_iter()
+            .map(|e| (e.name, Some(e.value)))
+            .collect(),
+        start_mode: start_name(p.start).into(),
+        uses_network: p.uses_network,
+    };
+    ctx.core.mcp_add(input).await.map(server)
 }
 
-/// `mcp.update` ★.
-pub async fn mcp_update(_ctx: &CallContext, _p: McpUpdateParams) -> Result<McpServer, ApiError> {
-    Err(ApiError::not_implemented())
+/// `mcp.update` ★ when the command line, URL or a secret changes.
+pub async fn mcp_update(ctx: &CallContext, p: McpUpdateParams) -> Result<McpServer, ApiError> {
+    let current = ctx.core.mcp_get(&p.server_id).await?;
+    let input = ServerInput {
+        name: p.name,
+        transport: current.row.server.transport.clone(),
+        command: p.command,
+        args: p.args,
+        url: p.url,
+        env: p.env.into_iter().map(|e| (e.name, e.value)).collect(),
+        headers: p.headers.into_iter().map(|e| (e.name, e.value)).collect(),
+        start_mode: start_name(p.start).into(),
+        uses_network: p.uses_network,
+    };
+    ctx.core.mcp_update(&p.server_id, input).await.map(server)
 }
 
-/// `mcp.remove`: stops its processes, unlinks it from every agent and deletes
-/// its secrets.
-pub async fn mcp_remove(_ctx: &CallContext, _p: McpServerRef) -> Result<Empty, ApiError> {
-    Err(ApiError::not_implemented())
+/// `mcp.remove`.
+pub async fn mcp_remove(ctx: &CallContext, p: McpServerRef) -> Result<Empty, ApiError> {
+    ctx.core.mcp_remove(&p.server_id).await?;
+    Ok(Empty {})
 }
 
-/// `mcp.start`: stdio starts the probe (no agent folders, own state folder) to
-/// list tools and show the log; HTTP runs the connection test.
-pub async fn mcp_start(_ctx: &CallContext, _p: McpServerRef) -> Result<McpServer, ApiError> {
-    Err(ApiError::not_implemented())
+/// `mcp.start`: the probe of the MCP screen ("Iniciar de novo" too).
+pub async fn mcp_start(ctx: &CallContext, p: McpServerRef) -> Result<McpServer, ApiError> {
+    // A failure is the server's state and log, not the command's.
+    let _ = ctx.core.mcp_probe(&p.server_id).await;
+    ctx.core.mcp_get(&p.server_id).await.map(server)
 }
 
-/// `mcp.stop`: every process of the server.
-pub async fn mcp_stop(_ctx: &CallContext, _p: McpServerRef) -> Result<McpServer, ApiError> {
-    Err(ApiError::not_implemented())
+/// `mcp.stop`.
+pub async fn mcp_stop(ctx: &CallContext, p: McpServerRef) -> Result<McpServer, ApiError> {
+    ctx.core.mcp_stop(&p.server_id).await.map(server)
 }
 
 /// `mcp.logs`.
-pub async fn mcp_logs(_ctx: &CallContext, _p: McpLogsParams) -> Result<McpLogPage, ApiError> {
-    Err(ApiError::not_implemented())
+pub async fn mcp_logs(ctx: &CallContext, p: McpLogsParams) -> Result<McpLogPage, ApiError> {
+    let (lines, has_more) = ctx
+        .core
+        .mcp_logs(&p.server_id, p.before_seq, p.limit.unwrap_or(200));
+    Ok(McpLogPage { lines, has_more })
 }
 
 /// `mcp.tools`.
-pub async fn mcp_tools(_ctx: &CallContext, _p: McpServerRef) -> Result<McpToolList, ApiError> {
-    Err(ApiError::not_implemented())
+pub async fn mcp_tools(ctx: &CallContext, p: McpServerRef) -> Result<McpToolList, ApiError> {
+    let (tools, listed_at) = ctx.core.mcp_tools(&p.server_id).await?;
+    Ok(McpToolList {
+        server_id: p.server_id,
+        tools: tools
+            .into_iter()
+            .map(|t| McpTool {
+                name: t.name,
+                description: t.description,
+                writes: t.writes,
+                destructive: t.destructive,
+                sha256: t.sha256,
+            })
+            .collect(),
+        listed_at,
+    })
+}
+
+fn transport_name(t: McpTransport) -> &'static str {
+    match t {
+        McpTransport::Stdio => "stdio",
+        McpTransport::Http => "http",
+    }
+}
+
+fn start_name(s: McpStartMode) -> &'static str {
+    match s {
+        McpStartMode::OnDemand => "on_demand",
+        McpStartMode::Always => "always",
+    }
+}
+
+fn server(v: ServerView) -> McpServer {
+    let s = &v.row.server;
+    let names = |list: Vec<(String, String)>| {
+        list.into_iter()
+            .map(|(name, fingerprint)| SecretName { name, fingerprint })
+            .collect()
+    };
+    let stdio = s.transport != "http";
+    McpServer {
+        id: v.row.id.clone(),
+        name: s.name.clone(),
+        transport: if stdio {
+            McpTransport::Stdio
+        } else {
+            McpTransport::Http
+        },
+        command: s.command.clone(),
+        args: s.args.clone(),
+        url: s.url.clone(),
+        env: names(v.env),
+        headers: names(v.headers),
+        start: if s.start_mode == "always" {
+            McpStartMode::Always
+        } else {
+            McpStartMode::OnDemand
+        },
+        uses_network: s.uses_network,
+        state: v.status.state,
+        attempt: v.status.attempt,
+        last_error: v.status.last_error,
+        processes: v.processes,
+        memory_mb: None,
+        tools_count: v.tools_count,
+        tools_listed_at: v.row.tools_listed_at.clone(),
+        agent_ids: v.agent_ids,
+        isolation: v.isolation,
+        warnings: vec![],
+    }
 }
 
 #[cfg(test)]

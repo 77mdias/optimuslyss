@@ -505,6 +505,7 @@ impl Core {
             exec: agent.exec_enabled,
             budget: std::sync::Mutex::default(),
             denials: std::sync::atomic::AtomicU32::new(0),
+            mcp_tools: self.bound_tools(&agent.id).await,
         };
         let req = TurnRequest {
             model: model.model_id.clone(),

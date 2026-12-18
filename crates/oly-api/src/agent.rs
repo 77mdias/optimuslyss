@@ -441,16 +441,52 @@ pub async fn agent_grants_put(
 }
 
 /// `agent.mcp_get`.
-pub async fn agent_mcp_get(_ctx: &CallContext, _p: AgentRef) -> Result<AgentMcp, ApiError> {
-    Err(ApiError::not_implemented())
+pub async fn agent_mcp_get(ctx: &CallContext, p: AgentRef) -> Result<AgentMcp, ApiError> {
+    let servers = ctx.core.agent_mcp_get(&p.agent_id).await?;
+    Ok(AgentMcp {
+        agent_id: p.agent_id,
+        servers: servers
+            .into_iter()
+            .map(|(server_id, tools)| AgentMcpServer {
+                server_id,
+                tools: tools.map(|list| {
+                    list.into_iter()
+                        .map(|(name, allowed, read_only, sha256, changed)| AgentMcpTool {
+                            name,
+                            allowed,
+                            read_only,
+                            changed,
+                            sha256,
+                        })
+                        .collect()
+                }),
+            })
+            .collect(),
+    })
 }
 
 /// `agent.mcp_set` ★ when it widens.
-pub async fn agent_mcp_set(
-    _ctx: &CallContext,
-    _p: AgentMcpSetParams,
-) -> Result<AgentMcp, ApiError> {
-    Err(ApiError::not_implemented())
+pub async fn agent_mcp_set(ctx: &CallContext, p: AgentMcpSetParams) -> Result<AgentMcp, ApiError> {
+    let servers = p
+        .servers
+        .into_iter()
+        .map(|s| {
+            let tools = s.tools.map(|list| {
+                list.into_iter()
+                    .map(|t| (t.name, t.allowed, t.read_only, t.sha256))
+                    .collect()
+            });
+            (s.server_id, tools)
+        })
+        .collect();
+    ctx.core.agent_mcp_set(&p.agent_id, servers).await?;
+    agent_mcp_get(
+        ctx,
+        AgentRef {
+            agent_id: p.agent_id,
+        },
+    )
+    .await
 }
 
 fn icon_in(icon: AgentIcon) -> Icon {
