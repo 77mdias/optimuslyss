@@ -24,6 +24,7 @@ mod avatar;
 mod chat;
 pub mod connector;
 pub mod grants;
+pub mod memory;
 // Never in a release build: tests (`test-util`) and the dev demo only.
 #[cfg(any(debug_assertions, test, feature = "test-util"))]
 pub mod fake;

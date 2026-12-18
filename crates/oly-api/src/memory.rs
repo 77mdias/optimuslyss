@@ -7,13 +7,7 @@ use specta::Type;
 use crate::{ApiError, CallContext, Empty};
 
 #[cfg(test)]
-pub(crate) const PENDING: &[&str] = &[
-    "memory.list",
-    "memory.create",
-    "memory.update",
-    "memory.delete",
-    "memory.search",
-];
+pub(crate) const PENDING: &[&str] = &[];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "snake_case")]
@@ -138,30 +132,97 @@ pub struct MemorySearchPage {
 }
 
 /// `memory.list`.
-pub async fn memory_list(_ctx: &CallContext, _p: MemoryListParams) -> Result<MemoryPage, ApiError> {
-    Err(ApiError::not_implemented())
+pub async fn memory_list(ctx: &CallContext, p: MemoryListParams) -> Result<MemoryPage, ApiError> {
+    let (page, stats) = ctx
+        .core
+        .memory_list(&p.agent_id, tier_in(p.tier), p.cursor, p.limit)
+        .await?;
+    Ok(MemoryPage {
+        memories: page.items.into_iter().map(memory).collect(),
+        next_cursor: page.next_cursor,
+        stats: MemoryStats {
+            core_tokens: stats.core_tokens,
+            core_budget_tokens: stats.core_budget_tokens,
+            recall_count: stats.recall_count,
+            recall_limit: stats.recall_limit,
+        },
+    })
 }
 
 /// `memory.create`: `memory_too_long`, `memory_limit` (5,000 recall).
-pub async fn memory_create(_ctx: &CallContext, _p: MemoryCreateParams) -> Result<Memory, ApiError> {
-    Err(ApiError::not_implemented())
+pub async fn memory_create(ctx: &CallContext, p: MemoryCreateParams) -> Result<Memory, ApiError> {
+    ctx.core
+        .memory_create(&p.agent_id, &p.body, tier_in(p.tier))
+        .await
+        .map(memory)
 }
 
 /// `memory.update`.
-pub async fn memory_update(_ctx: &CallContext, _p: MemoryUpdateParams) -> Result<Memory, ApiError> {
-    Err(ApiError::not_implemented())
+pub async fn memory_update(ctx: &CallContext, p: MemoryUpdateParams) -> Result<Memory, ApiError> {
+    ctx.core
+        .memory_update(&p.memory_id, &p.body, tier_in(p.tier), p.user_locked)
+        .await
+        .map(memory)
 }
 
 /// `memory.delete`: deleted for good, FTS included (A-20). The 10 s undo of
 /// the design is the interface's: it calls this only when the undo expires.
-pub async fn memory_delete(_ctx: &CallContext, _p: MemoryRef) -> Result<Empty, ApiError> {
-    Err(ApiError::not_implemented())
+pub async fn memory_delete(ctx: &CallContext, p: MemoryRef) -> Result<Empty, ApiError> {
+    ctx.core.memory_delete(&p.memory_id).await?;
+    Ok(Empty {})
 }
 
 /// `memory.search`.
 pub async fn memory_search(
-    _ctx: &CallContext,
-    _p: MemorySearchParams,
+    ctx: &CallContext,
+    p: MemorySearchParams,
 ) -> Result<MemorySearchPage, ApiError> {
-    Err(ApiError::not_implemented())
+    let page = ctx
+        .core
+        .memory_search(&p.agent_id, &p.query, p.cursor, p.limit)
+        .await?;
+    Ok(MemorySearchPage {
+        hits: page
+            .items
+            .into_iter()
+            .map(|(m, ranges)| MemoryHit {
+                memory: memory(m),
+                marks: ranges
+                    .into_iter()
+                    .map(|(start, end)| TextRange { start, end })
+                    .collect(),
+            })
+            .collect(),
+        next_cursor: page.next_cursor,
+    })
+}
+
+fn tier_in(t: MemoryTier) -> oly_core::memory::Tier {
+    match t {
+        MemoryTier::Core => oly_core::memory::Tier::Core,
+        MemoryTier::Recall => oly_core::memory::Tier::Recall,
+    }
+}
+
+fn memory(m: oly_core::memory::MemoryRow) -> Memory {
+    Memory {
+        id: m.id,
+        agent_id: m.agent_id,
+        body: m.body,
+        tier: match m.tier {
+            oly_core::memory::Tier::Core => MemoryTier::Core,
+            oly_core::memory::Tier::Recall => MemoryTier::Recall,
+        },
+        author: match m.author {
+            oly_core::memory::Author::Agent => MemoryAuthor::Agent,
+            oly_core::memory::Author::User => MemoryAuthor::User,
+        },
+        user_locked: m.user_locked,
+        tainted: m.tainted,
+        source_task_id: m.source_task_id,
+        tokens: m.tokens,
+        excluded: m.excluded,
+        created_at: m.created_at,
+        updated_at: m.updated_at,
+    }
 }

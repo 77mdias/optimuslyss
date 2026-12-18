@@ -448,3 +448,11 @@ fn marks(highlighted: &str) -> Vec<(u32, u32)> {
     }
     out
 }
+
+/// The agent a memory belongs to (the owner's commands take only its id).
+pub fn agent_of(conn: &Connection, id: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row("SELECT agent_id FROM memories WHERE id = ?1", [id], |r| {
+        r.get(0)
+    })
+    .optional()
+}
