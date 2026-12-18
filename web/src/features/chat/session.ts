@@ -8,6 +8,24 @@ import { navigate } from "../../lib/router";
  */
 export const drafts = new Map<string, string>();
 let lastModel: ModelRef | undefined;
+let lastAgent: string | undefined;
+
+/** One-shot asks to the next conversation view: open the agent picker (Ctrl+Shift+N), focus an approval (Ctrl+Shift+A). */
+export const nextView: { pickAgent?: boolean; approvalId?: string } = {};
+
+export function getLastAgent() {
+  return lastAgent;
+}
+
+export function setLastAgent(id: string) {
+  lastAgent = id;
+}
+
+/** "Nova conversa" from an agent: a new chat with it. */
+export function startChatWithAgent(id: string) {
+  lastAgent = id;
+  navigate({ page: "chat" });
+}
 
 export function getLastModel() {
   return lastModel;
@@ -28,4 +46,7 @@ export function resetSession() {
   drafts.clear();
   pendingTurns.clear();
   lastModel = undefined;
+  lastAgent = undefined;
+  delete nextView.pickAgent;
+  delete nextView.approvalId;
 }

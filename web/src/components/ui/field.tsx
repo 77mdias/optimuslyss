@@ -4,6 +4,9 @@ import { cn } from "../../lib/utils";
 export const inputClass =
   "h-control w-full rounded-md border border-border-strong bg-surface px-2 text-base placeholder:text-muted read-only:bg-sunken disabled:opacity-50 aria-invalid:border-destructive";
 
+/** `inputClass` without the fixed height (tailwind-merge does not see `h-control` as a height). */
+export const textareaClass = `${inputClass.replace("h-control ", "")} py-1.5`;
+
 export function Input({ className, ...props }: ComponentProps<"input">) {
   return <input className={cn(inputClass, className)} {...props} />;
 }

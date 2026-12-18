@@ -75,7 +75,8 @@ describe("first opening, configured", () => {
     await ready();
     const nav = await screen.findByRole("navigation", { name: "Conversas" });
     expect(await within(nav).findByText("Suas conversas aparecem aqui.")).toBeTruthy();
-    expect(screen.getByRole("heading", { name: "Comece uma conversa" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Assistente" })).toBeTruthy();
+    expect(screen.getByText("Comece uma conversa com Assistente.")).toBeTruthy();
   });
 });
 
@@ -93,7 +94,7 @@ describe("conversation", () => {
     expect(await screen.findByRole("button", { name: "Parar geração" })).toBeTruthy();
     await waitFor(() => expect(screen.getByTestId("chat-status").textContent).toBe("Resposta pronta."), { timeout: 5000 });
     const reply = lastReply();
-    expect(within(reply).getByRole("heading", { level: 3 }).textContent).toMatch(/^Resposta de Claude Sonnet 4.5, /);
+    expect(within(reply).getByRole("heading", { level: 3 }).textContent).toMatch(/^Assistente · Claude Sonnet 4.5, /);
     expect(within(reply).getByText(/raciocínio médio/)).toBeTruthy();
     expect(within(reply).getByText(/\d+ entrada · \d+ saída · US\$ /)).toBeTruthy();
     expect(reply.getAttribute("aria-busy")).toBeNull();
@@ -147,7 +148,7 @@ describe("conversation", () => {
     await ready();
     const nav = await screen.findByRole("navigation", { name: "Conversas" });
     await user.click(within(nav).getByRole("link", { name: /Script de backup/ }));
-    await screen.findByText(/Resposta de Claude Haiku 4.5/);
+    await screen.findByText(/Assistente · Claude Haiku 4.5/);
     // Haiku declares no reasoning levels: the control is hidden.
     expect(screen.queryByRole("button", { name: /Raciocínio:/ })).toBeNull();
     await user.keyboard("{Control>}{Shift>}m{/Shift}{/Control}");
@@ -159,8 +160,8 @@ describe("conversation", () => {
     expect(await screen.findByRole("separator", { name: "" })).toBeTruthy();
     expect(screen.getByText("Modelo trocado para llama3.2:3b")).toBeTruthy();
     const headings = screen.getAllByRole("heading", { level: 3 }).map((h) => h.textContent);
-    expect(headings.filter((h) => h?.startsWith("Resposta de Claude Haiku 4.5"))).toHaveLength(1);
-    await waitFor(() => expect(screen.getAllByRole("heading", { level: 3 }).at(-1)?.textContent).toMatch(/^Resposta de llama3.2:3b \(Ollama\)/));
+    expect(headings.filter((h) => h?.startsWith("Assistente · Claude Haiku 4.5"))).toHaveLength(1);
+    await waitFor(() => expect(screen.getAllByRole("heading", { level: 3 }).at(-1)?.textContent).toMatch(/^Assistente · llama3.2:3b \(Ollama\)/));
   });
 
   it("says it is still waiting after 30 s without a delta, once", async () => {
@@ -215,7 +216,7 @@ describe("conversation", () => {
     await ready();
     const nav = await screen.findByRole("navigation", { name: "Conversas" });
     await user.click(within(nav).getByRole("link", { name: /Plano de testes/ }));
-    await screen.findByText(/Resposta de Claude Sonnet 4.5/);
+    await screen.findByText(/Assistente · Claude Sonnet 4.5/);
     await send(user, "Continue");
     await waitFor(() => expect(within(nav).getByRole("link", { name: /Plano de testes.*gerando resposta/ })).toBeTruthy());
     await user.click(within(nav).getByRole("link", { name: /Script de backup/ }));

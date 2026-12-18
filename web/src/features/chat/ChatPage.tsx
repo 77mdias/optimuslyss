@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useReducer, useRef, useState, type ReactNode } from "react";
-import { ArrowDown } from "lucide-react";
-import type { ApiError, Message, ModelRef, ReasoningEffort } from "../../api/bindings";
+import { ArrowDown, ArrowUp, FoldVertical } from "lucide-react";
+import type { ApiError, Message, ModelRef, ReasoningEffort, ThreadContext } from "../../api/bindings";
 import { asApiError, findModel, isUsable, useCore, useCoreEvent, usableModels } from "../../core/core";
 import { errorText, useT } from "../../i18n";
 import { setPrefs, usePrefs } from "../../lib/prefs";
@@ -9,17 +9,22 @@ import { hasNoModels, vendorName } from "../../lib/vendor";
 import { ContentHeader, ListLayout, ListToggle } from "../../app/layout";
 import { useShell, useTitle } from "../../app/shell-context";
 import { Button } from "../../components/ui/button";
-import { Banner, Skeleton, useAnnouncer } from "../../components/ui/misc";
+import { Banner, Hint, Skeleton, useAnnouncer } from "../../components/ui/misc";
+import { AgentAvatar } from "../../components/agent-avatar";
+import { AgentChip } from "./AgentPicker";
+import { agentOf, defaultAgent, focusApproval } from "./ApprovalCard";
 import { Composer } from "./Composer";
 import { AgentMessage, levelText, useModelName, UserMessage, type ErrorAction } from "./MessageView";
 import { ModelPicker, ReasoningPicker } from "./ModelPicker";
 import { Onboarding } from "./Onboarding";
 import { pendingTurns, withPending } from "../../core/pending";
-import { getLastModel, setLastModel } from "./session";
+import { getLastAgent, getLastModel, nextView, setLastAgent, setLastModel } from "./session";
 import { ThreadList } from "./ThreadList";
 
 const same = (a?: ModelRef | null, b?: ModelRef | null) => !!a && !!b && a.provider_id === b.provider_id && a.model_id === b.model_id;
-const running = (m: Message) => m.turn?.status === "running" || m.turn?.status === "queued";
+const running = (m: Message) => m.turn?.status === "running" || m.turn?.status === "queued" || m.turn?.status === "waiting_approval";
+/** Window use per thread, from `thread.context` after each turn (design 5.6.1); kept across remounts. */
+const contexts = new Map<string, ThreadContext>();
 
 /** Is any Radix layer (dialog, menu, popover) open? Esc then belongs to it, not to "stop". */
 function layerOpen() {
@@ -50,6 +55,11 @@ function Conversation({ id }: { id?: string }) {
   const [chosen, setChosen] = useState<ModelRef | null>(null);
   const [chosenLevel, setChosenLevel] = useState<ReasoningEffort | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [chosenAgent, setChosenAgent] = useState<string>();
+  const [agentPickerOpen, setAgentPickerOpen] = useState(() => !id && !!nextView.pickAgent);
+  const [context, setContext] = useState(() => (id ? contexts.get(id) : undefined));
+  const [noUtility, setNoUtility] = useState(false);
+  const [pillVisible, setPillVisible] = useState(false);
   const [resendOnPick, setResendOnPick] = useState<string>();
   const [hint, setHint] = useState<string>();
   const [tick, bump] = useReducer((x: number) => x + 1, 0);
@@ -60,6 +70,10 @@ function Conversation({ id }: { id?: string }) {
 
   const usable = usableModels(core);
   const thread = core.threads?.find((x) => x.id === id);
+  const agents = core.agents;
+  const recentAgent = agents?.find((a) => a.id === (chosenAgent ?? getLastAgent()) && !a.archived_at);
+  const agent = id ? agentOf(agents, thread?.agent_id) : (recentAgent ?? defaultAgent(agents));
+  const pendingHere = core.pending.filter((a) => a.thread_id === id);
   void tick; // re-render when a pending turn is added
   const view = history ? withPending(history, id) : undefined;
   const lastTurn = [...(view ?? [])].reverse().find((m) => m.turn)?.turn;
@@ -67,7 +81,8 @@ function Conversation({ id }: { id?: string }) {
   const derived: ModelRef | null = id
     ? (lastTurn?.model ?? thread?.last_model ?? null)
     : (() => {
-        const candidates = [getLastModel(), core.threads?.[0]?.last_model];
+        // A new chat starts with the agent's default model (design 5.10.1), then the last one used.
+        const candidates = [agent?.model, getLastModel(), core.threads?.[0]?.last_model];
         const ok = candidates.find((c) => usable.some((u) => same({ provider_id: u.provider.id, model_id: u.model.id }, c)));
         const first = usable[0];
         return ok ?? (first ? { provider_id: first.provider.id, model_id: first.model.id } : null);
@@ -82,7 +97,19 @@ function Conversation({ id }: { id?: string }) {
 
   useTitle(thread?.title ?? t("chat.newTitle"));
 
+  useEffect(() => {
+    delete nextView.pickAgent;
+    if (id) return;
+    const pick = () => {
+      delete nextView.pickAgent;
+      setAgentPickerOpen(true);
+    };
+    addEventListener("oly-pick-agent", pick);
+    return () => removeEventListener("oly-pick-agent", pick);
+  }, [id]);
+
   const [statusRef, announce] = useAnnouncer();
+  const remember = core.rememberApprovals;
   const sending = useRef(false);
 
   const load = useCallback(async () => {
@@ -100,11 +127,13 @@ function Conversation({ id }: { id?: string }) {
       setHistory(page.messages);
       setCursor(page.next_cursor);
       setLoadError(undefined);
+      // Approval cards of this chat, decided ones included (their one-line summary).
+      core.api.approvalList({ status: null, thread_id: id }).then((r) => remember(r.approvals), () => {});
       return page.messages;
     } catch (e) {
       setLoadError(asApiError(e));
     }
-  }, [core.api, core.streams, core.bus, id]);
+  }, [core.api, core.streams, core.bus, remember, id]);
 
   useEffect(() => {
     // State is set in the promise callbacks, after the effect body.
@@ -114,7 +143,14 @@ function Conversation({ id }: { id?: string }) {
 
   useCoreEvent((e) => {
     const d = e.data;
-    if (d.kind !== "task_updated" || d.thread_id !== id || d.status === "running" || d.status === "queued") return;
+    if (d.kind === "thread_context" && d.thread_id === id) {
+      const ctx: ThreadContext = d;
+      contexts.set(d.thread_id, ctx);
+      setContext(ctx);
+      if (ctx.compacted_message_id) announce(t("a11y.chat.compacted"));
+      return;
+    }
+    if (d.kind !== "task_updated" || d.thread_id !== id || d.status === "running" || d.status === "queued" || d.status === "waiting_approval") return;
     void load().then((messages) => {
       if (!messages) return;
       if (d.status === "done") announce(t("a11y.chat.done"));
@@ -140,8 +176,10 @@ function Conversation({ id }: { id?: string }) {
     const reasoning = m?.reasoning_levels.length ? (same(ref, model) ? level : m.default_reasoning) : null;
     setSendError(undefined);
     try {
-      const r = await core.api.chatSend({ thread_id: id ?? null, text, model: ref, reasoning });
+      // The agent goes with the first message only; afterwards it is fixed in the thread (C-24).
+      const r = await core.api.chatSend({ thread_id: id ?? null, agent_id: id ? undefined : (agent?.id ?? null), text, model: ref, reasoning });
       setLastModel(ref);
+      if (agent) setLastAgent(agent.id);
       const now = new Date().toISOString();
       const provider = core.providers?.find((p) => p.id === ref.provider_id);
       // The typed text is never kept: the user message shown is the one the core saved, with a
@@ -259,6 +297,12 @@ function Conversation({ id }: { id?: string }) {
           return [switchModel];
         case "local_unreachable":
           return [{ label: t("onboarding.local.retry"), run: () => void core.scanLocal() }, switchModel];
+        case "agent_no_model":
+          return [{ label: t("chat.chooseModel"), run: switchModel.run }];
+        case "compaction_stalled":
+          return [{ label: t("chat.newChat"), run: () => navigate({ page: "chat" }) }, switchModel];
+        case "utility_model_failed":
+          return [{ label: t("chat.context.chooseUtility"), run: () => navigate({ page: "settings" }) }];
       }
       const acts: ErrorAction[] = [];
       if (e.retryable && userText) acts.push({ label: t("chat.error.retry"), run: () => void send(userText) }, switchModel);
@@ -281,10 +325,68 @@ function Conversation({ id }: { id?: string }) {
     return t("chat.unavailable.gone");
   }
 
+  // Ctrl+Shift+A (or a link) asked to focus an approval of this chat: once its card is on screen.
+  useEffect(() => {
+    const go = () => {
+      const target = nextView.approvalId;
+      if (target && focusApproval(target)) delete nextView.approvalId;
+    };
+    const timer = setTimeout(go, 0);
+    addEventListener("oly-focus-approval", go);
+    return () => {
+      clearTimeout(timer);
+      removeEventListener("oly-focus-approval", go);
+    };
+  }, [history, core.approvals]);
+
+  // "Pedido de aprovação ↑" while a pending card of this chat is out of view (design 5.8).
+  const checkPill = useCallback(() => {
+    const box = scrollRef.current?.getBoundingClientRect();
+    const out = pendingHere.some((a) => {
+      const el = document.querySelector(`[data-approval="${CSS.escape(a.id)}"]`);
+      if (!el || !box) return false;
+      const r = el.getBoundingClientRect();
+      return r.bottom < box.top || r.top > box.bottom;
+    });
+    setPillVisible(out);
+  }, [pendingHere]);
+  useEffect(() => {
+    const timer = setTimeout(checkPill, 0);
+    return () => clearTimeout(timer);
+  }, [checkPill]);
+
+  // At 75 % without a utility model nothing will summarise the chat: say so once (5.6.1).
+  const percent = context?.window ? Math.round((context.used_tokens / context.window) * 100) : 0;
+  useEffect(() => {
+    if (percent < 75) return;
+    let live = true;
+    core.api.settingsGet({}).then((st) => live && setNoUtility(!st.utility_model), () => {});
+    return () => {
+      live = false;
+    };
+  }, [core.api, percent]);
+
   const items: ReactNode[] = [];
   let lastAgent = undefined as Message["turn"] | undefined;
   (view ?? []).forEach((m, i) => {
-    if (m.role === "user") {
+    if (m.role === "system") {
+      items.push(
+        <div key={m.id} role="separator" className="flex flex-col gap-1 text-xs text-muted">
+          <span className="flex items-center gap-3">
+            <span aria-hidden className="h-px flex-1 bg-border" />
+            <FoldVertical aria-hidden className="size-4" />
+            {t("chat.compacted")}
+            <span aria-hidden className="h-px flex-1 bg-border" />
+          </span>
+          {m.text && (
+            <details className="self-center text-sm">
+              <summary className="cursor-pointer">{t("chat.compacted.show")}</summary>
+              <p className="mt-1 whitespace-pre-wrap text-foreground">{m.text}</p>
+            </details>
+          )}
+        </div>,
+      );
+    } else if (m.role === "user") {
       const next = view?.[i + 1]?.role === "agent" ? view[i + 1]?.turn : undefined;
       if (lastAgent && next && !same(lastAgent.model, next.model))
         items.push(<Divider key={`d-${m.id}`}>{t("chat.switch.model", { model: name(next.model) })}</Divider>);
@@ -292,7 +394,7 @@ function Conversation({ id }: { id?: string }) {
         items.push(<Divider key={`d-${m.id}`}>{t("chat.switch.reasoning", { level: levelText(t, next.reasoning) })}</Divider>);
       items.push(<UserMessage key={m.id} message={m} />);
     } else {
-      items.push(<AgentMessage key={m.turn?.task_id ?? m.id} message={m} announce={announce} errorActions={errorActions(m)} />);
+      items.push(<AgentMessage key={m.turn?.task_id ?? m.id} message={m} agent={agent} announce={announce} errorActions={errorActions(m)} />);
       if (m.turn) lastAgent = m.turn;
     }
   });
@@ -305,7 +407,27 @@ function Conversation({ id }: { id?: string }) {
     <>
       <ContentHeader>
         <ListToggle label={t("nav.showList")} />
-        <h1 className="truncate font-semibold">{thread?.title ?? t("chat.newTitle")}</h1>
+        <AgentChip
+          agent={agent}
+          agents={agents ?? []}
+          fixed={!!id}
+          open={agentPickerOpen}
+          onOpenChange={setAgentPickerOpen}
+          onChange={(next) => {
+            setChosenAgent(next);
+            setChosen(null); // the composer takes the new agent's default model
+            setLastAgent(next);
+          }}
+        />
+        <h1 className="min-w-0 flex-1 truncate font-semibold">{thread?.title ?? t("chat.newTitle")}</h1>
+        {percent >= 60 && (
+          <Hint text={t("chat.context.meterHint")}>
+            <span tabIndex={0} className="tabular shrink-0 text-sm text-muted">
+              {t("chat.context.meter", { percent: `${percent}%` })}
+              <span className="sr-only">. {t("chat.context.meterHint")}</span>
+            </span>
+          </Hint>
+        )}
       </ContentHeader>
       <div ref={statusRef} role="status" data-testid="chat-status" className="sr-only" />
       <main id="main" tabIndex={-1} data-region className="relative flex min-h-0 flex-1 flex-col">
@@ -317,6 +439,7 @@ function Conversation({ id }: { id?: string }) {
             const el = e.currentTarget;
             stick.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 48;
             if (stick.current) setShowJump(false);
+            if (pendingHere.length) checkPill();
           }}
         >
           <div ref={contentRef} className="mx-auto flex max-w-content flex-col gap-6 px-4 py-6">
@@ -340,14 +463,29 @@ function Conversation({ id }: { id?: string }) {
               </div>
             ) : view.length === 0 ? (
               <div className="flex flex-col items-center gap-1 py-16 text-center">
-                <h2 className="text-xl font-semibold">{t("chat.empty.title")}</h2>
-                {model && <p className="text-muted">{t("chat.empty.body", { model: name(model) })}</p>}
+                {agent && <AgentAvatar agent={agent} size={64} className="mb-2" />}
+                <h2 className="text-xl font-semibold">{agent ? agent.name : t("chat.empty.title")}</h2>
+                {agent?.role && <p className="text-muted">{agent.role}</p>}
+                {agent?.description && <p className="max-w-md text-muted">{agent.description}</p>}
+                {agent && <p className="mt-2">{t("chat.empty.agent", { agent: agent.name })}</p>}
+                {model && <p className="text-sm text-muted">{t("chat.empty.body", { model: name(model) })}</p>}
               </div>
             ) : (
               items
             )}
           </div>
         </div>
+        {pillVisible && pendingHere[0] && (
+          <Button
+            size="sm"
+            variant="primary"
+            className="anim-fade absolute bottom-56 left-1/2 -translate-x-1/2 shadow-overlay"
+            onClick={() => pendingHere[0] && focusApproval(pendingHere[0].id)}
+          >
+            <ArrowUp aria-hidden />
+            {t("approval.jump")}
+          </Button>
+        )}
         {showJump && (
           <Button
             size="sm"
@@ -390,8 +528,21 @@ function Conversation({ id }: { id?: string }) {
               </Banner>
             )
           )}
-          {sendError && <Banner tone="danger">{errorText(t, sendError, { vendor: found?.provider ? vendorName(found.provider.vendor, t) : "" })}</Banner>}
+          {percent >= 75 && noUtility && (
+            <Banner tone="info" live={false} actions={<Button size="sm" onClick={() => navigate({ page: "settings" })}>{t("chat.context.chooseUtility")}</Button>}>
+              {t("chat.context.noUtility")}
+            </Banner>
+          )}
+          {sendError && <Banner tone="danger">{errorText(t, sendError, { vendor: found?.provider ? vendorName(found.provider.vendor, t) : "", agent: agent?.name ?? "" })}</Banner>}
         </div>
+        {id && agent?.archived_at ? (
+          <div className="mx-auto mb-4 flex w-full max-w-content flex-wrap items-center gap-3 rounded-md border border-border bg-sunken px-4 py-3">
+            <p className="min-w-0 flex-1">{t("chat.archived", { name: agent.name })}</p>
+            <Button size="sm" onClick={() => void core.api.agentUnarchive({ agent_id: agent.id }).then(() => core.reloadAgents(), () => {})}>
+              {t("common.unarchive")}
+            </Button>
+          </div>
+        ) : (
         <Composer
           key={id ?? "new"}
           draftKey={id ?? "new"}
@@ -402,9 +553,10 @@ function Conversation({ id }: { id?: string }) {
           onSend={(text) => send(text)}
           onStop={stop}
         >
-          <ModelPicker value={model} onChange={choose} open={pickerOpen} onOpenChange={(o) => (setPickerOpen(o), !o && setResendOnPick(undefined))} />
+          <ModelPicker value={model} agentDefault={agent?.model} onChange={choose} open={pickerOpen} onOpenChange={(o) => (setPickerOpen(o), !o && setResendOnPick(undefined))} />
           <ReasoningPicker levels={levels} value={level} onChange={setChosenLevel} />
         </Composer>
+        )}
       </main>
     </>
   );

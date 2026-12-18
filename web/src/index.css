@@ -286,3 +286,60 @@ body {
 .md hr {
   border-color: var(--border);
 }
+
+/* Agent avatar (M2 design 5.4.1, plan §3.5): the colour layer takes the figure's shape; the
+   white image is multiplied over it (`mix-blend-multiply` on the <img>), inside `isolation: isolate`. */
+.avatar-paint {
+  background-color: var(--avatar-color);
+  -webkit-mask-image: var(--avatar-url);
+  mask-image: var(--avatar-url);
+  -webkit-mask-size: 100% 100%;
+  mask-size: 100% 100%;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+}
+
+/* Approval card (M2 §10): arrives with a lift; with reduced motion, opacity only. */
+@keyframes oly-card-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+.anim-card {
+  animation: oly-card-in var(--motion-base) var(--ease-out);
+}
+.anim-fade {
+  animation: oly-fade-in var(--motion-fast) var(--ease-out);
+}
+/* Over-budget part of the core-memory bar: a pattern, not just a colour (M2 §11). */
+.budget-over {
+  background: repeating-linear-gradient(45deg, var(--warning) 0 4px, transparent 4px 8px);
+}
+@media (prefers-reduced-motion: reduce) {
+  .anim-card {
+    animation: oly-fade-in var(--motion-fast) linear;
+  }
+  .anim-fade {
+    animation: none;
+  }
+}
+
+/* Audit table under 720 px (M2 4.3): each row becomes a two-line block, same reading order. */
+@media (max-width: 719px) {
+  .audit-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .audit-table tr.audit-row {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    column-gap: 12px;
+  }
+  .audit-table tr.audit-row > td {
+    display: block;
+  }
+}

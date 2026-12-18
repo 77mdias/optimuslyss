@@ -1,6 +1,8 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type {
   AddApiKeyParams,
+  Agent,
+  Approval,
   ApiError,
   CatalogStatus,
   commands,
@@ -16,10 +18,23 @@ import type {
 import { EventBus } from "./events";
 import { pendingTurns } from "./pending";
 import { StreamStore } from "./stream";
+import { getPrefs } from "../lib/prefs";
 
 export type Api = ReturnType<typeof commands>;
 
-export const TOPICS = ["task.stream", "task.updated", "usage.recorded", "provider.status", "vault.status"];
+export const TOPICS = [
+  "task.stream",
+  "task.updated",
+  "usage.recorded",
+  "provider.status",
+  "vault.status",
+  "approval.requested",
+  "approval.decided",
+  "mcp.status",
+  "mcp.log",
+  "memory.changed",
+  "thread.context",
+];
 const BOOT_TIMEOUT_MS = 10_000;
 
 export function asApiError(e: unknown): ApiError {
@@ -46,6 +61,13 @@ export type Core = {
   threads?: ThreadSummary[];
   threadsError?: ApiError;
   threadsMore: boolean;
+  /** Every agent, archived ones too (the list footer, old chats). */
+  agents?: Agent[];
+  agentsError?: ApiError;
+  /** Pending approvals, oldest first: rail badge, window title, Ctrl+Shift+A (C-16). */
+  pending: Approval[];
+  /** Approvals seen in this session (requested, decided, listed), by id. */
+  approvals: Record<string, Approval>;
   start: () => void;
   setVault: (v: VaultStatus) => void;
   reloadProviders: () => Promise<Provider[]>;
@@ -56,6 +78,10 @@ export type Core = {
   removeProvider: (id: string) => Promise<void>;
   reloadThreads: () => Promise<void>;
   loadMoreThreads: () => Promise<void>;
+  reloadAgents: () => Promise<Agent[]>;
+  reloadApprovals: () => Promise<void>;
+  /** Keeps approvals fetched by a screen (a thread's history) and their latest state. */
+  rememberApprovals: (list: Approval[]) => void;
 };
 
 const Ctx = createContext<Core | null>(null);
@@ -82,6 +108,12 @@ export function isUsable(p: Provider) {
 }
 
 export type ModelChoice = { provider: Provider; model: Model };
+
+/** Active agents first in the user's collation; archived ones are filtered by the caller. */
+export function sortAgents(list: Agent[], lang: string) {
+  const c = new Intl.Collator(lang, { sensitivity: "base" });
+  return [...list].sort((a, b) => c.compare(a.name, b.name));
+}
 
 /** Usable models, grouped in provider order. */
 export function usableModels(core: Pick<Core, "providers" | "models">): ModelChoice[] {
@@ -117,6 +149,9 @@ export function CoreProvider({ api, children }: { api: Api; children: ReactNode 
   const [threads, setThreads] = useState<ThreadSummary[]>();
   const [threadsError, setThreadsError] = useState<ApiError>();
   const [threadsCursor, setThreadsCursor] = useState<string | null>(null);
+  const [agents, setAgents] = useState<Agent[]>();
+  const [agentsError, setAgentsError] = useState<ApiError>();
+  const [approvals, setApprovals] = useState<Record<string, Approval>>({});
   const modelsRef = useRef(models);
   useEffect(() => {
     modelsRef.current = models;
@@ -185,10 +220,41 @@ export function CoreProvider({ api, children }: { api: Api; children: ReactNode 
     }
   }, [api, threadsCursor]);
 
+  const reloadAgents = useCallback(async () => {
+    try {
+      const { agents } = await api.agentList({ include_archived: true });
+      setAgents(agents);
+      setAgentsError(undefined);
+      return agents;
+    } catch (e) {
+      setAgentsError(asApiError(e));
+      return [];
+    }
+  }, [api]);
+
+  const rememberApprovals = useCallback((list: Approval[]) => {
+    if (list.length) setApprovals((m) => ({ ...m, ...Object.fromEntries(list.map((a) => [a.id, a])) }));
+  }, []);
+
+  const reloadApprovals = useCallback(async () => {
+    try {
+      const { approvals: list } = await api.approvalList({ status: "pending", thread_id: null });
+      // A pending one that is no longer listed was decided while the window missed the event.
+      setApprovals((m) => {
+        const next = { ...m };
+        for (const a of Object.values(next)) if (a.status === "pending" && !list.some((x) => x.id === a.id)) next[a.id] = { ...a, status: "expired" };
+        for (const a of list) next[a.id] = a;
+        return next;
+      });
+    } catch {
+      // The badge just stays as it was; the next event or reload fixes it.
+    }
+  }, [api]);
+
   const loadData = useCallback(async () => {
     api.catalogStatus({}).then(setCatalog, () => {});
-    await Promise.all([reloadProviders().then(() => scanLocal().catch(() => [])), reloadThreads()]);
-  }, [api, reloadProviders, scanLocal, reloadThreads]);
+    await Promise.all([reloadProviders().then(() => scanLocal().catch(() => [])), reloadThreads(), reloadAgents(), reloadApprovals()]);
+  }, [api, reloadProviders, scanLocal, reloadThreads, reloadAgents, reloadApprovals]);
 
   const vaultOpen = useRef(false);
   const setVault = useCallback(
@@ -206,7 +272,8 @@ export function CoreProvider({ api, children }: { api: Api; children: ReactNode 
     setBoot({ phase: "connecting" });
     try {
       const timeout = new Promise<never>((_, reject) => setTimeout(() => reject({ code: "timeout", message_key: "errors.timeout", params: {}, retryable: true }), BOOT_TIMEOUT_MS));
-      await Promise.race([api.appHello({ protocol_version: 1, client: "web" }), timeout]);
+      // `locale` names the M1 default agent on migration and the native dialogs (plan D-M2-3).
+      await Promise.race([api.appHello({ protocol_version: 1, client: "web", locale: getPrefs().lang }), timeout]);
       await api.appSubscribe({ topics: TOPICS }, bus.receive);
       setBoot({ phase: "ready" });
       setVault(await api.vaultStatus({}));
@@ -261,8 +328,9 @@ export function CoreProvider({ api, children }: { api: Api; children: ReactNode 
         else if (topic === "provider.status") void reloadProviders();
         else if (topic === "task.updated") void reloadThreads();
         else if (topic === "vault.status") api.vaultStatus({}).then(setVault, () => {});
+        else if (topic.startsWith("approval.")) void reloadApprovals();
       }),
-    [api, bus, streams, reloadProviders, reloadThreads, setVault],
+    [api, bus, streams, reloadProviders, reloadThreads, setVault, reloadApprovals],
   );
 
   useEffect(
@@ -272,7 +340,7 @@ export function CoreProvider({ api, children }: { api: Api; children: ReactNode 
         if (d.kind === "provider_status") {
           setProviders((list) => list?.map((p) => (p.id === d.provider_id ? { ...p, status: d.status, status_detail: d.detail } : p)));
           if (d.status === "connected" && !modelsRef.current[d.provider_id]) void loadModels(d.provider_id);
-        } else if (d.kind === "task_updated" && d.status !== "running" && d.status !== "queued") {
+        } else if (d.kind === "task_updated" && d.status !== "running" && d.status !== "queued" && d.status !== "waiting_approval") {
           void reloadThreads();
           bus.forget(`task.stream:${d.task_id}`);
           // A reply on screen cleans up after reloading its history; nobody else will.
@@ -282,9 +350,15 @@ export function CoreProvider({ api, children }: { api: Api; children: ReactNode 
           }
         } else if (d.kind === "vault_status") {
           setVault({ state: d.state, source: d.source });
+        } else if (d.kind === "approval_requested" || d.kind === "approval_decided") {
+          const approval: Approval = d;
+          setApprovals((m) => ({ ...m, [approval.id]: approval }));
+          // Agents and threads carry the pending counts (list dots).
+          void reloadThreads();
+          void reloadAgents();
         }
       }),
-    [bus, streams, loadModels, reloadThreads, setVault],
+    [bus, streams, loadModels, reloadThreads, setVault, reloadAgents],
   );
 
   const started = useRef(false);
@@ -310,6 +384,12 @@ export function CoreProvider({ api, children }: { api: Api; children: ReactNode 
     threads,
     threadsError,
     threadsMore: threadsCursor !== null,
+    agents,
+    agentsError,
+    pending: Object.values(approvals)
+      .filter((a) => a.status === "pending")
+      .sort((a, b) => a.requested_at.localeCompare(b.requested_at)),
+    approvals,
     start: () => void start(),
     setVault,
     reloadProviders,
@@ -320,6 +400,9 @@ export function CoreProvider({ api, children }: { api: Api; children: ReactNode 
     removeProvider,
     reloadThreads,
     loadMoreThreads,
+    reloadAgents,
+    reloadApprovals,
+    rememberApprovals,
   };
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

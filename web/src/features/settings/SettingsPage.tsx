@@ -1,12 +1,16 @@
-import { useCore } from "../../core/core";
-import { useT } from "../../i18n";
+import "../../i18n/studio";
+import { useEffect, useState } from "react";
+import type { ModelRef, Settings } from "../../api/bindings";
+import { asApiError, useCore } from "../../core/core";
+import { errorText, useT } from "../../i18n";
 import { fmtDate } from "../../lib/format";
 import { setPrefs, usePrefs, type Lang, type Theme } from "../../lib/prefs";
 import { ContentHeader } from "../../app/layout";
 import { useShell, useTitle } from "../../app/shell-context";
 import { Button } from "../../components/ui/button";
 import { inputClass } from "../../components/ui/field";
-import { useAnnouncer } from "../../components/ui/misc";
+import { Banner, useAnnouncer } from "../../components/ui/misc";
+import { ModelPicker } from "../chat/ModelPicker";
 
 const THEMES: Theme[] = ["system", "light", "dark"];
 
@@ -26,6 +30,23 @@ export function SettingsPage() {
     setPrefs(patch);
     announce(t("settings.saved"));
   };
+
+  // Instance settings the core keeps (M2 5.13): the utility model that summarises long chats.
+  const [instance, setInstance] = useState<Settings>();
+  const [instanceError, setInstanceError] = useState<ReturnType<typeof asApiError>>();
+  const [pickerOpen, setPickerOpen] = useState(false);
+  useEffect(() => {
+    core.api.settingsGet({}).then(setInstance, (e) => setInstanceError(asApiError(e)));
+  }, [core.api]);
+  async function utility(model: ModelRef | null) {
+    if (!instance) return;
+    try {
+      setInstance(await core.api.settingsUpdate({ ...instance, utility_model: model }));
+      announce(t("settings.utility.saved"));
+    } catch (e) {
+      setInstanceError(asApiError(e));
+    }
+  }
 
   return (
     <div className="flex min-w-0 flex-1 flex-col">
@@ -59,6 +80,29 @@ export function SettingsPage() {
                 English
               </option>
             </select>
+          </section>
+
+          <section className="flex flex-col items-start gap-2">
+            <h2 className="text-lg font-semibold">{t("settings.utility.title")}</h2>
+            <p className="text-sm text-muted">{t("settings.utility.hint")}</p>
+            {instanceError && <Banner tone="danger">{errorText(t, instanceError)}</Banner>}
+            {instance && (
+              <div className="flex flex-wrap items-center gap-2">
+                <ModelPicker value={instance.utility_model} onChange={(m) => void utility(m)} open={pickerOpen} onOpenChange={setPickerOpen} side="bottom" />
+                {instance.utility_model && (
+                  <Button size="sm" variant="ghost" onClick={() => void utility(null)}>
+                    {t("settings.utility.clear")}
+                  </Button>
+                )}
+              </div>
+            )}
+          </section>
+
+          <section className="flex flex-col items-start gap-2">
+            <h2 className="text-lg font-semibold">{t("settings.audit.title")}</h2>
+            <a href="#/settings/audit" className="text-primary underline underline-offset-2">
+              {t("settings.audit.open")}
+            </a>
           </section>
 
           <section className="flex flex-col gap-2">

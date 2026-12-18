@@ -265,7 +265,10 @@ function Content({
                       </th>
                       <td>
                         <span className="flex items-center gap-2">
-                          <span aria-hidden className="inline-block h-2 rounded-sm bg-primary" style={{ width: `${Math.max(1, (r.est_cost_musd / maxDay) * 120)}px` }} />
+                          {/* No bar at zero (issue #34): a 1 px minimum read as a stray mark before "US$ 0,00". */}
+                          {r.est_cost_musd > 0 && (
+                            <span data-cost-bar aria-hidden className="inline-block h-2 rounded-sm bg-primary" style={{ width: `${Math.max(1, (r.est_cost_musd / maxDay) * 120)}px` }} />
+                          )}
                           {money(r.est_cost_musd)}
                           {r.unpriced_turns > 0 && (
                             <Hint text={t("costs.dayHasUnknown")}>

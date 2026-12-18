@@ -18,7 +18,7 @@ export function renderApp(options: MockOptions & { route?: string } = {}) {
   showNotice(undefined);
   resetSession();
   history.replaceState(null, "", `#${route}`);
-  const mock = new MockTransport({ firstDeltaMs: 5, batchMs: [1, 3], ...mockOptions });
+  const mock = new MockTransport({ firstDeltaMs: 5, batchMs: [1, 3], stepMs: 5, ...mockOptions });
   const user = userEvent.setup();
   // StrictMode as in main.tsx: effects run twice, so double subscriptions and loads show up here.
   const utils = render(

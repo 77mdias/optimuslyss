@@ -1,7 +1,7 @@
 import { lazy, memo, Suspense, useEffect, useState, type ReactNode } from "react";
 import * as Pop from "@radix-ui/react-popover";
 import { Check, CircleStop, Copy, Info, TriangleAlert } from "lucide-react";
-import type { ApiError, Message, ModelRef, ReasoningEffort, Turn } from "../../api/bindings";
+import type { Agent, ApiError, Message, ModelRef, ReasoningEffort, Turn } from "../../api/bindings";
 import { findModel, useCore } from "../../core/core";
 import { useLive } from "../../core/stream";
 import { errorText, useT, type MessageKey, type T } from "../../i18n";
@@ -9,6 +9,8 @@ import { fmtMoney, fmtTime, fmtTokens } from "../../lib/format";
 import { usePrefs, type Lang } from "../../lib/prefs";
 import { hostOf, vendorName } from "../../lib/vendor";
 import { IconButton, popoverClass } from "../../components/ui/misc";
+import { AgentAvatar } from "../../components/agent-avatar";
+import { ToolSteps } from "./ToolSteps";
 
 // Markdown (react-markdown + remark-gfm) is its own chunk: loaded with the first reply shown.
 const Markdown = lazy(() => import("./Markdown").then((m) => ({ default: m.Markdown })));
@@ -58,10 +60,13 @@ export type ErrorAction = { label: string; run: () => void };
  */
 export function AgentMessage({
   message,
+  agent,
   errorActions,
   announce,
 }: {
   message: Message;
+  /** The thread's agent (M2): its avatar and name head the reply (design 5.10.2). */
+  agent?: Agent;
   errorActions?: (e: ApiError) => ErrorAction[];
   announce: (text: string) => void;
 }) {
@@ -70,7 +75,7 @@ export function AgentMessage({
   const core = useCore();
   const name = useModelName();
   const turn = message.turn;
-  const running = turn?.status === "running" || turn?.status === "queued";
+  const running = turn?.status === "running" || turn?.status === "queued" || turn?.status === "waiting_approval";
   const live = useLive(core.streams, running ? turn?.task_id : undefined);
   const [slow, setSlow] = useState(false);
   const found = findModel(core, turn?.model);
@@ -80,7 +85,9 @@ export function AgentMessage({
   const useLiveText = live && !live.gap && live.text.length >= message.text.length;
   const text = useLiveText ? live.text : message.text;
   const reasoning = live && !live.gap && live.reasoning.length >= (message.reasoning_text?.length ?? 0) ? live.reasoning : (message.reasoning_text ?? "");
-  const waiting = running && !text && !reasoning && !live?.gap;
+  const saved = turn?.tools ?? [];
+  const steps = live && !live.gap && live.tools.length >= saved.length ? live.tools : saved;
+  const waiting = running && !text && !reasoning && !steps.length && !live?.gap;
 
   useEffect(() => {
     if (!waiting) return;
@@ -97,11 +104,19 @@ export function AgentMessage({
 
   return (
     <article className="flex flex-col gap-2" aria-busy={running || undefined}>
-      <h3 className="sr-only">{t("chat.msg.heading.agent", { model, time })}</h3>
+      <h3 className="sr-only">{agent ? t("chat.msg.heading.agentNamed", { agent: agent.name, model, time }) : t("chat.msg.heading.agent", { model, time })}</h3>
       <div aria-hidden className="flex justify-between gap-2 text-xs text-muted">
-        <span className="font-medium">
-          {model}
-          {turn?.reasoning && found?.model?.reasoning_levels.length ? ` · ${t("chat.msg.reasoningLevel", { level: levelText(t, turn.reasoning) })}` : ""}
+        <span className="flex min-w-0 items-center gap-1.5">
+          {agent && (
+            <>
+              <AgentAvatar agent={agent} size={20} />
+              <span className="font-medium text-foreground">{agent.name}</span>
+            </>
+          )}
+          <span className={agent ? undefined : "font-medium"}>
+            {model}
+            {turn?.reasoning && found?.model?.reasoning_levels.length ? ` · ${t("chat.msg.reasoningLevel", { level: levelText(t, turn.reasoning) })}` : ""}
+          </span>
         </span>
         <span className="tabular">{time}</span>
       </div>
@@ -113,6 +128,7 @@ export function AgentMessage({
           <p className="mt-1 whitespace-pre-wrap text-muted">{reasoning}</p>
         </details>
       )}
+      <ToolSteps steps={steps} agent={agent} approvals={core.approvals} announce={announce} />
       {waiting && (
         <p className="text-muted">
           {t("chat.msg.thinking")}{" "}

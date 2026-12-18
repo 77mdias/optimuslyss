@@ -1,10 +1,12 @@
 import { useSyncExternalStore } from "react";
-import type { CoreEvent, StreamDelta } from "../api/bindings";
+import type { CoreEvent, StreamDelta, ToolStep } from "../api/bindings";
 
 /** What has arrived of one running turn. A new object per frame, so React sees the change. */
 export type Live = {
   text: string;
   reasoning: string;
+  /** Tool steps so far, in order; a new state of a step replaces it (same `call_id`). */
+  tools: ToolStep[];
   /** A `seq` gap: deltas stopped being applied; the turn is reloaded when it ends. */
   gap: boolean;
   /** `performance.now()` of the first reasoning and the first text delta. */
@@ -12,7 +14,7 @@ export type Live = {
   textAt?: number;
 };
 
-const empty: Live = { text: "", reasoning: "", gap: false };
+const empty: Live = { text: "", reasoning: "", tools: [], gap: false };
 
 /**
  * Deltas of every task, buffered outside React (plan §1 c). One `requestAnimationFrame`
@@ -81,7 +83,12 @@ export class StreamStore {
     for (const [id, p] of this.#pending) {
       const live = { ...(this.#live.get(id) ?? empty) };
       for (const d of p.deltas) {
-        if (d.kind === "reasoning") {
+        if (d.kind === "tool") {
+          const step = d.tool;
+          if (!step) continue;
+          const at = live.tools.findIndex((x) => x.call_id === step.call_id);
+          live.tools = at >= 0 ? live.tools.map((x, i) => (i === at ? step : x)) : [...live.tools, step];
+        } else if (d.kind === "reasoning") {
           live.reasoning += d.text;
           live.reasoningAt ??= now;
         } else {

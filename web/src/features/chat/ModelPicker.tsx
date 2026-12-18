@@ -28,8 +28,13 @@ export function ModelPicker({
   open,
   onOpenChange,
   disabled,
+  agentDefault,
+  side = "top",
 }: {
   value: ModelRef | null;
+  /** The agent's default model, labelled "padrão do agente" (design 5.10.1). */
+  agentDefault?: ModelRef | null;
+  side?: "top" | "bottom";
   onChange: (ref: ModelRef) => void;
   open: boolean;
   onOpenChange: (o: boolean) => void;
@@ -55,7 +60,7 @@ export function ModelPicker({
         </Button>
       </Pop.Trigger>
       <Pop.Portal>
-        <Pop.Content align="start" side="top" sideOffset={6} className={cn(popoverClass, "w-96 max-w-[calc(100vw-32px)] p-0")}>
+        <Pop.Content align="start" side={side} sideOffset={6} className={cn(popoverClass, "w-96 max-w-[calc(100vw-32px)] p-0")}>
           <Command label={t("chat.model.label")} className="flex flex-col">
             <Command.Input placeholder={t("chat.model.search")} aria-label={t("chat.model.search")} className="h-10 border-b border-border bg-transparent px-3 outline-none" />
             <Command.List className="max-h-80 overflow-y-auto p-1">
@@ -80,7 +85,10 @@ export function ModelPicker({
                             className={itemClass}
                           >
                             <Check aria-hidden className={cn("size-4", !selected && "invisible")} />
-                            <span className="flex-1 truncate">{m.label}</span>
+                            <span className="flex-1 truncate">
+                              {m.label}
+                              {agentDefault?.provider_id === p.id && agentDefault.model_id === m.id && <span className="text-xs text-muted"> · {t("chat.model.agentDefault")}</span>}
+                            </span>
                             <span className="tabular text-xs text-muted">
                               {m.context_window ? `${fmtTokens(m.context_window, lang)} · ` : ""}
                               {priceText(t, m, p, lang)}
