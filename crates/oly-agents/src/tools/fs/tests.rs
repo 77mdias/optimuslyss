@@ -21,43 +21,47 @@ fn code<T: std::fmt::Debug>(r: Result<T, FsError>) -> &'static str {
     r.expect_err("must fail").code()
 }
 
+/// An absolute path on this platform (`/a/b` or `C:\\a\\b`).
+fn abs(parts: &[&str]) -> PathBuf {
+    let mut p = PathBuf::from(if cfg!(windows) { "C:\\" } else { "/" });
+    p.extend(parts);
+    p
+}
+
 #[test]
 fn resolve_splits_and_refuses() {
-    let work = PathBuf::from("/data/agents/a1/work");
+    let work = abs(&["data", "agents", "a1", "work"]);
     let roots = vec![
-        PathBuf::from("/home/u/proj"),
-        PathBuf::from("/home/u/proj/web"),
+        abs(&["home", "u", "proj"]),
+        abs(&["home", "u", "proj", "web"]),
     ];
+    let s = |p: PathBuf| p.to_str().unwrap().to_owned();
     assert_eq!(
         resolve("src/a.rs", &work, &roots).unwrap(),
-        (work.clone(), PathBuf::from("src/a.rs"))
+        (work.clone(), PathBuf::from("src").join("a.rs"))
     );
     // The longest granted folder wins.
     assert_eq!(
-        resolve("/home/u/proj/web/x.ts", &work, &roots).unwrap(),
-        (PathBuf::from("/home/u/proj/web"), PathBuf::from("x.ts"))
+        resolve(
+            &s(abs(&["home", "u", "proj", "web", "x.ts"])),
+            &work,
+            &roots
+        )
+        .unwrap(),
+        (abs(&["home", "u", "proj", "web"]), PathBuf::from("x.ts"))
     );
     assert_eq!(
         resolve("./a/./b", &work, &roots).unwrap().1,
-        PathBuf::from("a/b")
+        PathBuf::from("a").join("b")
     );
-    for bad in [
-        "",
-        "a\0b",
-        "../x",
-        "a/../../b",
-        "/home/u/proj/../etc/passwd",
-    ] {
+    let dotdot = s(abs(&["home", "u", "proj", "..", "etc", "passwd"]));
+    for bad in ["", "a\0b", "../x", "a/../../b", dotdot.as_str()] {
         assert_eq!(code(resolve(bad, &work, &roots)), "invalid_path", "{bad:?}");
     }
-    assert_eq!(
-        code(resolve("/etc/passwd", &work, &roots)),
-        "path_not_granted"
-    );
-    assert_eq!(
-        code(resolve("/home/u/projX/a", &work, &roots)),
-        "path_not_granted"
-    );
+    let etc = s(abs(&["etc", "passwd"]));
+    assert_eq!(code(resolve(&etc, &work, &roots)), "path_not_granted");
+    let sibling = s(abs(&["home", "u", "projX", "a"]));
+    assert_eq!(code(resolve(&sibling, &work, &roots)), "path_not_granted");
 }
 
 #[cfg(unix)]
