@@ -102,14 +102,18 @@ export type AgentGrants = {
 export type AgentIcon = 
 /**
  *  One of the built-in avatars in `web/public/avatars/<id>.webp`
- *  (`^[a-z0-9-]{1,32}$`; the list lives in the interface).
+ *  (`^[a-z0-9-]{1,32}$`; the list lives in the interface): a white figure on
+ *  a transparent background that the interface multiplies by `color`.
+ *  `color` is `#rrggbb` (lowercase hex), checked by the core
+ *  (`invalid_params` otherwise); the default is the suggested colour of the
+ *  role (palette in `docs/arquitetura/m2-plano.md` §3.5).
  */
-{ kind: "preset"; id: string } | 
-/**  Exactly one grapheme. */
+{ kind: "preset"; id: string; color: string } | 
+/**  Exactly one grapheme; no colour. */
 { kind: "emoji"; value: string } | 
 /**
  *  Uploaded image, re-encoded by the core; `version` changes with each upload
- *  (cache key for `agent.icon_image`).
+ *  (cache key for `agent.icon_image`). No colour.
  */
 { kind: "image"; version: string };
 

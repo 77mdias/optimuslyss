@@ -35,12 +35,16 @@ pub(crate) const PENDING: &[&str] = &[
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AgentIcon {
     /// One of the built-in avatars in `web/public/avatars/<id>.webp`
-    /// (`^[a-z0-9-]{1,32}$`; the list lives in the interface).
-    Preset { id: String },
-    /// Exactly one grapheme.
+    /// (`^[a-z0-9-]{1,32}$`; the list lives in the interface): a white figure on
+    /// a transparent background that the interface multiplies by `color`.
+    /// `color` is `#rrggbb` (lowercase hex), checked by the core
+    /// (`invalid_params` otherwise); the default is the suggested colour of the
+    /// role (palette in `docs/arquitetura/m2-plano.md` §3.5).
+    Preset { id: String, color: String },
+    /// Exactly one grapheme; no colour.
     Emoji { value: String },
     /// Uploaded image, re-encoded by the core; `version` changes with each upload
-    /// (cache key for `agent.icon_image`).
+    /// (cache key for `agent.icon_image`). No colour.
     Image { version: String },
 }
 

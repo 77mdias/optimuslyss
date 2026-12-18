@@ -222,7 +222,7 @@ Telas da `docs/design/m2-estudio-de-agentes.md` contra `bindings.ts`, com o `Moc
 
 - **Instruções (5.5, C-5):** sem evento de arquivo mudado (D-M2-5). Ao focar a aba ou salvar, `agent.instructions_get`; com `needs_review`, o editor mostra o texto do disco com o aviso "O AGENTS.md mudou fora do app. O agente continua usando a versão anterior até você salvar esta." (A-04). Conflito no salvar = `instructions_conflict`. A pasta do agente na aba Permissões é `work/`, e o texto `perms.folder.own` não pode mais dizer que as instruções moram nela (D-9).
 - **Tokens (5.5, C-4):** a contagem do núcleo também é estimativa (`tokens_exact = false`, D-M2-6); manter o "≈" depois de salvar.
-- **Avatar (5.4.1, C-3):** reduzir a imagem no `<canvas>` para no máximo 512 px antes de `agent.icon_upload`; mostrar a imagem por `agent.icon_image`, em cache pela `version`.
+- **Avatar (5.4.1, C-3, seção 3.5):** avatar do conjunto com seletor de cor (paleta da 3.5), pintado por multiplicação; reduzir a imagem no `<canvas>` para no máximo 512 px antes de `agent.icon_upload`; mostrar a imagem por `agent.icon_image`, em cache pela `version`.
 - **Aprovação (5.8, C-14):** "Aprovar uma vez" e "Sempre" chamam `approval.decide` e mostram "Confirme na janela do sistema…" enquanto a promessa não volta (D-11); `confirmation_cancelled` volta o cartão para `pending`.
 - **MCP do agente (5.11.2):** caixa "só leitura" por ferramenta (`AgentMcpTool.read_only`), porque só a marca do usuário evita a aprovação num turno contaminado (A-16); a anotação do servidor aparece só como dica.
 - **Isolamento (5.7.4, C-13):** os códigos de `IsolationStatus.open` e `closed_by_filter` (seção 4.4); em `partial` abaixo do 7.1, a frase do D-6: "Para proteger suas chaves, comandos deste agente não falam com docker, ssh-agent, gpg nem com outros programas da sua sessão."
@@ -317,6 +317,25 @@ A busca vetorial de memória fica para depois (o M2 é só FTS5; o modelo do ame
 - **O essencial não entra na compactação:** instruções e memórias `core` estão no `system`, que é remontado inteiro depois de compactar. O texto original continua no banco e na tela; só o modelo deixa de recebê-lo.
 - **Registro:** mensagem `role = system` com `body.compaction {tokens_before, tokens_after, untrusted, covers_until}`; evento `thread.context` com `compacted_message_id`; o custo do resumo vai para `usage_events` com o `task_id` do turno.
 - **Freios** (SRS §10.1): no máximo 2 compactações seguidas sem reduzir pelo menos 20%; depois, o turno termina com `compaction_stalled`. Falha do modelo utilitário: `utility_model_failed`.
+
+### 3.5 Cor dos avatares do conjunto (decisão do Jean, 2026-12-17)
+
+Os 16 avatares (PR #39, `web/public/avatars/*.webp`) são figuras brancas em fundo transparente; a interface os pinta multiplicando pela cor do agente. Contrato: `AgentIcon::Preset { id, color }`, `color` em `#rrggbb` minúsculo, validado no núcleo (`invalid_params`). Emoji e imagem enviada não têm cor. Ao criar, a cor padrão é a sugerida pelo papel do avatar; o usuário troca por qualquer cor da paleta (o núcleo aceita qualquer hex válido, a paleta é a da tela).
+
+Paleta (contraste ≥ 3:1, WCAG 2.1 1.4.11 para gráficos, conferido contra `--background`, `--surface` e `--surface-sunken` dos temas claro e escuro; o menor valor de cada cor está entre parênteses):
+
+| Cor | Hex | Contraste mínimo | Avatares sugeridos |
+|---|---|---|---|
+| Petróleo | `#0f8a8a` | 3,75 | `generalist`, `coordinator`, `assistant` |
+| Azul | `#3b6fd4` | 3,72 | `architect`, `ops` |
+| Verde | `#3d8b37` | 3,80 | `developer`, `tester` |
+| Violeta | `#9b4dca` | 3,63 | `reviewer`, `security` |
+| Ardósia | `#6b7a8c` | 3,93 | `researcher`, `teacher` |
+| Magenta | `#c2408f` | 3,73 | `writer`, `translator` |
+| Vermelho | `#d64545` | 3,92 | `designer`, `support` |
+| Terra | `#a0643c` | 3,70 | `analyst` |
+
+A cor nunca é a única pista: o avatar tem nome acessível e a figura muda por papel (design 5.4.1). Se os tokens de fundo mudarem, refazer a conta (o teste da interface pode conferir a tabela).
 
 ## 4. Permissões, política e isolamento
 
@@ -523,7 +542,7 @@ Processos MCP (fora da meta, mostrados na tela): um servidor `npx` típico ocupa
 |---|---|
 | C-1 | Migração no núcleo com `locale` do `app.hello` (3.1). O banner usa o `localStorage` (M1 D15), não `settings` |
 | C-2 | `agent.archive/unarchive/duplicate`; `agent_last_active`; sem excluir de vez (D-M2-2) |
-| C-3 | `AgentIcon {preset, emoji, image}`; `agent.icon_upload/icon_image` (D-M2-8) |
+| C-3 | `AgentIcon {preset {id, color}, emoji, image}`; `agent.icon_upload/icon_image` (D-M2-8); cor dos avatares na seção 3.5 |
 | C-4 | `Instructions` com `sha256`, `tokens`, `window`, 64 KiB; contagem **estimada** (D-M2-6) |
 | C-5 | Conflito por `base_sha256` (`instructions_conflict`) e `needs_review`; **sem** evento de arquivo (D-M2-5) |
 | C-6 | `Memory.tokens`, `excluded`, `MemoryStats`; regra: fixadas primeiro, depois as mais recentes |
