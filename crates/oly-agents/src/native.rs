@@ -218,7 +218,11 @@ impl Acc {
         self.bytes += text.len();
         match self.batch.last_mut() {
             Some(last) if last.kind == kind => last.text.push_str(&text),
-            _ => self.batch.push(StreamDelta { kind, text }),
+            _ => self.batch.push(StreamDelta {
+                kind,
+                text,
+                tool: None,
+            }),
         }
         if self.bytes >= BATCH_MAX_BYTES {
             self.flush(emit);
@@ -286,6 +290,7 @@ mod tests {
             messages: vec![],
             max_output_tokens: None,
             reasoning: None,
+            tools: vec![],
         }
     }
 

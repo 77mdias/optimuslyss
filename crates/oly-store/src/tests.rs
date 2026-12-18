@@ -153,11 +153,29 @@ fn migration_goes_up_down_up() {
     };
     migrate::migrate(&mut c).unwrap();
     let n = tables(&c);
-    assert_eq!(n, 11);
+    // 11 of M1; M2 adds 7 tables plus the FTS5 index and its 4 shadow tables.
+    assert_eq!(n, 23);
     migrate::migrate_to(&mut c, 0).unwrap();
     assert_eq!((migrate::version(&c).unwrap(), tables(&c)), (0, 0));
     migrate::migrate(&mut c).unwrap();
     assert_eq!(tables(&c), n);
+}
+
+/// A-20: the memories index scrubs deleted entries too (secure_delete does not reach FTS5).
+#[test]
+fn memories_fts_has_secure_delete_on() {
+    let dir = TempDir::new();
+    fs::create_dir_all(dir.path()).unwrap();
+    let mut c = open(&dir.path().join(DB_FILE)).unwrap();
+    migrate::migrate(&mut c).unwrap();
+    let v: i64 = c
+        .query_row(
+            "SELECT v FROM memories_fts_config WHERE k = 'secure-delete'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(v, 1);
 }
 
 #[test]

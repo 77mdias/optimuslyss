@@ -6,12 +6,19 @@ use std::sync::Mutex;
 use oly_domain::events::{CoreEvent, EventData, EventSink};
 
 /// Families the interface can subscribe to; a family also matches `family:<id>`.
-pub const FAMILIES: [&str; 5] = [
+pub const FAMILIES: [&str; 11] = [
     "task.stream",
     "task.updated",
     "usage.recorded",
     "provider.status",
     "vault.status",
+    // M2 (docs/arquitetura/m2-plano.md §2).
+    "approval.requested",
+    "approval.decided",
+    "mcp.status",
+    "mcp.log",
+    "memory.changed",
+    "thread.context",
 ];
 
 #[derive(Default)]

@@ -101,6 +101,14 @@ const err = (code: string, params: Record<string, string> = {}, retryable = true
   retryable,
 });
 
+/** M2 made `chat.send.model` optional (the agent's default); the mock has no agents yet. */
+type SendWithModel = ChatSendParams & { model: ModelRef };
+
+function withModel(a: ChatSendParams): SendWithModel {
+  if (!a.model) throw err("agent_no_model", {}, false);
+  return { ...a, model: a.model };
+}
+
 const VENDOR_NAME: Record<Vendor, string> = {
   anthropic: "Anthropic",
   openai: "OpenAI",
@@ -542,7 +550,7 @@ export class MockTransport implements Transport {
         return { messages: all.slice(start, end), next_cursor: start > 0 ? String(start) : null } satisfies MessagePage;
       }
       case "chat.send":
-        return this.#send(params as ChatSendParams);
+        return this.#send(withModel(params as ChatSendParams));
       case "task.cancel": {
         const turn = this.#turns.get((params as { task_id: string }).task_id);
         turn?.finish("cancelled", null);
@@ -626,7 +634,7 @@ export class MockTransport implements Transport {
     return { providers: found };
   }
 
-  #send(a: ChatSendParams): ChatSent {
+  #send(a: SendWithModel): ChatSent {
     if (!a.text.trim()) throw err("invalid_params", { field: "text" }, false);
     const p = this.#provider(a.model.provider_id);
     if (p.status === "detected") throw err("local_unconfirmed", {}, false);
@@ -661,7 +669,7 @@ export class MockTransport implements Transport {
     return { task_id, thread_id: thread.summary.id, message_id: user.id, text };
   }
 
-  #run(task_id: string, thread: Thread, message: Message, a: ChatSendParams) {
+  #run(task_id: string, thread: Thread, message: Message, a: SendWithModel) {
     const topic = `task.stream:${task_id}`;
     const provider = this.#providers.find((x) => x.id === a.model.provider_id);
     const model = this.#models.get(a.model.provider_id)?.find((x) => x.id === a.model.model_id);

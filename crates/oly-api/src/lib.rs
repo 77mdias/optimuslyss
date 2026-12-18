@@ -12,18 +12,29 @@ extern crate self as oly_api;
 
 use std::sync::Arc;
 
+mod agent;
 mod app;
+mod approval;
+mod audit;
 mod chat;
+mod mcp;
+mod memory;
 mod provider;
 mod usage;
 mod vault;
 
 // The core owns these types (dependency rule, SRS §4); the API only re-exports them.
+pub use agent::*;
 pub use app::*;
+pub use approval::*;
+pub use audit::*;
 pub use chat::*;
+pub use mcp::*;
+pub use memory::*;
 pub use oly_core::Core;
 pub use oly_domain::ApiError;
 pub use oly_domain::events::*;
+pub use oly_domain::policy::*;
 pub use provider::*;
 pub use usage::*;
 pub use vault::*;
@@ -214,6 +225,44 @@ catalog! {
         "vault.status" => vault_status(Empty) -> VaultStatus;
         "vault.unlock" => vault_unlock(VaultPasswordParams) -> VaultStatus;
         "vault.set_password" => vault_set_password(VaultPasswordParams) -> VaultStatus;
+        // M2 (docs/arquitetura/m2-plano.md §2).
+        "app.pick_folder" => app_pick_folder(Empty) -> PickedFolder;
+        "app.reveal_folder" => app_reveal_folder(RevealFolderParams) -> Empty;
+        "agent.list" => agent_list(AgentListParams) -> AgentList;
+        "agent.get" => agent_get(AgentRef) -> Agent;
+        "agent.create" => agent_create(AgentCreateParams) -> Agent;
+        "agent.update" => agent_update(AgentUpdateParams) -> Agent;
+        "agent.duplicate" => agent_duplicate(AgentRef) -> AgentDuplicated;
+        "agent.archive" => agent_archive(AgentRef) -> Agent;
+        "agent.unarchive" => agent_unarchive(AgentRef) -> Agent;
+        "agent.icon_upload" => agent_icon_upload(AgentIconUploadParams) -> Agent;
+        "agent.icon_image" => agent_icon_image(AgentRef) -> AgentIconImage;
+        "agent.instructions_get" => agent_instructions_get(AgentRef) -> Instructions;
+        "agent.instructions_put" => agent_instructions_put(InstructionsPutParams) -> Instructions;
+        "agent.grants_get" => agent_grants_get(AgentRef) -> AgentGrants;
+        "agent.grants_put" => agent_grants_put(GrantsPutParams) -> AgentGrants;
+        "agent.mcp_get" => agent_mcp_get(AgentRef) -> AgentMcp;
+        "agent.mcp_set" => agent_mcp_set(AgentMcpSetParams) -> AgentMcp;
+        "memory.list" => memory_list(MemoryListParams) -> MemoryPage;
+        "memory.create" => memory_create(MemoryCreateParams) -> Memory;
+        "memory.update" => memory_update(MemoryUpdateParams) -> Memory;
+        "memory.delete" => memory_delete(MemoryRef) -> Empty;
+        "memory.search" => memory_search(MemorySearchParams) -> MemorySearchPage;
+        "approval.list" => approval_list(ApprovalListParams) -> ApprovalList;
+        "approval.decide" => approval_decide(ApprovalDecideParams) -> Approval;
+        "mcp.list" => mcp_list(Empty) -> McpServerList;
+        "mcp.add" => mcp_add(McpAddParams) -> McpServer;
+        "mcp.update" => mcp_update(McpUpdateParams) -> McpServer;
+        "mcp.remove" => mcp_remove(McpServerRef) -> Empty;
+        "mcp.start" => mcp_start(McpServerRef) -> McpServer;
+        "mcp.stop" => mcp_stop(McpServerRef) -> McpServer;
+        "mcp.logs" => mcp_logs(McpLogsParams) -> McpLogPage;
+        "mcp.tools" => mcp_tools(McpServerRef) -> McpToolList;
+        "audit.query" => audit_query(AuditQueryParams) -> AuditPage;
+        "audit.verify" => audit_verify(Empty) -> AuditIntegrity;
+        "audit.export" => audit_export(AuditExportParams) -> AuditExported;
+        "settings.get" => settings_get(Empty) -> Settings;
+        "settings.update" => settings_update(Settings) -> Settings;
     }
     streams {
         "app.subscribe" => app_subscribe(SubscribeParams) -> Subscription;

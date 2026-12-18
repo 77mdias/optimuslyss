@@ -18,12 +18,10 @@ fn turn() -> TurnRequest {
     TurnRequest {
         model: "m".into(),
         system: None,
-        messages: vec![ChatMessage {
-            role: Role::User,
-            text: "Hi".into(),
-        }],
+        messages: vec![ChatMessage::text(Role::User, "Hi")],
         max_output_tokens: Some(16),
         reasoning: None,
+        tools: vec![],
     }
 }
 

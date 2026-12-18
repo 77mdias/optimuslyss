@@ -20,6 +20,12 @@ oly-providers = { version = "0.0.0", path = "../oly-providers" }
 oly-secrets = { version = "0.0.0", path = "../oly-secrets" }
 tokio = { version = "1.54.1", features = ["macros", "time"] }
 tokio-util = { version = "0.7.20", default-features = false }
+serde = { version = "1.0.229", features = ["derive"] }
+# M2 slices (plan §1): fs_* (b3) and the MCP client (c2). rmcp without its
+# reqwest transport (reqwest 0.13 is banned in deny.toml) nor child-process
+# (processes start through oly_sandbox::spawn); the server side comes in M3.
+cap-std = "4.0.3"
+rmcp = { version = "3.16", default-features = false, features = ["client", "transport-async-rw"] }
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["macros", "rt", "test-util"] }

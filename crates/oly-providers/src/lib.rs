@@ -51,23 +51,103 @@ pub struct RemoteModel {
 pub struct TurnRequest {
     pub model: String,
     pub system: Option<String>,
-    /// Whole history, oldest first; text only in M1 (no tools, no images).
+    /// History the runtime chose to send, oldest first (after compaction, M2).
+    /// Text and tool calls; no images.
     pub messages: Vec<ChatMessage>,
     pub max_output_tokens: Option<u32>,
     /// `None`: the model's default.
     pub reasoning: Option<ReasoningEffort>,
+    /// Tools the model may call (M2). Empty: the request carries no tool field.
+    pub tools: Vec<ToolSpec>,
 }
 
+/// One message of the history. `Assistant` messages may carry `tool_calls`;
+/// the `User` message right after them carries one `tool_results` entry per call,
+/// in the same order (Anthropic shape). Each wire format maps it: OpenAI sends
+/// the results as `role: "tool"` messages, Gemini as `functionResponse` parts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMessage {
     pub role: Role,
     pub text: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub tool_results: Vec<ToolResult>,
+    /// What the vendor requires back with this assistant message (Anthropic:
+    /// the signed `thinking`/`redacted_thinking` blocks that came with the
+    /// `tool_use`). Set from [`ProviderEvent::State`].
+    pub state: Option<WireState>,
+}
+
+impl ChatMessage {
+    /// A text-only message.
+    pub fn text(role: Role, text: impl Into<String>) -> Self {
+        Self {
+            role,
+            text: text.into(),
+            tool_calls: Vec::new(),
+            tool_results: Vec::new(),
+            state: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     User,
     Assistant,
+}
+
+/// Opaque vendor state that must go back unchanged in the next request of the
+/// same turn and on later turns (signed thinking blocks, Gemini
+/// `thoughtSignature`). Only the wire format that produced it reads it; another
+/// wire format drops it (switching models mid-thread loses it, by design).
+/// Saved with the message (`oly_agents::transcript`). May hold reasoning text:
+/// never logged.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WireState {
+    /// `anthropic`, `openai` or `gemini`.
+    pub wire: String,
+    pub data: serde_json::Value,
+}
+
+impl std::fmt::Debug for WireState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WireState")
+            .field("wire", &self.wire)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A tool offered to the model (SRS §7.6). `input_schema` is a JSON Schema object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolSpec {
+    /// `^[a-zA-Z0-9_-]{1,64}$`, the strictest of the three wire formats.
+    pub name: String,
+    pub description: String,
+    pub input_schema: serde_json::Value,
+}
+
+/// A whole tool call: the provider emits it once its argument JSON is complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCall {
+    /// The vendor's id; Gemini sends none, so the provider makes `call_<ULID>`.
+    pub id: String,
+    pub name: String,
+    /// Parsed arguments (a JSON object), or the raw text when it is not valid
+    /// JSON: the call still gets a result (`invalid_tool_arguments`), because
+    /// every vendor requires one result per call. Untrusted either way.
+    pub input: Result<serde_json::Value, String>,
+    /// Per-call vendor state (Gemini `thoughtSignature` on the `functionCall` part).
+    pub state: Option<WireState>,
+}
+
+/// The answer to a [`ToolCall`], already wrapped in the origin envelope by the runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolResult {
+    pub call_id: String,
+    /// Gemini needs the name back in `functionResponse`.
+    pub name: String,
+    pub output: String,
+    pub is_error: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +157,11 @@ pub enum ProviderEvent {
     ReasoningDelta(String),
     /// Usage so far for the whole turn; a later one replaces an earlier one.
     Usage(TokenUsage),
+    /// A complete tool call (M2). Comes before `Finish(ToolUse)`.
+    ToolCall(ToolCall),
+    /// Message-level vendor state to keep with this assistant message (M2);
+    /// at most one, before `Finish`.
+    State(WireState),
     Finish(FinishReason),
 }
 
@@ -85,6 +170,8 @@ pub enum ProviderEvent {
 pub enum FinishReason {
     EndTurn,
     MaxTokens,
+    /// The model stopped to get the results of its tool calls (M2).
+    ToolUse,
     /// The vendor's safety filter stopped the answer.
     ContentFilter,
     /// Anything else; keeps the vendor's text.
