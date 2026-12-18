@@ -197,21 +197,25 @@ Argumentos que não são JSON de objeto viram `ToolCall.input = Err(texto cru)`,
 
 Desenho na seção 6. Biblioteca: `rmcp` 3.16 (SDK oficial, Apache-2.0) já declarado com `default-features = false` e só `client` + `transport-async-rw` (o stdio usa os *pipes* do filho criado pelo `oly_sandbox::spawn`, D-M2-12). **Não** usar `transport-streamable-http-client-reqwest` (puxa `reqwest` 0.13; o `deny.toml` agora proíbe 0.13 fora do Tauri) nem `transport-child-process`. O transporte HTTP do cliente é escrito sobre o nosso `reqwest` 0.12 e o `sse.rs` do `oly-providers`, com `BaseUrl`, `redirect::Policy::none()` e o resolvedor contra *rebinding* (A-15). Conferido no PR de contratos: com essas *features* o `rmcp` não traz `reqwest`, `hyper` nem `axum`, e o `cargo deny` passa. A ponte MCP fica para o M3 (D-M2-11).
 
-**Expõe** para o b4:
+**Expõe** para o b4 (como ficou no código, `crates/oly-agents/src/mcp/`):
 
 ```rust
-pub struct McpManager;  // Arc por dentro
+pub struct McpManager;  // Arc por dentro; precisa de runtime Tokio (sobe o coletor de ociosos)
 impl McpManager {
-    pub fn new(spawn: SpawnFn, events: impl Fn(EventData) + Send + Sync + 'static) -> Self;
-    pub async fn tools(&self, server: &ServerConfig, agent: Option<&AgentScope>) -> Result<Vec<McpToolDef>, McpError>; // sobe sob demanda
-    pub async fn call(&self, server: &ServerConfig, agent: &AgentScope, tool: &str, args: Value, cancel: &CancellationToken) -> Result<McpCallOutput, McpError>;
-    pub async fn stop(&self, server_id: &str);
+    pub fn new(deps: McpDeps) -> Self; // host (pastas do sistema + nível mínimo, lidos a cada início), events, redact, now, limits
+    pub async fn tools(&self, server: &ServerConfig, scope: &AgentScope) -> Result<Vec<McpToolDef>, McpError>; // sobe sob demanda
+    pub async fn call(&self, server: &ServerConfig, scope: &AgentScope, tool: &str, expected_sha256: &str, args: Value, cancel: &CancellationToken) -> Result<McpCallOutput, McpError>; // recusa com ToolChanged se a definição atual não bate (A-16)
+    pub async fn stop(&self, server_id: &str); // também depois de mcp.update/remove
+    pub fn reset(&self, server_id: &str);      // "Iniciar de novo" depois de mcp_crash_loop
     pub fn status(&self, server_id: &str) -> McpStatusChange;
+    pub async fn pids(&self, server_id: &str) -> Vec<u32>;
     pub fn logs(&self, server_id: &str, before_seq: Option<u32>, limit: u32) -> (Vec<McpLogLine>, bool);
 }
-pub struct AgentScope { pub agent_id: String, pub folders: Vec<(PathBuf, bool /*write*/)>, pub state_dir: PathBuf }
+pub struct AgentScope { pub agent_id: Option<String> /* None = probe */, pub folders: Vec<(PathBuf, bool /*write*/)>, pub state_dir: PathBuf /* criada pelo núcleo */ }
 pub struct McpToolDef { pub name: String, pub description: String, pub input_schema: Value, pub writes: bool, pub destructive: bool, pub sha256: String }
 ```
+
+O processo nasce pelo próprio gerente com `oly_sandbox::command` + `oly_sandbox::spawn` (o `one_spawn_path` recusa `process::Command` fora do `oly-sandbox`), com `HOME` = pasta de estado quando o servidor não define outro.
 
 **Testes:** servidor MCP de teste próprio (binário de exemplo no crate, `examples/mcp_fixture.rs`, sem rede) que: lista ferramentas, responde, muda a descrição depois do `tools/list` (A-16 → `mcp_tool_changed`), pede `sampling/createMessage` (recebe método não suportado), manda 100 MiB sem quebra de linha e nunca responde (A-17), tenta ler `data/oly.db`, ler fora das pastas e conectar num socket UNIX (A-13, tudo negado no Linux); dois agentes com o mesmo servidor geram dois PIDs (D-10); o segredo não aparece em `/proc/<pid>/cmdline` nem no log; liberar ferramenta com `sha256` diferente da definição atual dá `mcp_tool_changed`. Nenhuma chave real; o HTTP é testado contra um servidor local do próprio teste.
 
